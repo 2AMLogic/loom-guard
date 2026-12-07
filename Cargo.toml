@@ -16,6 +16,9 @@ name = "loom-guard"
 path = "src/main.rs"
 
 [dependencies]
+# Pinned exactly (loom ADR 0028): 0.x releases break routinely. Upgrade by PR
+# with the corpus test green. Only src/parse.rs may name this crate.
+brush-parser = "=0.5.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -1,0 +1,1873 @@
+//! The walk: from a parsed program to every simple command that would run.
+//!
+//! Each [`Invocation`] carries its argv (after peeling launchers such as
+//! `sudo`, `env`, `timeout`, `xargs`), its write targets and its effective
+//! cwd. The walk follows the shell's own scoping:
+//!
+//! - a `cd` in a list changes the cwd of what follows it; a `cd` in a
+//!   subshell, pipeline stage or background job (`&`) does not;
+//! - what a branch that may not run changes (`a && cd x`, an `if` arm, a loop
+//!   body) is uncertain afterwards, so it becomes unknown;
+//! - a `cd` to a directory that does not exist (and was not created earlier in
+//!   the same command) fails and leaves the cwd alone, as does a `cd` whose
+//!   redirect fails;
+//! - a function body is judged where it is called, with the caller's cwd.
+//!
+//! String payloads that the shell would run (`bash -c '…'`, `eval …`, a
+//! heredoc fed to `sh`, `echo … | bash`, `ssh host '…'`, a script written by a
+//! heredoc earlier in the same command and then run) are parsed again, to a
+//! bounded depth.
+//!
+//! Nothing here guesses. A word built from something the walk cannot know
+//! (an unset variable, a command substitution's output) stays unresolved, and
+//! the construct is recorded so the verdict can say so.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::parse::{self, Node, Part, Redirect, RedirectOp, Simple, Word};
+use crate::repo;
+
+/// Deepest nesting of re-parsed payloads and function calls.
+const MAX_DEPTH: usize = 8;
+/// Most `for` values walked one by one.
+const MAX_FOR_VALUES: usize = 8;
+
+/// One argument word after expansion, as far as the walk can take it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arg {
+    /// The expanded text, or `None` when part of it is unknown.
+    pub text: Option<String>,
+    /// The raw word as written.
+    pub raw: String,
+    /// Holds an unquoted glob character (`*`, `?`, `[`).
+    pub glob: bool,
+}
+
+impl Arg {
+    pub fn lit(s: &str) -> Self {
+        Arg {
+            text: Some(s.to_owned()),
+            raw: s.to_owned(),
+            glob: false,
+        }
+    }
+
+    pub fn unknown(raw: &str) -> Self {
+        Arg {
+            text: None,
+            raw: raw.to_owned(),
+            glob: false,
+        }
+    }
+
+    /// The resolved text, if known.
+    pub fn as_str(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    /// Resolved and equal to `s`.
+    pub fn is(&self, s: &str) -> bool {
+        self.text.as_deref() == Some(s)
+    }
+
+    /// Looks like an option: resolved text, or else the raw word, starts
+    /// with `-` (`--repo="$X"` is an option even though `$X` is unknown).
+    pub fn is_option(&self) -> bool {
+        match self.as_str() {
+            Some(t) => t.starts_with('-') && t.len() > 1,
+            None => self.raw.starts_with('-'),
+        }
+    }
+}
+
+/// A file the command writes, from a redirect or a writing command's operand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Absolute normalized path, or `None` when unresolved.
+    pub path: Option<String>,
+    pub raw: String,
+}
+
+/// Text fed to a command's stdin that the guard can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stdin {
+    /// A heredoc or here-string body, or the literal output of an
+    /// `echo`/`printf` stage piped in.
+    Text(String),
+    /// Something is fed, but its text is not known.
+    Unknown,
+}
+
+/// One simple command that would execute.
+#[derive(Debug, Clone)]
+pub struct Invocation {
+    /// The command and its arguments, launchers peeled off.
+    pub argv: Vec<Arg>,
+    /// `NAME=value` prefixes in effect for this command (including `env`'s).
+    pub assigns: Vec<(String, Arg)>,
+    /// Launchers that were peeled (`sudo`, `env`, `xargs`, …), outermost first.
+    pub via: Vec<&'static str>,
+    /// Effective working directory; `None` when it is unknown.
+    pub cwd: Option<String>,
+    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`).
+    pub writes: Vec<Target>,
+    pub stdin: Option<Stdin>,
+    /// The previous pipeline stage's command name, if this is a later stage.
+    pub piped_from: Option<String>,
+    /// Whether argv carries input only known at run time (`xargs`, `find
+    /// -exec`'s `{}`), beyond the unresolved words themselves.
+    pub runtime_args: bool,
+    /// Text `xargs` reads its arguments from, when known.
+    pub xargs_input: Option<String>,
+}
+
+impl Invocation {
+    fn new(argv: Vec<Arg>, cwd: Option<String>) -> Self {
+        Invocation {
+            argv,
+            assigns: vec![],
+            via: vec![],
+            cwd,
+            writes: vec![],
+            stdin: None,
+            piped_from: None,
+            runtime_args: false,
+            xargs_input: None,
+        }
+    }
+
+    /// Basename of the command word, if resolved.
+    pub fn name(&self) -> Option<&str> {
+        let n = self.argv.first()?.as_str()?;
+        Some(n.rsplit('/').next().unwrap_or(n))
+    }
+
+    /// Arguments after the command word.
+    pub fn args(&self) -> &[Arg] {
+        self.argv.get(1..).unwrap_or(&[])
+    }
+
+    /// Value of a `NAME=` prefix on this command.
+    pub fn assign(&self, name: &str) -> Option<&Arg> {
+        self.assigns
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+    }
+
+    /// Resolve a path operand against this command's cwd.
+    pub fn path(&self, a: &Arg) -> Option<String> {
+        let t = a.as_str()?;
+        if t.starts_with('/') {
+            return Some(repo::normalize(t));
+        }
+        Some(repo::join(self.cwd.as_deref()?, t))
+    }
+
+    /// Only the shell itself runs it (no launcher but `builtin`/`command`),
+    /// so builtins like `cd` act on the current shell.
+    fn in_shell(&self) -> bool {
+        self.via.iter().all(|v| matches!(*v, "builtin" | "command"))
+    }
+}
+
+/// Everything the walk found.
+#[derive(Debug, Default)]
+pub struct Walk {
+    pub invocations: Vec<Invocation>,
+    /// Construct classes the walk could not resolve, in order, deduplicated.
+    pub unresolved: Vec<&'static str>,
+}
+
+impl Walk {
+    pub fn note(&mut self, class: &'static str) {
+        if !self.unresolved.contains(&class) {
+            self.unresolved.push(class);
+        }
+    }
+}
+
+/// What the shell knows at a point in the program.
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    cwd: Option<String>,
+    /// Variables with known values. Absent means unset or unknown.
+    vars: HashMap<String, String>,
+    readonly: HashSet<String>,
+    dirstack: Vec<Option<String>>,
+    /// Each function's possible bodies (more than one after a definition in
+    /// a branch that may not have run).
+    funcs: HashMap<String, Vec<Rc<Node>>>,
+    /// Files this command wrote with known content (`cat > x.sh <<EOF`).
+    files: HashMap<String, String>,
+}
+
+impl Scope {
+    fn set(&mut self, name: &str, value: Option<String>) {
+        if self.readonly.contains(name) {
+            return; // the assignment fails
+        }
+        match value {
+            Some(v) => self.vars.insert(name.to_owned(), v),
+            None => self.vars.remove(name),
+        };
+    }
+
+    /// After branches that may or may not have run: keep what every outcome
+    /// agrees on, forget the rest.
+    fn merge(&mut self, outcomes: Vec<Scope>) {
+        for o in outcomes {
+            if o.cwd != self.cwd {
+                self.cwd = None;
+            }
+            self.vars.retain(|k, v| o.vars.get(k) == Some(v));
+            if o.dirstack != self.dirstack {
+                self.dirstack.clear();
+            }
+            for (k, bodies) in o.funcs {
+                let mine = self.funcs.entry(k).or_default();
+                for b in bodies {
+                    if !mine.iter().any(|m| Rc::ptr_eq(m, &b)) {
+                        mine.push(b);
+                    }
+                }
+            }
+            for (k, f) in o.files {
+                self.files.entry(k).or_insert(f);
+            }
+            self.readonly.extend(o.readonly);
+        }
+    }
+}
+
+/// Walk a parsed program from `cwd` (absolute) with `home`. `exists` tells
+/// whether a path exists (a `cd` to a missing directory fails).
+pub fn walk(
+    root: &Node,
+    cwd: Option<&str>,
+    home: Option<&str>,
+    exists: &dyn Fn(&str) -> bool,
+) -> Walk {
+    let mut scope = Scope {
+        cwd: cwd.map(repo::normalize),
+        ..Scope::default()
+    };
+    if let Some(h) = home {
+        scope.vars.insert("HOME".to_owned(), h.to_owned());
+    }
+    let mut w = Walker {
+        out: Walk::default(),
+        depth: 0,
+        exists,
+        created: HashSet::new(),
+        cd_chained: false,
+    };
+    w.node(root, &mut scope, None);
+    w.out
+}
+
+struct Walker<'a> {
+    out: Walk,
+    depth: usize,
+    exists: &'a dyn Fn(&str) -> bool,
+    /// Directories this command creates before using them (`mkdir -p x &&
+    /// cd x`).
+    created: HashSet<String>,
+    /// Walking a `cd` that an `&&`/`||` chain continues after: the rest runs
+    /// only if it worked, so its target is assumed to exist.
+    cd_chained: bool,
+}
+
+/// Shells whose `-c` string or stdin is shell code the guard can read.
+pub const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"];
+
+/// Interpreters whose inline programs the guard does not read.
+pub fn is_interpreter(name: &str) -> bool {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(
+        base,
+        "python"
+            | "pypy"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "php"
+            | "lua"
+            | "luajit"
+            | "Rscript"
+            | "osascript"
+            | "tclsh"
+            | "pwsh"
+            | "groovy"
+            | "julia"
+    )
+}
+
+/// What a simple command hands on: its known stdout (for a pipe or an
+/// output process substitution) and its name.
+type Feed = Option<(Stdin, String)>;
+
+impl Walker<'_> {
+    fn dir_exists(&self, p: &str) -> bool {
+        (self.exists)(p) || self.created.iter().any(|c| repo::is_within(c, p))
+    }
+
+    fn node(&mut self, n: &Node, sc: &mut Scope, stdin: Option<Stdin>) {
+        match n {
+            Node::Simple(s) => {
+                self.simple(s, sc, stdin, None);
+            }
+            Node::Seq(v) => {
+                // Every command in a group reads the group's stdin.
+                for c in v {
+                    self.node(c, sc, stdin.clone());
+                }
+            }
+            Node::AndOr(v) => {
+                let Some((first, rest)) = v.split_first() else {
+                    return;
+                };
+                // The chain goes on past a `cd` only if the `cd` worked.
+                self.cd_chained = matches!(first, Node::Simple(_));
+                self.node(first, sc, None);
+                self.cd_chained = false;
+                let mut path = sc.clone();
+                for (i, c) in rest.iter().enumerate() {
+                    self.cd_chained = i + 1 < rest.len() && matches!(c, Node::Simple(_));
+                    self.node(c, &mut path, None);
+                    self.cd_chained = false;
+                }
+                sc.merge(vec![path]);
+            }
+            Node::Cond(arms) => {
+                let mut outcomes = Vec::new();
+                for a in arms {
+                    let mut inner = sc.clone();
+                    self.node(a, &mut inner, None);
+                    outcomes.push(inner);
+                }
+                sc.merge(outcomes);
+            }
+            Node::Async(c) | Node::Child(c) => {
+                let mut inner = sc.clone();
+                self.node(c, &mut inner, stdin);
+            }
+            Node::For { var, words, body } => self.for_loop(var, words.as_deref(), body, sc),
+            Node::Pipeline(stages) => {
+                let mut feed: Feed = None;
+                for (i, st) in stages.iter().enumerate() {
+                    let mut inner = sc.clone();
+                    let (stdin, from) = match feed.take() {
+                        Some((s, f)) => (Some(s), Some(f)),
+                        None if i > 0 => (Some(Stdin::Unknown), None),
+                        None => (None, None),
+                    };
+                    feed = match st {
+                        Node::Simple(s) => self.simple(s, &mut inner, stdin, from),
+                        other => {
+                            self.node(other, &mut inner, stdin);
+                            None
+                        }
+                    };
+                }
+            }
+            Node::Redirected(body, redirs) => {
+                let r = self.redirects(redirs, sc);
+                let start = self.out.invocations.len();
+                self.node(body, sc, r.stdin);
+                for p in r.out_procsubs {
+                    let mut inner = sc.clone();
+                    self.node(&p, &mut inner, Some(Stdin::Unknown));
+                }
+                // A group's redirect applies to every command in it; give it
+                // to the first so a rule sees it once.
+                if let Some(first) = self.out.invocations.get_mut(start) {
+                    first.writes.extend(r.writes);
+                } else if !r.writes.is_empty() {
+                    let mut inv = Invocation::new(vec![Arg::lit(":")], sc.cwd.clone());
+                    inv.writes = r.writes;
+                    self.out.invocations.push(inv);
+                }
+            }
+            Node::Function(name, body) => {
+                sc.funcs
+                    .insert(name.clone(), vec![Rc::new((**body).clone())]);
+            }
+            Node::Opaque {
+                construct: _,
+                words,
+            } => {
+                for w in words {
+                    self.word_subs(w, sc);
+                }
+            }
+        }
+    }
+
+    fn for_loop(&mut self, var: &str, words: Option<&[Word]>, body: &Node, sc: &mut Scope) {
+        let mut values: Option<Vec<String>> = Some(Vec::new());
+        match words {
+            None => values = None, // `for x; do`: the positional parameters
+            Some(ws) => {
+                for w in ws {
+                    self.word_subs(w, sc);
+                    let args = self.expand(w, sc);
+                    for a in args {
+                        match (a.text, a.glob, values.as_mut()) {
+                            (Some(t), false, Some(v)) => v.push(t),
+                            _ => values = None,
+                        }
+                    }
+                }
+            }
+        }
+        match values {
+            Some(vals) if !vals.is_empty() && vals.len() <= MAX_FOR_VALUES => {
+                let mut outcomes = Vec::new();
+                for v in &vals {
+                    let mut inner = sc.clone();
+                    inner.set(var, Some(v.clone()));
+                    self.node(body, &mut inner, None);
+                    outcomes.push(inner);
+                }
+                sc.merge(outcomes);
+                sc.set(var, vals.last().cloned());
+            }
+            Some(vals) if vals.is_empty() => {}
+            _ => {
+                sc.set(var, None);
+                let mut inner = sc.clone();
+                self.node(body, &mut inner, None);
+                sc.merge(vec![inner]);
+                sc.set(var, None);
+            }
+        }
+    }
+
+    /// Parse and walk a payload the shell would run. `same_shell`: `eval`,
+    /// `source` (cwd changes stick) vs. a child shell.
+    fn payload(&mut self, src: &str, sc: &mut Scope, same_shell: bool, class: &'static str) {
+        if self.depth >= MAX_DEPTH {
+            self.out.note("nesting-depth");
+            return;
+        }
+        match parse::parse_program(src) {
+            Ok(n) => {
+                self.depth += 1;
+                if same_shell {
+                    self.node(&n, sc, None);
+                } else {
+                    let mut inner = sc.clone();
+                    self.node(&n, &mut inner, None);
+                }
+                self.depth -= 1;
+            }
+            Err(_) => self.out.note(class),
+        }
+    }
+
+    /// Walk the command substitutions inside a word.
+    fn word_subs(&mut self, w: &Word, sc: &mut Scope) {
+        match &w.parts {
+            Some(parts) => self.parts_subs(parts, sc),
+            None => self.out.note("nested-parse-error"),
+        }
+    }
+
+    fn parts_subs(&mut self, parts: &[Part], sc: &mut Scope) {
+        for p in parts {
+            if let Part::CmdSub(src) = p {
+                self.payload(src, sc, false, "nested-parse-error");
+            }
+            if let Part::VarOr {
+                default: Some(d), ..
+            } = p
+            {
+                if d.contains("$(") || d.contains('`') {
+                    if let Some(parts) = parse::parse_word(d) {
+                        self.parts_subs(&parts, sc);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Expand one word to argument(s). Only a bare unquoted `$VAR` whose
+    /// value is known is field-split; anything else that would split is
+    /// unresolved.
+    fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
+        if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
+            if let Some(v) = sc.vars.get(n) {
+                return v.split_whitespace().map(Arg::lit).collect();
+            }
+        }
+        if let Some(words) = brace_alternatives(w) {
+            return words.iter().flat_map(|w| self.expand(w, sc)).collect();
+        }
+        vec![self.resolve(w, sc)]
+    }
+
+    fn resolve(&mut self, w: &Word, sc: &Scope) -> Arg {
+        let Some(parts) = &w.parts else {
+            return Arg::unknown(&w.raw);
+        };
+        let mut text = String::new();
+        let mut glob = false;
+        for (i, p) in parts.iter().enumerate() {
+            let piece: Option<&str> = match p {
+                Part::Lit { text: t, quoted } => {
+                    if !quoted && t.contains(['*', '?', '[']) {
+                        glob = true;
+                    }
+                    if !quoted && is_brace_expansion(t) {
+                        self.out.note("brace-expansion");
+                        return Arg::unknown(&w.raw);
+                    }
+                    Some(t)
+                }
+                Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
+                Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
+                Part::Var(n, quoted) => {
+                    let v = sc.vars.get(n).map(String::as_str);
+                    if !quoted && v.is_some_and(|v| v.contains(char::is_whitespace)) {
+                        self.out.note("word-splitting");
+                        None
+                    } else {
+                        v
+                    }
+                }
+                Part::VarOr { name, .. } => sc.vars.get(name).map(String::as_str),
+                _ => None,
+            };
+            match piece {
+                Some(t) => text.push_str(t),
+                None => return Arg::unknown(&w.raw),
+            }
+        }
+        Arg {
+            text: Some(text),
+            raw: w.raw.clone(),
+            glob,
+        }
+    }
+
+    fn abs(&self, a: &Arg, sc: &Scope) -> Option<String> {
+        match a.as_str() {
+            Some(t) if t.starts_with('/') => Some(repo::normalize(t)),
+            Some(t) => sc.cwd.as_deref().map(|c| repo::join(c, t)),
+            None => None,
+        }
+    }
+
+    /// Resolve redirects.
+    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope) -> Redirs {
+        let mut r = Redirs::default();
+        for red in rs {
+            match red {
+                Redirect::File { fd, op, target } => {
+                    self.word_subs(target, sc);
+                    let a = self.resolve(target, sc);
+                    let path = self.abs(&a, sc);
+                    match op {
+                        RedirectOp::Write | RedirectOp::Append | RedirectOp::ReadWrite => {
+                            match &path {
+                                None => self.out.note("redirect-target"),
+                                Some(p) => {
+                                    let parent = p.rsplit_once('/').map_or("/", |(d, _)| {
+                                        if d.is_empty() {
+                                            "/"
+                                        } else {
+                                            d
+                                        }
+                                    });
+                                    if !self.dir_exists(parent) && !parent.starts_with("/dev") {
+                                        r.fails = true;
+                                    }
+                                }
+                            }
+                            r.writes.push(Target {
+                                path,
+                                raw: target.raw.clone(),
+                            });
+                        }
+                        RedirectOp::Read if fd.is_none() || *fd == Some(0) => {
+                            if let Some(p) = &path {
+                                if !(self.exists)(p) && !sc.files.contains_key(p) {
+                                    r.fails = true;
+                                }
+                            }
+                            r.stdin = Some(Stdin::Unknown);
+                        }
+                        _ => {}
+                    }
+                }
+                Redirect::FdDup => {}
+                Redirect::HereDoc {
+                    fd,
+                    body,
+                    expand,
+                    body_parts,
+                } => {
+                    if fd.is_some() && *fd != Some(0) {
+                        continue;
+                    }
+                    if *expand {
+                        match body_parts {
+                            Some(parts) => {
+                                self.parts_subs(parts, sc);
+                                r.stdin = Some(Stdin::Text(body.clone()));
+                            }
+                            None => {
+                                self.out.note("nested-parse-error");
+                                r.stdin = Some(Stdin::Unknown);
+                            }
+                        }
+                    } else {
+                        r.stdin = Some(Stdin::Text(body.clone()));
+                    }
+                }
+                Redirect::HereString(w) => {
+                    self.word_subs(w, sc);
+                    let a = self.resolve(w, sc);
+                    r.stdin = Some(match a.text {
+                        Some(t) => Stdin::Text(t),
+                        None => Stdin::Unknown,
+                    });
+                }
+                Redirect::ProcSub { node, output } => {
+                    if *output {
+                        r.out_procsubs.push((**node).clone());
+                    } else {
+                        let mut inner = sc.clone();
+                        self.node(node, &mut inner, None);
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// Walk one simple command. Returns what it feeds a following pipeline
+    /// stage (its literal output if it is an `echo`/`printf`/`cat <<EOF`,
+    /// else unknown) and its command name.
+    fn simple(
+        &mut self,
+        s: &Simple,
+        sc: &mut Scope,
+        piped: Option<Stdin>,
+        from: Option<String>,
+    ) -> Feed {
+        // Substitutions run first, in the current cwd.
+        for a in &s.assigns {
+            if let Some(v) = &a.value {
+                self.word_subs(v, sc);
+            }
+        }
+        for w in &s.words {
+            self.word_subs(w, sc);
+        }
+        for p in &s.procsubs {
+            let mut inner = sc.clone();
+            self.node(p, &mut inner, None);
+        }
+        let mut r = self.redirects(&s.redirects, sc);
+        if r.stdin.is_none() {
+            r.stdin = piped;
+        }
+
+        let assigns: Vec<(String, Arg)> = s
+            .assigns
+            .iter()
+            .map(|a| {
+                let mut v = match &a.value {
+                    Some(w) => self.resolve(w, sc),
+                    None => Arg::unknown("(array)"),
+                };
+                if a.append {
+                    v.text = match (sc.vars.get(&a.name), v.text) {
+                        (Some(old), Some(new)) => Some(format!("{old}{new}")),
+                        _ => None,
+                    };
+                }
+                (a.name.clone(), v)
+            })
+            .collect();
+        let mut argv: Vec<Arg> = Vec::new();
+        for w in &s.words {
+            argv.extend(self.expand(w, sc));
+        }
+
+        if argv.is_empty() {
+            // Bare assignments set shell variables.
+            for (n, v) in assigns {
+                sc.set(&n, v.text);
+            }
+            if !r.writes.is_empty() {
+                let mut inv = Invocation::new(vec![Arg::lit(":")], sc.cwd.clone());
+                inv.writes = r.writes;
+                self.out.invocations.push(inv);
+            }
+            return None;
+        }
+
+        let mut inv = Invocation::new(argv, sc.cwd.clone());
+        inv.assigns = assigns;
+        inv.writes = r.writes;
+        inv.stdin = r.stdin;
+        inv.piped_from = from;
+        let mut extra = Vec::new();
+        self.peel(&mut inv, &mut extra);
+        if inv.argv.first().is_some_and(|a| a.text.is_none()) {
+            // `$CMD args`: anything could run, including a `cd`.
+            self.out.note("computed-command");
+        }
+        let name = inv.name().map(str::to_owned);
+        let func = inv
+            .argv
+            .first()
+            .and_then(Arg::as_str)
+            .filter(|_| inv.via.is_empty())
+            .and_then(|n| sc.funcs.get(n).cloned());
+        let feed = if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
+            // A redirect that cannot be opened stops the command, if the
+            // filesystem is as it looks now: the cwd is uncertain.
+            self.out.note("cd-target");
+            sc.cwd = None;
+            None
+        } else if let Some(bodies) = func {
+            self.call(&bodies, sc);
+            None
+        } else {
+            self.semantics(&inv, sc)
+        };
+        // Known content written to a file (`cat > x.sh <<EOF`).
+        if let Some(Stdin::Text(t)) = &feed {
+            for w in &inv.writes {
+                if let Some(p) = &w.path {
+                    sc.files.insert(p.clone(), t.clone());
+                }
+            }
+        }
+        if name.as_deref() == Some("tee") {
+            if let Some(Stdin::Text(t)) = &inv.stdin {
+                for a in inv.args().iter().filter(|a| !a.is_option()) {
+                    if let Some(p) = inv.path(a) {
+                        sc.files.insert(p, t.clone());
+                    }
+                }
+            }
+        }
+        let piped_out = feed.clone().unwrap_or(Stdin::Unknown);
+        self.out.invocations.push(inv);
+        self.out.invocations.extend(extra);
+        for p in r.out_procsubs {
+            let mut inner = sc.clone();
+            self.node(&p, &mut inner, Some(piped_out.clone()));
+        }
+        name.map(|n| (feed.unwrap_or(Stdin::Unknown), n))
+    }
+
+    /// Run a shell function's body in the caller's shell.
+    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope) {
+        if self.depth >= MAX_DEPTH {
+            self.out.note("function-recursion");
+            return;
+        }
+        self.depth += 1;
+        if let [body] = bodies {
+            self.node(body, sc, None);
+        } else {
+            let mut outcomes = Vec::new();
+            for b in bodies {
+                let mut inner = sc.clone();
+                self.node(b, &mut inner, None);
+                outcomes.push(inner);
+            }
+            sc.merge(outcomes);
+        }
+        self.depth -= 1;
+    }
+
+    /// Apply what the shell itself does with this command: `cd`, variable
+    /// builtins, `eval`, shells fed code, interpreters fed code. Returns
+    /// the literal text the command prints, for a following pipe stage.
+    fn semantics(&mut self, inv: &Invocation, sc: &mut Scope) -> Option<Stdin> {
+        let name = inv.name()?.to_owned();
+        let args = inv.args();
+        let in_shell = inv.in_shell();
+        match name.as_str() {
+            "cd" | "pushd" | "popd" if in_shell => self.cd(&name, args, sc),
+            "export" | "declare" | "typeset" | "local" | "readonly" if in_shell => {
+                let nameref = args.iter().any(|a| {
+                    a.as_str()
+                        .is_some_and(|t| t.starts_with('-') && t.contains('n'))
+                });
+                for a in args.iter().filter(|a| !a.is_option()) {
+                    let raw = a.as_str().unwrap_or(&a.raw);
+                    let Some((n, v)) = raw.split_once('=') else {
+                        if name == "readonly" {
+                            sc.readonly.insert(raw.to_owned());
+                        }
+                        continue;
+                    };
+                    let (n, append) = match n.strip_suffix('+') {
+                        Some(base) => (base, true),
+                        None => (n, false),
+                    };
+                    let n = n.split('[').next().unwrap_or(n).to_owned();
+                    let value = if nameref
+                        || append
+                        || a.text.is_none()
+                        || raw.contains('[') && raw.find('[') < raw.find('=')
+                    {
+                        None
+                    } else {
+                        Some(v.to_owned())
+                    };
+                    sc.set(&n, value);
+                    if name == "readonly" {
+                        sc.readonly.insert(n);
+                    }
+                }
+            }
+            "unset" if in_shell => {
+                for a in args.iter().filter(|a| !a.is_option()) {
+                    match a.as_str() {
+                        Some(t) => sc.set(t.split('[').next().unwrap_or(t), None),
+                        None => self.out.note("unset-computed"),
+                    }
+                }
+            }
+            "read" | "mapfile" | "readarray" | "getopts" | "printf" if in_shell => {
+                return self.assigning_builtin(&name, inv, sc);
+            }
+            "source" | "." if in_shell => {
+                let script = args.first().and_then(|a| inv.path(a));
+                match script.and_then(|p| sc.files.get(&p).cloned()) {
+                    Some(src) => self.payload(&src, sc, true, "shell-payload"),
+                    None => {
+                        // An unread file can set any variable.
+                        self.out.note("source");
+                        let home = sc.vars.get("HOME").cloned();
+                        sc.vars.clear();
+                        if let Some(h) = home {
+                            sc.vars.insert("HOME".to_owned(), h);
+                        }
+                    }
+                }
+            }
+            "eval" => {
+                if args.iter().all(|a| a.text.is_some()) {
+                    let src: Vec<&str> = args.iter().filter_map(Arg::as_str).collect();
+                    self.payload(&src.join(" "), sc, true, "eval-payload");
+                } else {
+                    self.out.note("eval-computed");
+                }
+            }
+            "echo" => {
+                let words: Option<Vec<&str>> = args
+                    .iter()
+                    .filter(|a| !(a.is("-n") || a.is("-e") || a.is("-E")))
+                    .map(Arg::as_str)
+                    .collect();
+                return Some(words.map_or(Stdin::Unknown, |w| Stdin::Text(w.join(" ") + "\n")));
+            }
+            "cat" if args.is_empty() || args.iter().all(|a| a.is("-")) => {
+                return inv.stdin.clone();
+            }
+            "mkdir" => {
+                for a in args.iter().filter(|a| !a.is_option()) {
+                    if let Some(p) = inv.path(a) {
+                        self.created.insert(p);
+                    }
+                }
+            }
+            "git" => {
+                // Directories git creates: `clone <url> [dir]`, `worktree add <path>`.
+                let pos: Vec<&Arg> = args.iter().filter(|a| !a.is_option()).collect();
+                let made = match pos
+                    .iter()
+                    .filter_map(|a| a.as_str())
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    ["clone", url] => Some(
+                        url.trim_end_matches('/')
+                            .rsplit(['/', ':'])
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(".git")
+                            .to_owned(),
+                    ),
+                    ["clone", _, dir, ..] => Some((*dir).to_owned()),
+                    ["worktree", "add", path, ..] => Some((*path).to_owned()),
+                    _ => None,
+                };
+                if let Some(p) = made
+                    .filter(|m| !m.is_empty())
+                    .and_then(|m| inv.path(&Arg::lit(&m)))
+                {
+                    self.created.insert(p);
+                }
+            }
+            "ssh" => self.ssh(inv, sc),
+            "su" => {
+                let mut it = args.iter();
+                while let Some(a) = it.next() {
+                    if a.is("-c") || a.is("--command") {
+                        match it.next().and_then(Arg::as_str) {
+                            Some(src) => self.payload(src, sc, false, "shell-payload"),
+                            None => self.out.note("shell-payload-computed"),
+                        }
+                        return None;
+                    }
+                }
+                self.stdin_payload(inv, sc);
+            }
+            n if SHELLS.contains(&n) => self.shell(inv, sc),
+            n if is_interpreter(n) => {
+                let inline = args.iter().any(|a| {
+                    a.as_str().is_some_and(|t| {
+                        matches!(t, "-c" | "-e" | "-E" | "-") || t.starts_with("-c")
+                    })
+                });
+                if inline || matches!(inv.stdin, Some(Stdin::Text(_))) {
+                    self.out.note("interpreter-payload");
+                }
+            }
+            _ => {
+                // A script this command wrote, run by path (`./x.sh`).
+                let first = inv.argv.first()?;
+                if first.as_str().is_some_and(|t| t.contains('/')) {
+                    if let Some(src) = inv.path(first).and_then(|p| sc.files.get(&p).cloned()) {
+                        if src.starts_with("#!")
+                            && !src.lines().next().is_some_and(|l| l.contains("sh"))
+                        {
+                            self.out.note("interpreter-payload");
+                        } else {
+                            self.payload(&src, sc, false, "shell-payload");
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn cd(&mut self, name: &str, args: &[Arg], sc: &mut Scope) {
+        let mut ops: Vec<&Arg> = Vec::new();
+        let mut no_cd = false;
+        let mut dashdash = false;
+        for a in args {
+            match a.as_str() {
+                Some("--") if !dashdash => dashdash = true,
+                Some("-n") if !dashdash && name != "cd" => no_cd = true,
+                Some(t)
+                    if !dashdash
+                        && t.starts_with('-')
+                        && t.len() > 1
+                        && !t[1..].starts_with(|c: char| c.is_ascii_digit()) => {}
+                _ => ops.push(a),
+            }
+        }
+        if name == "popd" {
+            match ops.first().and_then(|a| a.as_str()) {
+                Some(t) if t.starts_with('+') || t.starts_with('-') => {
+                    // Removes a stack entry; `+0`/`-<last>` would also cd.
+                    if t == "+0" {
+                        sc.cwd = None;
+                        self.out.note("dirstack");
+                    }
+                    sc.dirstack.pop();
+                }
+                _ if no_cd => {
+                    sc.dirstack.pop();
+                }
+                _ => {
+                    if let Some(d) = sc.dirstack.pop() {
+                        sc.cwd = d;
+                    }
+                    // An empty stack is an error: the cwd stays.
+                }
+            }
+            return;
+        }
+        if ops.len() > 1 {
+            return; // bash: too many arguments; nothing changes
+        }
+        let target = match ops.first() {
+            None if name == "cd" => sc.vars.get("HOME").cloned(),
+            None => {
+                // `pushd` alone swaps the top two entries.
+                let top = sc.dirstack.pop();
+                if let Some(t) = top {
+                    let cur = sc.cwd.take();
+                    sc.dirstack.push(cur);
+                    sc.cwd = t;
+                }
+                return;
+            }
+            Some(a) if a.is("-") && name == "cd" => sc.vars.get("OLDPWD").cloned(),
+            Some(a)
+                if name == "pushd"
+                    && a.as_str()
+                        .is_some_and(|t| t.starts_with('+') || t.starts_with('-')) =>
+            {
+                // Rotation: the new cwd is some stack entry.
+                sc.cwd = None;
+                self.out.note("dirstack");
+                return;
+            }
+            Some(a) => {
+                let p = self.abs(a, sc);
+                if p.is_none() {
+                    self.out.note("cd-target");
+                    sc.cwd = None;
+                    return;
+                }
+                p
+            }
+        };
+        let Some(target) = target else {
+            self.out.note("cd-target");
+            sc.cwd = None;
+            return;
+        };
+        if !self.dir_exists(&target) && !self.cd_chained {
+            // It may fail, or something this walk cannot see may create it.
+            self.out.note("cd-target");
+            sc.cwd = None;
+            return;
+        }
+        if name == "pushd" {
+            if no_cd {
+                sc.dirstack.push(Some(target));
+                return;
+            }
+            sc.dirstack.push(sc.cwd.clone());
+        }
+        if let Some(c) = sc.cwd.clone() {
+            sc.vars.insert("OLDPWD".to_owned(), c);
+        } else {
+            sc.vars.remove("OLDPWD");
+        }
+        sc.cwd = Some(target);
+    }
+
+    /// `read`, `mapfile`, `getopts`, `printf -v`: they assign variables from
+    /// input the guard cannot see.
+    fn assigning_builtin(&mut self, name: &str, inv: &Invocation, sc: &mut Scope) -> Option<Stdin> {
+        let args = inv.args();
+        match name {
+            "printf" => {
+                let mut it = args.iter().peekable();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        Some("-v") => {
+                            if let Some(t) = it.next().and_then(Arg::as_str) {
+                                sc.set(t.split('[').next().unwrap_or(t), None);
+                            }
+                            return None;
+                        }
+                        Some(t) if t.starts_with("-v") => {
+                            sc.set(t[2..].split('[').next().unwrap_or(""), None);
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+                // Plain printf: its output, when every argument is literal
+                // and holds no format directive.
+                let words: Option<Vec<&str>> = args.iter().map(Arg::as_str).collect();
+                return Some(match words {
+                    Some(w) if !w.is_empty() && !w[0].contains('%') && w.len() == 1 => {
+                        Stdin::Text(w[0].replace("\\n", "\n"))
+                    }
+                    _ => Stdin::Unknown,
+                });
+            }
+            "getopts" => {
+                if let Some(t) = args.get(1).and_then(Arg::as_str) {
+                    sc.set(t, None);
+                }
+            }
+            _ => {
+                // read / mapfile / readarray: every non-option operand, and
+                // the operand of -a.
+                let with_arg = [
+                    "-d", "-n", "-N", "-p", "-t", "-u", "-i", "-C", "-c", "-O", "-s",
+                ];
+                let mut it = args.iter();
+                let mut named = false;
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        Some("-a") => {
+                            if let Some(t) = it.next().and_then(Arg::as_str) {
+                                sc.set(t, None);
+                                named = true;
+                            }
+                        }
+                        Some(t) if with_arg.contains(&t) => {
+                            it.next();
+                        }
+                        Some(t) if t.starts_with('-') && t.len() > 1 => {
+                            if t.ends_with('a') {
+                                if let Some(v) = it.next().and_then(Arg::as_str) {
+                                    sc.set(v, None);
+                                    named = true;
+                                }
+                            }
+                        }
+                        Some(t) => {
+                            sc.set(t, None);
+                            named = true;
+                        }
+                        None => self.out.note("read-target"),
+                    }
+                }
+                if !named {
+                    sc.set(if name == "read" { "REPLY" } else { "MAPFILE" }, None);
+                }
+            }
+        }
+        None
+    }
+
+    /// `bash -c '…'`, `sh <<EOF`, `echo … | bash`, `bash x.sh` (written
+    /// earlier in this command).
+    fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
+        let args = inv.args();
+        let mut i = 0;
+        let mut c_flag = false;
+        while i < args.len() {
+            let Some(t) = args[i].as_str() else { break };
+            if t == "--" {
+                i += 1;
+                break;
+            }
+            if t.starts_with('-') || t.starts_with('+') {
+                if !t.starts_with("--") && t[1..].contains('c') {
+                    c_flag = true;
+                }
+                // `-o opt` / `-O opt` take an operand.
+                if matches!(t, "-o" | "-O" | "+o" | "+O" | "--rcfile" | "--init-file") {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if c_flag {
+            if let Some(a) = args.get(i) {
+                match (a.as_str(), &inv.xargs_input) {
+                    (Some(src), _) => self.payload(src, sc, false, "shell-payload"),
+                    (None, Some(input)) if a.raw == "{xargs-input}" => {
+                        for line in input.lines().filter(|l| !l.trim().is_empty()) {
+                            self.payload(line, sc, false, "shell-payload");
+                        }
+                    }
+                    (None, _) => self.out.note("shell-payload-computed"),
+                }
+            }
+            return;
+        }
+        if let Some(script) = args.get(i) {
+            // `bash script.sh`: runs a file; readable only if this command
+            // wrote it.
+            match inv.path(script).and_then(|p| sc.files.get(&p).cloned()) {
+                Some(src) => self.payload(&src, sc, false, "shell-payload"),
+                None if (script.text.is_none() || script.glob) && !sc.files.is_empty() => {
+                    self.out.note("script-computed");
+                }
+                None => {}
+            }
+            return;
+        }
+        self.stdin_payload(inv, sc);
+    }
+
+    /// A shell reading its program from stdin.
+    fn stdin_payload(&mut self, inv: &Invocation, sc: &mut Scope) {
+        match &inv.stdin {
+            Some(Stdin::Text(src)) => {
+                let src = src.clone();
+                self.payload(&src, sc, false, "shell-payload");
+            }
+            Some(Stdin::Unknown) => self.out.note("shell-stdin"),
+            None => {}
+        }
+    }
+
+    /// `ssh host 'cmd'` / `ssh host <<EOF`: a shell on another machine. Its
+    /// cwd and variables are unknown.
+    fn ssh(&mut self, inv: &Invocation, _sc: &mut Scope) {
+        let args = inv.args();
+        let with_arg = [
+            "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o",
+            "-p", "-Q", "-R", "-S", "-W", "-w", "-B",
+        ];
+        let mut i = 0;
+        while i < args.len() {
+            let Some(t) = args[i].as_str() else { break };
+            if with_arg.contains(&t) {
+                i += 2;
+            } else if t.starts_with('-') && t.len() > 1 {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let rest = args.get(i + 1..).unwrap_or(&[]);
+        let mut remote = Scope::default();
+        if rest.is_empty() {
+            self.stdin_payload(inv, &mut remote);
+            return;
+        }
+        let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
+        match words {
+            Some(w) => self.payload(&w.join(" "), &mut remote, true, "shell-payload"),
+            None => self.out.note("shell-payload-computed"),
+        }
+    }
+
+    /// Peel launchers off `inv.argv` in place. `find -exec` and similar add
+    /// separate invocations to `extra`.
+    fn peel(&mut self, inv: &mut Invocation, extra: &mut Vec<Invocation>) {
+        let mut xargs_replace: Option<String> = None;
+        for _ in 0..16 {
+            let Some(name) = inv.name().map(str::to_owned) else {
+                return;
+            };
+            let args: Vec<Arg> = inv.args().to_vec();
+            let peeled = match name.as_str() {
+                "sudo" | "doas" => self.peel_sudo(inv, &args),
+                "env" => self.peel_env(inv, &args),
+                "nice" => skip_opts(&args, &["-n", "--adjustment"], 0, |t| {
+                    t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit())
+                }),
+                "timeout" => {
+                    skip_opts(&args, &["-s", "--signal", "-k", "--kill-after"], 1, |_| false)
+                }
+                "nohup" | "builtin" => Some(0),
+                "time" => skip_opts(&args, &["-f", "--format", "-o", "--output"], 0, |_| false),
+                "exec" => skip_opts(&args, &["-a"], 0, |_| false),
+                "command" => {
+                    // `command -v x` / `-V` only looks the name up.
+                    if args.iter().any(|a| a.is("-v") || a.is("-V")) {
+                        return;
+                    }
+                    skip_opts(&args, &[], 0, |_| false)
+                }
+                "stdbuf" => skip_opts(&args, &["-i", "-o", "-e"], 0, |_| false),
+                "ionice" => skip_opts(&args, &["-c", "-n", "-p", "-P", "-u"], 0, |_| false),
+                "xargs" => {
+                    let at = self.peel_xargs(&args, &mut xargs_replace);
+                    if at.is_some() {
+                        inv.runtime_args = true;
+                        if let Some(Stdin::Text(t)) = inv.stdin.take() {
+                            inv.xargs_input = Some(t);
+                        }
+                    }
+                    at
+                }
+                "find" => {
+                    self.find_exec(inv, &args, extra);
+                    return;
+                }
+                _ => return,
+            };
+            match peeled {
+                Some(k) if k < args.len() => {
+                    inv.via.push(launcher_name(&name));
+                    inv.argv = args[k..].to_vec();
+                    if name == "xargs" {
+                        match xargs_replace.take() {
+                            // The input replaces the token in the arguments.
+                            Some(r) => {
+                                for a in inv.argv.iter_mut() {
+                                    if a.as_str().is_some_and(|t| t.contains(r.as_str())) {
+                                        *a = Arg::unknown("{xargs-input}");
+                                    }
+                                }
+                            }
+                            // Otherwise it is appended.
+                            None => inv.argv.push(Arg::unknown("{xargs-input}")),
+                        }
+                    }
+                }
+                Some(_) => return, // the launcher alone (`sudo -v`, `env`)
+                None => {
+                    self.out.note("launcher-option");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn peel_sudo(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+        let with_arg = [
+            "-u",
+            "-g",
+            "-C",
+            "-h",
+            "-p",
+            "-r",
+            "-t",
+            "-U",
+            "-D",
+            "-T",
+            "-R",
+            "--user",
+            "--group",
+            "--close-from",
+            "--host",
+            "--prompt",
+            "--role",
+            "--type",
+            "--other-user",
+            "--chdir",
+            "--command-timeout",
+            "--chroot",
+        ];
+        let mut shell_mode = false;
+        let mut i = 0;
+        while i < args.len() {
+            let Some(t) = args[i].as_str() else {
+                if args[i].is_option() {
+                    self.out.note("launcher-option");
+                }
+                return Some(i);
+            };
+            if t == "--" {
+                i += 1;
+                break;
+            }
+            if t == "-D" || t == "--chdir" {
+                inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                if inv.cwd.is_none() {
+                    self.out.note("launcher-cwd");
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(d) = t.strip_prefix("--chdir=") {
+                inv.cwd = inv.path(&Arg::lit(d));
+                i += 1;
+                continue;
+            }
+            if with_arg.contains(&t) {
+                i += 2;
+                continue;
+            }
+            if t == "--shell" || t == "--login" {
+                shell_mode = true;
+                i += 1;
+                continue;
+            }
+            if t.starts_with("--") {
+                i += 1; // --preserve-env[=…], --non-interactive, …
+                continue;
+            }
+            if t.starts_with('-') && t.len() > 1 {
+                if t[1..].contains(['s', 'i']) {
+                    shell_mode = true;
+                }
+                i += 1;
+                continue;
+            }
+            if is_assignment(t) {
+                inv.assigns.push(split_assign(&args[i]));
+                i += 1;
+                continue;
+            }
+            return Some(i);
+        }
+        if i >= args.len() && shell_mode {
+            // `sudo -s` / `sudo -i` alone: a root shell reading stdin.
+            inv.via.push("sudo");
+            inv.argv = vec![Arg::lit("sh")];
+        }
+        Some(i)
+    }
+
+    fn peel_env(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+        let mut i = 0;
+        while i < args.len() {
+            let Some(t) = args[i].as_str() else {
+                if args[i].is_option() {
+                    self.out.note("launcher-option");
+                    return None;
+                }
+                return Some(i);
+            };
+            match t {
+                "--" => return Some(i + 1),
+                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
+                "-u" | "--unset" => i += 2,
+                "-C" | "--chdir" => {
+                    inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                    if inv.cwd.is_none() {
+                        self.out.note("launcher-cwd");
+                    }
+                    i += 2;
+                }
+                "-S" | "--split-string" => {
+                    self.out.note("env-split-string");
+                    return None;
+                }
+                _ if t.starts_with("--chdir=") => {
+                    inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
+                    i += 1;
+                }
+                _ if t.starts_with("--unset=") => i += 1,
+                _ if t.starts_with("-C") && t.len() > 2 => {
+                    inv.cwd = inv.path(&Arg::lit(&t[2..]));
+                    i += 1;
+                }
+                _ if t.starts_with('-') && t.len() > 1 => {
+                    // A flag cluster such as `-iC dir`.
+                    if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                        i += 1;
+                        continue;
+                    }
+                    if t[1..].ends_with('C')
+                        && t[1..t.len() - 1]
+                            .chars()
+                            .all(|c| matches!(c, 'i' | '0' | 'v'))
+                    {
+                        inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                        i += 2;
+                        continue;
+                    }
+                    return None;
+                }
+                _ if is_assignment(t) => {
+                    inv.assigns.push(split_assign(&args[i]));
+                    i += 1;
+                }
+                _ => return Some(i),
+            }
+        }
+        Some(i)
+    }
+
+    fn peel_xargs(&mut self, args: &[Arg], replace: &mut Option<String>) -> Option<usize> {
+        let with_arg = [
+            "-L",
+            "-n",
+            "-P",
+            "-s",
+            "-d",
+            "-E",
+            "-a",
+            "--arg-file",
+            "--delimiter",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--max-lines",
+            "--eof",
+            "--process-slot-var",
+        ];
+        let mut i = 0;
+        let mut at = None;
+        while i < args.len() {
+            let t = args[i].as_str()?;
+            if t == "--" {
+                at = Some(i + 1);
+                break;
+            }
+            if t == "-I" || t == "--replace" {
+                *replace = args.get(i + 1).and_then(Arg::as_str).map(str::to_owned);
+                i += 2;
+                continue;
+            }
+            if let Some(r) = t.strip_prefix("--replace=") {
+                *replace = Some(r.to_owned());
+                i += 1;
+                continue;
+            }
+            if let Some(r) = t.strip_prefix("-I").or_else(|| t.strip_prefix("-i")) {
+                *replace = Some(if r.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    r.to_owned()
+                });
+                i += 1;
+                continue;
+            }
+            if with_arg.contains(&t) {
+                i += 2;
+                continue;
+            }
+            if t.starts_with('-') && t.len() > 1 {
+                i += 1;
+                continue;
+            }
+            at = Some(i);
+            break;
+        }
+        Some(at.unwrap_or(i))
+    }
+
+    /// `find … -exec cmd {} ;` and friends: each command is an invocation.
+    fn find_exec(&mut self, inv: &Invocation, args: &[Arg], extra: &mut Vec<Invocation>) {
+        let mut i = 0;
+        while i < args.len() {
+            let is_exec = args[i]
+                .as_str()
+                .is_some_and(|t| matches!(t, "-exec" | "-execdir" | "-ok" | "-okdir"));
+            if !is_exec {
+                i += 1;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < args.len() && !(args[end].is(";") || args[end].is("+")) {
+                end += 1;
+            }
+            if end > start {
+                let argv: Vec<Arg> = args[start..end]
+                    .iter()
+                    .map(|a| {
+                        if a.is("{}") {
+                            Arg::unknown("{}")
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect();
+                let mut e = Invocation::new(argv, inv.cwd.clone());
+                e.assigns = inv.assigns.clone();
+                e.via = vec!["find"];
+                e.runtime_args = true;
+                extra.push(e);
+            }
+            i = end + 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Redirs {
+    writes: Vec<Target>,
+    stdin: Option<Stdin>,
+    /// A redirect that cannot be opened: the command does not run.
+    fails: bool,
+    /// `> >(cmd)`: walked after the command, fed its output.
+    out_procsubs: Vec<Node>,
+}
+
+/// Most words one brace list may expand to.
+const MAX_BRACE_WORDS: usize = 8;
+
+/// Expand the first plain brace list (`{a,b}`, no nesting) in an unquoted
+/// literal part into one word per alternative. Ranges (`{1..3}`) and nested
+/// lists are left alone (and later recorded as unresolved).
+fn brace_alternatives(w: &Word) -> Option<Vec<Word>> {
+    let parts = w.parts.as_ref()?;
+    // Bound the product: at most two lists of MAX_BRACE_WORDS each.
+    let lists: usize = parts
+        .iter()
+        .map(|p| match p {
+            Part::Lit {
+                text,
+                quoted: false,
+            } => text.matches('{').count(),
+            _ => 0,
+        })
+        .sum();
+    if lists > 2 {
+        return None;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        let Part::Lit {
+            text,
+            quoted: false,
+        } = p
+        else {
+            continue;
+        };
+        let Some(open) = text.find('{') else { continue };
+        let Some(len) = text[open..].find('}') else {
+            continue;
+        };
+        let inner = &text[open + 1..open + len];
+        if !inner.contains(',') || inner.contains('{') || inner.contains("..") {
+            continue;
+        }
+        let alts: Vec<&str> = inner.split(',').collect();
+        if alts.len() > MAX_BRACE_WORDS {
+            return None;
+        }
+        let (pre, post) = (&text[..open], &text[open + len + 1..]);
+        return Some(
+            alts.iter()
+                .map(|alt| {
+                    let mut np = parts.clone();
+                    np[i] = Part::Lit {
+                        text: format!("{pre}{alt}{post}"),
+                        quoted: false,
+                    };
+                    Word {
+                        raw: w.raw.clone(),
+                        parts: Some(np),
+                    }
+                })
+                .collect(),
+        );
+    }
+    None
+}
+
+/// `{a,b}` or `{1..3}`: expands to several words.
+fn is_brace_expansion(t: &str) -> bool {
+    let Some(open) = t.find('{') else {
+        return false;
+    };
+    let Some(close) = t[open..].find('}') else {
+        return false;
+    };
+    let inner = &t[open + 1..open + close];
+    inner.contains(',') || inner.contains("..")
+}
+
+fn launcher_name(n: &str) -> &'static str {
+    match n {
+        "sudo" => "sudo",
+        "doas" => "doas",
+        "env" => "env",
+        "nice" => "nice",
+        "timeout" => "timeout",
+        "nohup" => "nohup",
+        "builtin" => "builtin",
+        "time" => "time",
+        "exec" => "exec",
+        "command" => "command",
+        "stdbuf" => "stdbuf",
+        "ionice" => "ionice",
+        "xargs" => "xargs",
+        _ => "launcher",
+    }
+}
+
+fn is_assignment(t: &str) -> bool {
+    match t.split_once('=') {
+        Some((n, _)) => {
+            !n.is_empty()
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !n.starts_with(|c: char| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+fn split_assign(a: &Arg) -> (String, Arg) {
+    let t = a.as_str().unwrap_or_default();
+    let (n, v) = t.split_once('=').unwrap_or((t, ""));
+    (n.to_owned(), Arg::lit(v))
+}
+
+/// Skip a launcher's options. `with_arg` options take an operand; then
+/// `positional` operands (timeout's duration) are skipped. Returns the index
+/// of the inner command, or `None` on an option it does not know.
+fn skip_opts(
+    args: &[Arg],
+    with_arg: &[&str],
+    positional: usize,
+    extra_flag: impl Fn(&str) -> bool,
+) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].as_str()?;
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if !t.starts_with('-') || t == "-" {
+            break;
+        }
+        if with_arg.contains(&t) {
+            i += 2;
+            continue;
+        }
+        if t.starts_with("--") || extra_flag(t) {
+            i += 1;
+            continue;
+        }
+        // Glued short option with operand (`-n10`, `-oL`) or a flag cluster.
+        let short = &t[..2];
+        if with_arg.contains(&short)
+            || t.len() == 2
+            || t[1..].chars().all(|c| c.is_ascii_alphabetic())
+        {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some(i + positional)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str, cwd: &str) -> Walk {
+        let exists = |p: &str| !p.contains("missing");
+        walk(&parse::parse_program(src).unwrap(), Some(cwd), Some("/home/u"), &exists)
+    }
+
+    fn names(w: &Walk) -> Vec<String> {
+        w.invocations
+            .iter()
+            .map(|i| {
+                i.argv
+                    .iter()
+                    .map(|a| a.text.clone().unwrap_or("?".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    fn cwd_of(w: &Walk, cmd: &str) -> Option<String> {
+        let i = names(w)
+            .iter()
+            .position(|n| n == cmd)
+            .unwrap_or_else(|| panic!("{cmd} not in {:?}", names(w)));
+        w.invocations[i].cwd.clone()
+    }
+
+    #[test]
+    fn cd_flows_through_lists_not_subshells() {
+        let w = run("cd /a && (cd b; touch x) && rm y", "/start");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/a/b"));
+        assert_eq!(cwd_of(&w, "rm y").as_deref(), Some("/a"));
+    }
+
+    #[test]
+    fn uncertain_cd_becomes_unknown() {
+        let w = run("false && cd /a; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x"), None);
+        let w = run("cd /a & touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        // A missing directory: the cd may fail, or be created unseen.
+        let w = run("cd /missing; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x"), None);
+        // In a chain, what follows runs only if the cd worked.
+        let w = run("cd /missing && touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/missing"));
+        let w = run("mkdir -p /missing/d && cd /missing/d && touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/missing/d"));
+        let w = run("cd /a /b; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+    }
+
+    #[test]
+    fn tilde_and_home_resolve() {
+        let w = run("cd ~/x && rm -rf $HOME/y", "/s");
+        assert_eq!(cwd_of(&w, "rm -rf /home/u/y").as_deref(), Some("/home/u/x"));
+        let w = run("HOME=/r; echo hi > ~/f", "/s");
+        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/r/f"));
+    }
+
+    #[test]
+    fn functions_run_where_called() {
+        let w = run("g() { rm -f a; }; cd /usr && g", "/s");
+        assert_eq!(cwd_of(&w, "rm -f a").as_deref(), Some("/usr"));
+        let w = run("f() { echo x; }; f() { rm -f b; }; f", "/s");
+        assert!(names(&w).contains(&"rm -f b".to_string()));
+        assert!(!names(&w).contains(&"echo x".to_string()));
+    }
+
+    #[test]
+    fn launchers_peel() {
+        let w = run("sudo -u x env -C /t FOO=1 timeout -s 9 5 nice -n 3 rm -rf z", "/s");
+        let i = &w.invocations[0];
+        assert_eq!(i.name(), Some("rm"));
+        assert_eq!(i.cwd.as_deref(), Some("/t"));
+        assert_eq!(i.via, vec!["sudo", "env", "timeout", "nice"]);
+        assert!(i.assign("FOO").is_some_and(|a| a.is("1")));
+        let w = run("X=\"timeout 5\"; $X git commit", "/s");
+        assert_eq!(w.invocations[0].name(), Some("git"));
+    }
+
+    #[test]
+    fn payloads_are_reparsed() {
+        let w = run("bash -c 'cd /q && rm -rf a' ; eval \"git status\"", "/s");
+        assert_eq!(cwd_of(&w, "rm -rf a").as_deref(), Some("/q"));
+        // bash -c ran in a child: the cd did not stick.
+        assert_eq!(cwd_of(&w, "git status").as_deref(), Some("/s"));
+    }
+
+    #[test]
+    fn substitutions_and_heredocs_to_shells() {
+        let w = run("x=$(git rev-parse HEAD)\nbash <<'EOF'\nrm -rf b\nEOF\n", "/s");
+        assert!(names(&w).contains(&"rm -rf b".to_string()));
+        assert!(names(&w).contains(&"git rev-parse HEAD".to_string()));
+        let w = run("cat > /s/x.sh <<'EOF'\nrm -rf c\nEOF\nbash /s/x.sh", "/s");
+        assert!(names(&w).contains(&"rm -rf c".to_string()), "{:?}", names(&w));
+        let w = run("cat > >(bash) <<'EOF'\nrm -rf d\nEOF", "/s");
+        assert!(names(&w).contains(&"rm -rf d".to_string()), "{:?}", names(&w));
+        let w = run("sudo -s <<'EOF'\nrm -rf e\nEOF", "/s");
+        assert!(names(&w).contains(&"rm -rf e".to_string()), "{:?}", names(&w));
+        let w = run("ssh h 'rm -rf f'", "/s");
+        assert!(names(&w).contains(&"rm -rf f".to_string()), "{:?}", names(&w));
+    }
+
+    #[test]
+    fn interpreter_heredoc_is_opaque() {
+        let w = run("cd ~/x && python3 - <<'EOF'\nimport os\nEOF\n", "/s");
+        assert!(w.unresolved.contains(&"interpreter-payload"));
+        assert_eq!(w.invocations[1].cwd.as_deref(), Some("/home/u/x"));
+    }
+
+    #[test]
+    fn find_exec_and_xargs() {
+        let w = run("find . -name x -exec rm -rf {} + ; ls | xargs -0 rm -f", "/s");
+        let n = names(&w);
+        assert!(n.contains(&"rm -rf ?".to_string()), "{n:?}");
+        assert!(n.contains(&"rm -f ?".to_string()), "{n:?}");
+        let w = run("xargs -I{} sh -c {} <<'EOF'\nrm -rf g\nEOF", "/s");
+        assert!(names(&w).contains(&"rm -rf g".to_string()), "{:?}", names(&w));
+    }
+
+    #[test]
+    fn echo_piped_to_shell() {
+        let w = run("echo 'rm -rf q' | sh", "/s");
+        assert!(names(&w).contains(&"rm -rf q".to_string()));
+    }
+
+    #[test]
+    fn assignments_and_assigning_builtins() {
+        let w = run("D=/tmp/x; rm -rf \"$D\"/y", "/s");
+        assert!(w.invocations[0].argv[2].is("/tmp/x/y"));
+        for src in [
+            "d=/tmp/a; read d < /etc/f; rm -rf \"$d\"",
+            "d=/tmp/a; printf -v d /etc; rm -rf \"$d\"",
+            "d=/tmp/a; d[0]=/etc; rm -rf \"$d\"",
+            "d=/tmp/a; false && d=/etc; rm -rf \"$d\"",
+            "d=/tmp/a; for d in /etc; do :; done; rm -rf \"$d\"",
+        ] {
+            let w = run(src, "/s");
+            let rm = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("rm"))
+                .unwrap();
+            assert!(!rm.argv[2].is("/tmp/a"), "{src}: {:?}", rm.argv[2]);
+        }
+        let w = run("readonly B=x; B=y; echo \"$B\"", "/s");
+        assert!(w
+            .invocations
+            .iter()
+            .any(|i| i.argv.get(1).is_some_and(|a| a.is("x"))));
+    }
+}
