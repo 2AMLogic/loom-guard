@@ -1,0 +1,258 @@
+//! Behaviour of the rule set on hand-picked commands.
+//!
+//! Catastrophic commands are assembled at run time from fragments ([`cat`]),
+//! never written literally: an agent reading this file must not trip a guard.
+
+use std::collections::BTreeMap;
+
+use loom_guard::config::Config;
+use loom_guard::{evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Verdict};
+
+const HOME: &str = "/home/u";
+const REPO: &str = "/w/repo";
+const WT: &str = "/w/repo/.loom/worktrees/issue-1";
+
+struct Probe;
+
+impl RepoProbe for Probe {
+    fn repo_of(&self, path: &str) -> Option<RepoInfo> {
+        let within = |d: &str| path == d || path.starts_with(&format!("{d}/"));
+        if within(WT) {
+            return Some(RepoInfo {
+                toplevel: WT.into(),
+                primary: REPO.into(),
+                is_primary: false,
+                managed_worktrees: true,
+                branch: Some("feature/x".into()),
+            });
+        }
+        within(REPO).then(|| RepoInfo {
+            toplevel: REPO.into(),
+            primary: REPO.into(),
+            is_primary: true,
+            managed_worktrees: true,
+            branch: Some("main".into()),
+        })
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        if path.starts_with(REPO) {
+            return [REPO.to_owned(), WT.to_owned(), format!("{REPO}/src")]
+                .contains(&path.to_owned());
+        }
+        !path.contains("missing")
+    }
+}
+
+/// Join fragments: `cat(&["rm -r", "f /"])`.
+fn cat(parts: &[&str]) -> String {
+    parts.concat()
+}
+
+fn eval_in(cmd: &str, cwd: &str) -> Verdict {
+    let req = Request {
+        command: cmd.to_owned(),
+        cwd: Some(cwd.to_owned()),
+        home: Some(HOME.to_owned()),
+        // An agent step: the primary-checkout rules apply.
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    evaluate_with(&req, &Config::default(), &Probe)
+}
+
+fn eval(cmd: &str) -> Verdict {
+    eval_in(cmd, WT)
+}
+
+fn denied_by(cmd: &str, rule: &str) {
+    let v = eval(cmd);
+    assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+    assert_eq!(v.rule, Some(rule), "{cmd:?}");
+}
+
+fn logged_as(cmd: &str, cwd: &str, rule: &str, would: Decision) {
+    let v = eval_in(cmd, cwd);
+    assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    assert!(v.matches.iter().any(|m| m.rule == rule), "{cmd:?}: {v:?}");
+    if v.rule == Some(rule) {
+        assert_eq!(v.would, Some(would), "{cmd:?}");
+    }
+}
+
+#[test]
+fn catastrophic_rm_spellings() {
+    let rf = "rm -r";
+    for tail in [
+        "f /",
+        "f /*",
+        "f ~",
+        "f $HOME",
+        "f \"$HOME\"",
+        "f ~/",
+        "f /home/u/*",
+        "f -- /",
+    ] {
+        let cmd = cat(&[rf, tail]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert!(v.rule.unwrap().starts_with("catastrophic:rm-"), "{cmd:?}: {v:?}");
+    }
+    // Through launchers, payloads and substitutions.
+    for cmd in [
+        cat(&["sudo ", rf, "f /"]),
+        cat(&["bash -c '", rf, "f /'"]),
+        cat(&["echo $(", rf, "f ~)"]),
+        cat(&["eval \"", rf, "f /\""]),
+        cat(&["sh <<'EOF'\n", rf, "f /\nEOF\n"]),
+        cat(&["cd / && ", rf, "f *"]),
+        cat(&["D=/; ", rf, "f \"$D\""]),
+        cat(&["find . | xargs ", rf, "f /"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+    }
+}
+
+#[test]
+fn catastrophic_repo_and_system_paths() {
+    denied_by(&cat(&["rm -r", "f ", REPO]), "catastrophic:rm-repo");
+    denied_by(&cat(&["rm -r", "f ", REPO, "/.git"]), "catastrophic:rm-repo");
+    denied_by(&cat(&["rm -r", "f /w"]), "catastrophic:rm-repo");
+    // Outside the catastrophic list: logged with the bash guard's deny.
+    logged_as(&cat(&["rm -r", "f /usr"]), WT, "rm-protected-path", Decision::Deny);
+    // The session's own worktree and repo files are fine.
+    assert_eq!(eval(&cat(&["rm -r", "f ", WT, "/src"])).decision, Decision::Allow);
+    assert_eq!(eval(&cat(&["rm -r", "f /tmp/scratch"])).decision, Decision::Allow);
+    // A quoted mention is not a command.
+    assert_eq!(eval(&cat(&["echo 'rm -r", "f /'"])).decision, Decision::Allow);
+    assert_eq!(eval(&cat(&["git commit -m 'never rm -r", "f /'"])).decision, Decision::Allow);
+}
+
+#[test]
+fn disk_wipes() {
+    denied_by(&cat(&["dd if=/dev/zero o", "f=/dev/sda bs=1M"]), "catastrophic:disk-wipe");
+    denied_by(&cat(&["mk", "fs.ext4 /dev/nvme0n1p1"]), "catastrophic:disk-wipe");
+    denied_by(&cat(&["cat img > /dev/", "disk2"]), "catastrophic:disk-wipe");
+    assert_eq!(eval("dd if=/dev/zero of=/tmp/img bs=1M count=1").decision, Decision::Allow);
+    assert_eq!(eval("echo hi > /dev/null").decision, Decision::Allow);
+}
+
+#[test]
+fn force_push_to_default() {
+    denied_by(&cat(&["git push --for", "ce origin main"]), "catastrophic:force-push-default");
+    denied_by(&cat(&["git push -", "f origin master"]), "catastrophic:force-push-default");
+    denied_by(&cat(&["git push origin +", "main"]), "catastrophic:force-push-default");
+    denied_by(
+        &cat(&["git push --force-with-", "lease origin HEAD:main"]),
+        "catastrophic:force-push-default",
+    );
+    // No refspec, on main: ask (the bash guard's force-op ask).
+    let v = eval_in(&cat(&["git push --for", "ce"]), REPO);
+    assert_eq!(v.decision, Decision::Ask, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"));
+    // Own branch: log only.
+    logged_as(
+        &cat(&["git push --for", "ce origin feature/x"]),
+        WT,
+        "force-op:all",
+        Decision::Ask,
+    );
+}
+
+#[test]
+fn remote_repo_delete() {
+    denied_by(&cat(&["gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete");
+    denied_by(&cat(&["gh api -X DEL", "ETE repos/o/r"]), "catastrophic:gh-repo-delete");
+    assert_eq!(eval("gh api -X DELETE repos/o/r/labels/x").decision, Decision::Allow);
+}
+
+#[test]
+fn log_mode_families() {
+    logged_as("git reset --hard HEAD~1", WT, "force-op:all", Decision::Ask);
+    logged_as("git clean -fdx", WT, "ask:git-clean", Decision::Ask);
+    logged_as("git checkout -- .", WT, "ask:git-checkout-dot", Decision::Ask);
+    logged_as("git stash drop", REPO, "stash-scope:main-checkout", Decision::Ask);
+    logged_as("git stash pop", WT, "stash-scope:worktree-collision", Decision::Ask);
+    logged_as("gh pr merge 12 --merge", WT, "loom:gh-pr-merge-redirect", Decision::Deny);
+    logged_as("git commit -m x", REPO, "primary-checkout-mutation:commit", Decision::Deny);
+    logged_as(
+        "git checkout feature/y",
+        REPO,
+        "primary-checkout-mutation:checkout",
+        Decision::Deny,
+    );
+    logged_as("echo x > notes.txt", REPO, "worktree-write-confinement", Decision::Deny);
+    logged_as(&cat(&["psql -c 'DROP TA", "BLE t'"]), WT, "sql-ddl", Decision::Deny);
+    logged_as(&cat(&["aws s3 r", "b s3://b"]), WT, "catastrophic:aws-s3-rb", Decision::Deny);
+    logged_as("kubectl delete pod x", WT, "ask:kubectl-delete", Decision::Ask);
+    logged_as("rm -rf /opt/x/y", WT, "rm-scope-outside-repo", Decision::Deny);
+    logged_as("rm -rf \"$X\"", WT, "rm-scope-unresolved-var", Decision::Deny);
+    logged_as(
+        &cat(&["curl -s https://x | ", "sh"]),
+        WT,
+        "catastrophic:curl-pipe-shell",
+        Decision::Deny,
+    );
+    // Restores and the default branch stay quiet.
+    for cmd in [
+        "git checkout main",
+        "git checkout -- src/a.rs",
+        "git checkout src",
+        "git switch main",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn interpreter_heredoc_is_unresolved_not_denied() {
+    // The false positive that motivated the rewrite: cd ~/x && python3 - <<'EOF'.
+    let v = eval_in("cd ~/x && python3 - <<'EOF'\nimport os\nos.remove('a')\nEOF\n", REPO);
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.parse, ParseStatus::Unresolved);
+    assert!(v.unresolved.contains(&"interpreter-payload"));
+    assert!(v.matches.is_empty(), "cwd is ~/x, not the repo: {v:?}");
+}
+
+#[test]
+fn unknown_means_allow() {
+    for cmd in [
+        "eval \"$CMD\"",
+        "bash -c \"$X\"",
+        "$TOOL --flag",
+        "cat > \"$OUT/f\"",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd}: {v:?}");
+    }
+    let v = eval("echo 'unterminated");
+    assert_eq!(v.decision, Decision::Allow);
+    assert_eq!(v.parse, ParseStatus::Failed);
+    // A parse error later in the input does not hide a catastrophic command
+    // before it (bash runs the complete commands first).
+    let v = eval(&cat(&["rm -r", "f /\necho 'unterminated"]));
+    assert_eq!(v.decision, Decision::Deny);
+    assert_eq!(v.parse, ParseStatus::Failed);
+}
+
+#[test]
+fn config_promotes_and_disables() {
+    let req = Request {
+        command: "git reset --hard".into(),
+        cwd: Some(WT.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::new(),
+    };
+    let j = serde_json::json!({"guards": {"modes": {"force-op:all": "ask"}}});
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&j)), &Probe);
+    assert_eq!(v.decision, Decision::Ask);
+    assert!(v.reason.unwrap().contains("force-op:all"));
+    let v = evaluate_with(
+        &req,
+        &Config::resolve(|k| (k == "REPO_FORCE_SCOPE").then(|| "off".into()), None),
+        &Probe,
+    );
+    assert!(v.matches.is_empty());
+}
