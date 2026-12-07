@@ -7,6 +7,64 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Fixed
+
+- A command after a block nested past the cap (200 levels) is judged again
+  ([#5](https://github.com/2AMLogic/loom-guard/issues/5)). Before, only the
+  text before the outermost too-deep construct was judged, and everything
+  after it was allowed. Now the nesting scanner also splits the command into
+  top-level segments, at newlines and at the control operators `;`, `&`, `|`,
+  `&&`, `||`, `|&`, `;;` and `;&` met at nesting depth zero, outside quotes,
+  escapes and comments (the `&` of `>&`, `<&` and `&>`, and the `|` of `>|`,
+  are redirections and do not split). A segment that nests past the cap is cut
+  where its outermost too-deep construct starts, keeping the text before it
+  (`:` if none); every other segment, and every separator, is kept as written.
+  The result is parsed and judged as one command, so a `cd` or an assignment
+  before the deep block still applies after it. If that does not parse, it is
+  parsed again with each over-deep segment replaced by `:` whole, and then the
+  whole-line fallback runs. As before, the verdict records `parse=failed` and
+  `nesting-depth`, and only catastrophic-tier rules enforce. Still allowed
+  unjudged: commands inside the deep block or after it in the same segment,
+  and everything after a block that is never closed.
+- The nesting scanner skips heredoc bodies (from the newline after `<<WORD`
+  or `<<-WORD` to the line holding only `WORD`; `<<<` is a here-string), and
+  keeps each body in the segment of the command that opens it. An apostrophe
+  in a body no longer opens a quote that hides a deep block after it, and a
+  heredoc opened inside a cut block has its body cut with it.
+- No input can overflow the parser's stack. Besides the nesting cap, the text
+  handed to the parser holds at most 20,000 openers (`{`, `(`, and the words
+  `if`, `while`, `until`, `for`, `case` and `select`), counted blind to quotes,
+  comments and heredocs. A command over that budget goes through the same
+  segment path: segments are kept in order while they fit, and a segment
+  that does not fit is replaced by `:`; the verdict records `parse=failed`
+  and `nesting-depth`. Before, a block 100,000 levels deep after a heredoc
+  holding an apostrophe aborted the process (SIGABRT) in both hook and
+  `--verdict` modes.
+
+### Changed
+
+- The parity corpus is recopied from Loom commit `ea1dc14`, after
+  [loom#17219](https://github.com/2AMLogic/loom/pull/17219) encoded
+  catastrophic command words at the source
+  ([#4](https://github.com/2AMLogic/loom-guard/issues/4)). It has 4,104 rows;
+  agreement is 3,746 of 4,095 judged rows (91%), against 3,748 of 4,097 for
+  the copy it replaces. 60 rows that Loom's own check still lets through (a
+  recursive or forced remove right after `{{NL}}`, and force pushes of `main` with
+  `-with-lease`, of `HEAD` or with no refspec) are encoded here;
+  `tests/corpus/README.md` lists them and both sha256 sums.
+
+### Added
+
+- Test `committed_corpus_holds_no_literal_catastrophic_spelling`: it fails if
+  a line of the corpus, `REPORT.md` or the corpus README holds a catastrophic
+  spelling (Loom's list, with `{` and `}` as word boundaries, `{{NL}}` read
+  as a newline, and any forced `git push` of `main`, `master`, `HEAD` or no
+  refspec), or if a corpus row trips a catastrophic-tier rule when each `{{}}`
+  is read as a space rather than nothing
+  ([#4](https://github.com/2AMLogic/loom-guard/issues/4)).
+
 ## [0.1.0] - 2026-12-07
 
 First release: the Rust guard, ready to run in shadow mode next to the bash

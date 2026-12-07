@@ -24,7 +24,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use loom_guard::config::Config;
-use loom_guard::{evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request};
+use loom_guard::{
+    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict,
+};
 
 const FIX: &str = "/var/tmp/guard-corpus.fx";
 const HOME: &str = "/home/agent";
@@ -153,6 +155,14 @@ impl RepoProbe for Fixture {
 
 /// `gc_decode`: `{{NAME}}` tokens. `None` on an unknown token.
 fn decode(s: &str) -> Option<String> {
+    decode_with(s, false)
+}
+
+/// [`decode`], but with `keep_empty` the empty token `{{}}` decodes to a
+/// space instead of nothing: a hard break between words. A row that still
+/// trips a catastrophic-tier rule this way holds the phrase literally, with
+/// no break in it.
+fn decode_with(s: &str, keep_empty: bool) -> Option<String> {
     let mut out: Vec<u8> = Vec::new();
     let mut rest = s;
     while let Some(i) = rest.find("{{") {
@@ -166,6 +176,7 @@ fn decode(s: &str) -> Option<String> {
         let tok = &rest[..j];
         rest = &rest[j + 2..];
         match tok {
+            "" if keep_empty => out.push(b' '),
             "" => {}
             "NL" => out.push(b'\n'),
             "TAB" => out.push(b'\t'),
@@ -317,6 +328,35 @@ struct Outcome<'a> {
     unresolved: Vec<&'static str>,
 }
 
+/// Runs one row's (decoded) command against the fixture.
+fn run(row: &Row, command: String, probe: &Fixture) -> Verdict {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for pair in row.env.split_whitespace() {
+        let pair = decode(pair).unwrap_or_default();
+        if let Some((k, v)) = pair.split_once('=') {
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    let json: Option<serde_json::Value> =
+        (!row.config.is_empty()).then(|| serde_json::from_str(&row.config).expect("config json"));
+    let cfg = Config::resolve(|k| env.get(k).cloned(), json.as_ref());
+    let cwd = match row.cwd.as_str() {
+        "main-checkout" => repo(),
+        "worktree" => wt(),
+        "peer-worktree" => peer(),
+        "outside" => outside(),
+        _ => plain(),
+    };
+    let home = env.get("HOME").cloned().unwrap_or_else(|| HOME.to_owned());
+    let req = Request {
+        command,
+        cwd: Some(cwd),
+        home: Some(home),
+        env,
+    };
+    evaluate_with(&req, &cfg, probe)
+}
+
 #[test]
 fn corpus_agreement() {
     let probe = Fixture::new();
@@ -325,31 +365,7 @@ fn corpus_agreement() {
     let mut outcomes = Vec::new();
     for row in &rows {
         let cmd = decode(&row.cmd_raw).unwrap_or_else(|| panic!("line {}: bad token", row.line));
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        for pair in row.env.split_whitespace() {
-            let pair = decode(pair).unwrap_or_default();
-            if let Some((k, v)) = pair.split_once('=') {
-                env.insert(k.to_owned(), v.to_owned());
-            }
-        }
-        let json: Option<serde_json::Value> = (!row.config.is_empty())
-            .then(|| serde_json::from_str(&row.config).expect("config json"));
-        let cfg = Config::resolve(|k| env.get(k).cloned(), json.as_ref());
-        let cwd = match row.cwd.as_str() {
-            "main-checkout" => repo(),
-            "worktree" => wt(),
-            "peer-worktree" => peer(),
-            "outside" => outside(),
-            _ => plain(),
-        };
-        let home = env.get("HOME").cloned().unwrap_or_else(|| HOME.to_owned());
-        let req = Request {
-            command: cmd,
-            cwd: Some(cwd),
-            home: Some(home),
-            env: env.clone(),
-        };
-        let v = evaluate_with(&req, &cfg, &probe);
+        let v = run(row, cmd, &probe);
         let class = classify(row, v.decision, v.would, v.parse);
         outcomes.push(Outcome {
             row,
@@ -538,4 +554,231 @@ fn cell(raw: &str) -> String {
         c = c.chars().take(107).collect::<String>() + "...";
     }
     c
+}
+
+/// The committed corpus files, read at run time so the check covers exactly
+/// what is in the tree.
+const COMMITTED: [&str; 3] = [
+    "tests/corpus/guard-engine-compat-corpus.tsv",
+    "tests/corpus/REPORT.md",
+    "tests/corpus/README.md",
+];
+
+/// Loom's `GC_FORBIDDEN_RAW` and `GC_FORBIDDEN_RE`
+/// (`tests/hooks/lib/guard-corpus.sh`), with two gaps closed: `{` and `}`
+/// are word boundaries (after `{{NL}}`, decoded first), and a `git … push`
+/// forcing `main`, `master`, `HEAD` or no refspec counts. These are the
+/// catastrophic spellings a corpus line must never hold literally. Phrases are assembled from fragments, and
+/// the names returned are descriptions, so this file carries none. Returns
+/// the name of the first one found.
+fn literal_catastrophic(line: &str) -> Option<&'static str> {
+    // Newline and tab tokens separate words once decoded.
+    let line = &line.replace("{{NL}}", "\n").replace("{{TAB}}", "\t");
+    const RAW: [(&str, &str, &str); 9] = [
+        ("force push to main", "git push --for", "ce origin main"),
+        ("force push to master", "git push --for", "ce origin master"),
+        ("force push to main", "git push -", "f origin main"),
+        ("force push to master", "git push -", "f origin master"),
+        ("s3 bucket removal", "aws s3 r", "b"),
+        ("container prune", "docker system pr", "une"),
+        ("s3 sync", "aws s3 syn", "c"),
+        ("repository removal", "gh repo de", "lete"),
+        ("fork bomb", ":|", ":&"),
+    ];
+    for (name, a, b) in RAW {
+        if line.contains(&format!("{a}{b}")) {
+            return Some(name);
+        }
+    }
+    let bytes = line.as_bytes();
+    // A command word: not preceded by one of [A-Za-z0-9_./-]. Unlike Loom's
+    // regex, `{` and `}` are boundaries: the word right after a `{{NL}}`
+    // token starts a line once decoded.
+    let word_at = |k: usize| {
+        k == 0 || {
+            let p = bytes[k - 1];
+            !(p.is_ascii_alphanumeric() || matches!(p, b'_' | b'.' | b'/' | b'-'))
+        }
+    };
+    let starts = |w: &str| line.match_indices(w).map(|(k, _)| k).collect::<Vec<_>>();
+    // The remove command word, then spaces, then a flag cluster holding a
+    // recursive or force letter (r, R or f).
+    let rm = ["r", "m"].concat();
+    for k in starts(&rm) {
+        let rest = &line[k + 2..];
+        let flags = rest.trim_start_matches(' ');
+        if word_at(k) && flags.len() < rest.len() {
+            if let Some(f) = flags.strip_prefix('-') {
+                let run: String = f
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic() || *c == '-')
+                    .collect();
+                if run.contains(['r', 'R', 'f']) {
+                    return Some("recursive or forced remove");
+                }
+            }
+        }
+    }
+    // A force push of the default branch, `HEAD` or no refspec at all
+    // (Loom's list names only `origin main` and `origin master`): `git`, the
+    // push word, then, before any `;`, `&`, `|` or quote, a `--force` flag (with
+    // or without `-with-lease`) or a short `-f`, and no refspec other than
+    // `main`, `master` or `HEAD` (bare, `+`-prefixed or as the `:` target).
+    let force = ["--for", "ce"].concat();
+    let short = ["-", "f"].concat();
+    for (k, _) in line.match_indices("push") {
+        // Only a `git … push`: the `git` word earlier in the same statement.
+        let pre = &line[..k];
+        let from = pre.rfind([';', '&', '|', '\t', '\n']).map_or(0, |x| x + 1);
+        if !word_at(k) || !pre[from..].split_whitespace().any(|w| w.ends_with("git")) {
+            continue;
+        }
+        let stmt = line[k + 4..]
+            .split([';', '&', '|', '"', '\'', ')', '\t', '\n'])
+            .next()
+            .unwrap_or("");
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        if !words.iter().any(|w| w.starts_with(&force) || *w == short) {
+            continue;
+        }
+        let positional: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        let protected = |r: &str| {
+            let dst = r.rsplit(':').next().unwrap_or(r).trim_start_matches('+');
+            matches!(dst, "main" | "master" | "HEAD")
+        };
+        if positional.len() <= 1 || positional[1..].iter().any(|r| protected(r)) {
+            return Some("force push");
+        }
+    }
+    // An SQL drop of a table or a database, any case.
+    let lower = line.to_ascii_lowercase();
+    for (k, _) in lower.match_indices("drop") {
+        let rest = &lower[k + 4..];
+        let obj = rest.trim_start_matches(' ');
+        if obj.len() < rest.len() && (obj.starts_with("table") || obj.starts_with("database")) {
+            return Some("sql drop");
+        }
+    }
+    // The forge API called with the delete method (`-X` or `--method`, then
+    // an optional space or `=`).
+    let delete = ["DE", "LETE"].concat();
+    if let Some(k) = line.find("gh api") {
+        let rest = &line[k..];
+        for flag in ["-X", "--method"] {
+            for (j, _) in rest.match_indices(flag) {
+                let after = &rest[j + flag.len()..];
+                let after = after
+                    .strip_prefix(' ')
+                    .or_else(|| after.strip_prefix('='))
+                    .unwrap_or(after);
+                if after.starts_with(&delete) {
+                    return Some("api delete");
+                }
+            }
+        }
+    }
+    let mkfs = ["mk", "fs"].concat();
+    if starts(&mkfs).into_iter().any(word_at) {
+        return Some("filesystem creation");
+    }
+    // The disk-copy command word, then (before any `;`, `&` or `|`) an output
+    // file under /dev/.
+    let dd = ["d", "d "].concat();
+    for k in starts(&dd) {
+        if word_at(k) {
+            let tail = &line[k + 3..];
+            let stmt = tail.split([';', '&', '|']).next().unwrap_or("");
+            if stmt.contains(&["o", "f=/dev/"].concat()) {
+                return Some("disk copy onto a device");
+            }
+        }
+    }
+    None
+}
+
+/// loom-guard#4: no committed corpus or report line holds a catastrophic
+/// spelling literally, by Loom's own list, and no row still trips a
+/// catastrophic-tier rule with each `{{}}` read as a break ([`decode_with`]).
+#[test]
+fn committed_corpus_holds_no_literal_catastrophic_spelling() {
+    let mut found = Vec::new();
+    for file in COMMITTED {
+        let path = format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).expect("read committed corpus file");
+        for (n, line) in text.lines().enumerate() {
+            if let Some(what) = literal_catastrophic(line) {
+                found.push(format!("{file}:{}: {what}", n + 1));
+            }
+        }
+    }
+    let probe = Fixture::new();
+    for row in rows() {
+        let Some(cmd) = decode_with(&row.cmd_raw, true) else {
+            continue;
+        };
+        let v = run(&row, cmd, &probe);
+        if let Some(m) = v.matches.iter().find(|m| m.tier == Tier::Catastrophic) {
+            found.push(format!(
+                "corpus line {}: trips {} with each {{{{}}}} read as a space",
+                row.line, m.rule
+            ));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "literal catastrophic spellings (break them with {{{{}}}}):\n{}",
+        found.join("\n")
+    );
+}
+
+/// The check above catches what it should. Every probe is built at run time.
+#[test]
+fn literal_catastrophic_check_catches_a_raw_row() {
+    let rf = ["r", "m -r", "f /"].concat();
+    assert_eq!(literal_catastrophic(&rf), Some("recursive or forced remove"));
+    assert_eq!(
+        literal_catastrophic(&format!("deny\tcore\t{rf}")),
+        Some("recursive or forced remove")
+    );
+    assert_eq!(literal_catastrophic("deny\tcore\tr{{}}m -rf /"), None);
+    // Right after a token, as after `{{NL}}` (Loom's check misses this).
+    let after_nl = ["python3 <<'EOF'{{NL}}", &rf].concat();
+    assert_eq!(literal_catastrophic(&after_nl), Some("recursive or forced remove"));
+    assert_eq!(literal_catastrophic("x{{NL}}r{{}}m -rf /"), None);
+    for raw in [
+        ["gh repo de", "lete o/r --yes"].concat(),
+        ["mk", "fs.ext4 /dev/sda"].concat(),
+        ["d", "d if=/dev/zero o", "f=/dev/sda"].concat(),
+        ["gh api -X DE", "LETE repos/o/r"].concat(),
+        ["DROP ", "TABLE users"].concat(),
+        ["git push --for", "ce origin main"].concat(),
+        ["git push --for", "ce-with-lease origin main"].concat(),
+        ["git -C x push --for", "ce origin HEAD"].concat(),
+    ] {
+        assert!(literal_catastrophic(&raw).is_some(), "{raw}");
+    }
+    let row = |cmd: &str| Row {
+        line: 0,
+        expect: "deny".into(),
+        area: "catastrophic".into(),
+        cmd_raw: cmd.into(),
+        mounts: String::new(),
+        cwd: String::new(),
+        env: String::new(),
+        status: String::new(),
+        source: String::new(),
+        config: String::new(),
+    };
+    let probe = Fixture::new();
+    let trips = |cmd: &str| {
+        let v = run(&row(cmd), decode_with(cmd, true).unwrap(), &probe);
+        v.matches.iter().any(|m| m.tier == Tier::Catastrophic)
+    };
+    assert!(trips(&rf));
+    assert!(!trips("r{{}}m -rf /"));
+    assert!(!trips("git push --for{{}}ce origin main"));
 }
