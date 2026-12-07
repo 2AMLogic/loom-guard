@@ -157,9 +157,15 @@ To install by hand, or in an installer (Repo Skills' `install.sh
    not match or has no line:
 
    ```sh
-   grep "  loom-guard-$target.tar.gz\$" SHA256SUMS | sha256sum -c -
-   # macOS: ... | shasum -a 256 -c -
+   line=$(grep "  loom-guard-$target.tar.gz\$" SHA256SUMS)
+   [ "$(printf '%s\n' "$line" | grep -c .)" = 1 ] || { echo "no single SHA256SUMS line" >&2; exit 1; }
+   printf '%s\n' "$line" | sha256sum -c -
+   # macOS: printf '%s\n' "$line" | shasum -a 256 -c -
    ```
+
+   Check that exactly one line matched before verifying it. macOS also ships a
+   BSD `/sbin/sha256sum` that exits 0 when its input is empty, so piping a grep
+   that found nothing straight into `sha256sum -c` would pass silently.
 
 4. Extract the binary and install it executable:
 
