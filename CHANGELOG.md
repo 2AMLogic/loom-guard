@@ -16,10 +16,13 @@ guards ([loom#17177](https://github.com/2AMLogic/loom/issues/17177)).
 
 - Guard engine: commands are parsed with `brush-parser` (loom ADR 0028), and
   every simple command that would run is walked, including substitutions,
-  `bash -c` and `eval` payloads, wrapper commands and `cd` tracking. The guard
-  never denies on a guess: an unresolved target matches no rule, and when
-  parsing fails only the catastrophic tier is still checked, line by line;
-  everything else drops to `log`. The verdict records the parse status.
+  `bash -c` and `eval` payloads, wrapper commands and `cd` tracking. As
+  shipped, the guard does not deny on a guess. A target it cannot resolve is
+  matched only by `log`-mode rules (`rm-scope-unresolved-var`,
+  `worktree-write-confinement-unresolved-var`). When parsing fails, the guard
+  judges the longest run of whole lines that parses, and only catastrophic-tier
+  matches there can deny. Every other match drops to `log`. The verdict records
+  the parse status.
 - 61 rules with stable ids. Only the catastrophic tier is enforced: removing
   `/`, the home directory, the repo root or `.git`; wiping a disk;
   force-pushing the default branch (an implicit push to it asks); deleting a
