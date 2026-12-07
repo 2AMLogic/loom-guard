@@ -1,0 +1,34 @@
+# Working in loom-guard
+
+This repo owns the destructive-command guard that Loom and Repo Skills share.
+The cross-cutting 2AM rules live in
+[`2AMLogic/2am` `CLAUDE.md`](https://github.com/2AMLogic/2am/blob/main/CLAUDE.md);
+these are the local ones.
+
+## Rules
+
+- **The crate is a pure library.** No telemetry, network, forge or config-store
+  dependency in `loom-guard`'s library. It takes a command, a cwd and a
+  resolved config, and returns a `Verdict`. Recording belongs to the caller
+  (`loom-daemon`).
+- **Rule ids are stable.** A rule's id is part of the telemetry contract.
+  Never reuse or rename an id: add a new one and retire the old one.
+- **Unknown means log and allow.** If the parser can't parse a command, or a
+  write target can't be resolved, the verdict is `allow`, with `parse=failed` or
+  `resolved=false` recorded. Never deny on a guess.
+- **Every rule ships in `log` mode.** Promoting a rule to `ask` or `deny` is a
+  one-line change to its default mode, and the PR must cite its verdict
+  telemetry (fires, workarounds, sampled real catches).
+- **The corpus is the spec.** Every behaviour change adds or updates rows in
+  `tests/corpus/`. Never commit a literal catastrophic command: build it at
+  runtime, as the corpus does, so an agent reading the file doesn't trip a
+  guard.
+- **Latency budget:** p99 ≤ 5 ms per Bash call on a Linux fleet host,
+  including process start. Benchmarks guard it.
+- **Shell is for hooks only.** The only shell in this repo is the
+  one-line hook shims that `exec` the binary. No logic goes in them.
+
+## Building
+
+Use a private `CARGO_TARGET_DIR` per worktree. On robb-studio, put it under
+`/Volumes/Stripe/agent-targets/`. Merge commits only; see the 2am rules.
