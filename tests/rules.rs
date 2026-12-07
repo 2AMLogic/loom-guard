@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 
 use loom_guard::config::Config;
-use loom_guard::{evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Verdict};
+use loom_guard::{
+    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Verdict, MAX_NESTING,
+};
 
 const HOME: &str = "/home/u";
 const REPO: &str = "/w/repo";
@@ -382,6 +384,90 @@ fn deep_nesting_does_not_hide_a_catastrophic_command_after_it() {
     // `<<-` strips leading tabs from the delimiter line.
     let v = eval(&cat(&["cat <<-EOF\nit's\n\tEOF\n", &deep, "; ", &rf]));
     assert_eq!(v.decision, Decision::Deny, "{v:?}");
+}
+
+/// loom-guard#11: a bracket inside a double-quoted string is text, not
+/// nesting. A run of more than `MAX_NESTING` of them used to keep the
+/// scanner's depth raised after the closing quote, so a catastrophic command
+/// after it was allowed unjudged with `parse=failed`.
+#[test]
+fn quoted_brackets_do_not_hide_a_catastrophic_command_after_them() {
+    let rf = cat(&["rm -r", "f /"]);
+    let many = MAX_NESTING + 1;
+    for run in [
+        "(".repeat(many),
+        "{".repeat(many),
+        ")".repeat(many),
+        format!("{}{}", "( {".repeat(many), "} )".repeat(many)),
+    ] {
+        for sep in ["; ", " && ", " || ", "\n", " & ", " | "] {
+            let cmd = cat(&["echo \"", &run, "\"", sep, &rf]);
+            let v = eval(&cmd);
+            assert_eq!(v.decision, Decision::Deny, "{sep:?}: {v:?}");
+            assert_eq!(v.rule, Some("catastrophic:rm-root"), "{sep:?}");
+            // Nothing nests any more, so the whole command is judged.
+            assert_eq!(v.parse, ParseStatus::Understood, "{sep:?}: {v:?}");
+        }
+        // Among other arguments, with a real deep block after it that still
+        // cuts, so the verdict is failed with the nesting recorded.
+        let deep = format!("{}echo hi{}", "{ ".repeat(many), "; }".repeat(many));
+        let v = eval(&cat(&["echo \"", &run, "\"; ", &deep, "; ", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed);
+        assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+        // Single quotes too.
+        let v = eval(&cat(&["echo '", &run, "'; ", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+
+    // Code inside a quote still nests: `"$( { … } )"`, `"${x:-$( … )}"` and
+    // `` "`{ … }`" ``. A catastrophic command inside is not judged (the
+    // documented gap), and one after the closing quote is.
+    for (open, close) in [("\"$(", " )\""), ("\"${x:-$(", " )}\""), ("\"`", "`\"")] {
+        let braces = format!("{}echo hi{}", "{ ".repeat(MAX_NESTING), "; }".repeat(MAX_NESTING));
+        let v = eval(&cat(&["echo ", open, &braces, close]));
+        assert_eq!(v.decision, Decision::Allow, "{open}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed);
+        assert!(v.unresolved.contains(&"nesting-depth"), "{open}: {v:?}");
+        let inner = format!("{}{rf}{}", "{ ".repeat(MAX_NESTING), "; }".repeat(MAX_NESTING));
+        let v = eval(&cat(&["echo ", open, &inner, close]));
+        assert_eq!(v.decision, Decision::Allow, "{open}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed);
+        let v = eval(&cat(&["echo ", open, &braces, close, "; ", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{open}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed);
+        assert!(v.unresolved.contains(&"nesting-depth"), "{open}: {v:?}");
+    }
+}
+
+/// loom-guard#11: `<<` inside `$(( ))` is a shift, not a heredoc. The lines
+/// after `echo $((1<<2))` used to be skipped as a heredoc body, so a deep
+/// block there was never counted.
+#[test]
+fn arithmetic_shift_is_not_a_heredoc() {
+    let rf = cat(&["rm -r", "f /"]);
+    let many = MAX_NESTING + 1;
+    let deep = format!("{}echo hi{}", "{ ".repeat(many), "; }".repeat(many));
+    // The block on the line after the shift is counted and cut, so the
+    // command after it is judged, with the nesting recorded.
+    let v = eval(&cat(&["echo $((1<<2))\n", &deep, "; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Failed);
+    assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+    let inside = format!("{}{rf}{}", "{ ".repeat(many), "; }".repeat(many));
+    let v = eval(&cat(&["echo $((1<<2))\n", &inside]));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Failed);
+    assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+    // Arithmetic is not nesting either: its parentheses, unquoted or inside
+    // double quotes, do not count.
+    let parens = format!("{}1{}", "(".repeat(many), ")".repeat(many));
+    for arith in [format!("$(({parens}))"), format!("\"$(({parens}))\"")] {
+        let v = eval(&cat(&["echo ", &arith, "; ", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
 }
 
 #[test]
