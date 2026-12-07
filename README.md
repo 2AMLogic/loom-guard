@@ -121,6 +121,62 @@ category names as prefixes.
 | `loom:gh-pr-merge-redirect` | standard | log | deny | — |
 | `cargo-clean-scope-outside-repo` | standard | log | deny | cargoClean |
 
+## Install
+
+Each `v*` tag publishes the binary on its
+[GitHub Release](https://github.com/2AMLogic/loom-guard/releases) as one
+archive per target plus a `SHA256SUMS` file covering them all:
+
+| Host | Target | Asset |
+|---|---|---|
+| Linux x86_64 | `x86_64-unknown-linux-musl` | `loom-guard-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64 | `aarch64-unknown-linux-musl` | `loom-guard-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Apple silicon | `aarch64-apple-darwin` | `loom-guard-aarch64-apple-darwin.tar.gz` |
+
+The Linux binaries are static (musl), so they run on any distribution and
+glibc. Each archive holds `loom-guard` and `LICENSE` at its top level.
+
+To install by hand, or in an installer (Repo Skills' `install.sh
+--guard-engine=rust` implements exactly these steps):
+
+1. Map the host to a target: `uname -s` / `uname -m` of `Linux` / `x86_64` →
+   `x86_64-unknown-linux-musl`; `Linux` / `aarch64` or `arm64` →
+   `aarch64-unknown-linux-musl`; `Darwin` / `arm64` → `aarch64-apple-darwin`.
+   Any other host has no release binary.
+2. Download the archive and `SHA256SUMS` from the same release:
+
+   ```sh
+   version=0.1.0                      # the pinned release, without the v
+   target=x86_64-unknown-linux-musl   # from step 1
+   base=https://github.com/2AMLogic/loom-guard/releases/download/v$version
+   curl -fsSLO "$base/loom-guard-$target.tar.gz"
+   curl -fsSLO "$base/SHA256SUMS"
+   ```
+
+3. Verify the archive against its line in `SHA256SUMS`, and stop if it does
+   not match or has no line:
+
+   ```sh
+   grep "  loom-guard-$target.tar.gz\$" SHA256SUMS | sha256sum -c -
+   # macOS: ... | shasum -a 256 -c -
+   ```
+
+4. Extract the binary and install it executable:
+
+   ```sh
+   tar -xzf "loom-guard-$target.tar.gz" loom-guard
+   install -m 0755 loom-guard <destination>/loom-guard
+   ```
+
+Pin one version and verify every download; never install from `latest`.
+
+## Releasing
+
+Add a `## [x.y.z]` section to [`CHANGELOG.md`](CHANGELOG.md), set the same
+version in `Cargo.toml`, merge, then push the tag `vx.y.z`. The release
+workflow refuses a tag that disagrees with `Cargo.toml` or has no changelog
+section, and uses that section as the release notes.
+
 ## Status
 
 Under construction (loom#17177). The parity corpus and its agreement report
