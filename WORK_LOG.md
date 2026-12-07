@@ -12,6 +12,11 @@ _None yet._
 
 ### 2026-12-07
 
+- **Issue #11** (closed): Nesting scanner: unmatched ( inside double quotes hides the commands after it
+- **PR #12**: fix: count only code toward the nesting cap inside quotes
+- **Issue #5** (closed): Judge top-level segments after an over-deep block instead of allowing the whole command
+- **Issue #4** (closed): Re-copy the parity corpus from loom once it is encoded at the source (11 literal rows)
+- **PR #10**: Recopy the parity corpus and judge segments past the nesting cap (0.1.1)
 - **PR #7**: README: require exactly one SHA256SUMS line before verifying
 - **PR #6**: Release v0.1.0
 - **PR #3**: Rust guard core: parser adapter, scoped walk, rule table, corpus report
