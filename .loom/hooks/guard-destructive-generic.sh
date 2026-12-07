@@ -155,7 +155,7 @@ _loom_hook_log_dir() {
         local d=""
         d="$(git rev-parse --git-common-dir 2>/dev/null)" || d=""
         if [[ -n "$d" ]]; then
-            d="$(cd "$d/.." 2>/dev/null && pwd)" || d=""
+            d="$(CDPATH='' cd -- "$d/.." 2>/dev/null && pwd)" || d=""
         fi
         if [[ -n "$d" ]]; then
             HOOK_LOG_DIR="$d/.loom/logs"
@@ -217,9 +217,53 @@ log_hook_error() {
 # One-liner to summarize fires by pattern (AC — full tooling is #3772):
 #   jq -r '.pattern' .loom/logs/guard-decisions.log | sort | uniq -c | sort -rn
 # =============================================================================
+
+# guard.verdict telemetry (epic #17177): every deny/ask, independent of the
+# decision-log toggle, becomes one `guard.verdict` span in the execution's trace
+# journal, written by `loom-daemon guards verdict` (loom-daemon/src/
+# guard_verdict.rs: verdict, rule family, stable rule id, a 12-hex hash of the
+# command; never the command itself, which goes on stdin, not argv). Skipped
+# with no spawn unless this session is inside a traced execution and the binary
+# resolves. Fire-and-forget: every failure is silent and the verdict, already
+# decided by the caller, never depends on it. Returns 0 unconditionally.
+guard_verdict_telemetry() {
+    [[ -n "${LOOM_TRACE_CONTEXT_FILE:-}" && -n "${LOOM_TRACEPARENT:-}" ]] || return 0
+    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    { printf '%s' "$COMMAND" | "$bin" guards verdict --verdict "$1" --rule "$2" >/dev/null 2>&1; } 2>/dev/null || true
+    return 0
+}
+
+# Rust guard shadow (epic #17177, ADR 0028): the Rust guard (loom-guard,
+# linked into loom-daemon) judges the same call beside this one and records a
+# `guard.shadow` span when it would act, could not fully read the command, or
+# disagrees with this guard (loom-daemon/src/guard_shadow.rs). This guard
+# stays the enforcer. Installed as an EXIT trap below, only inside a traced
+# execution and unless LOOM_GUARD_RUST_SHADOW is off, so it sees every exit
+# path: deny()/ask() (which set the two globals through log_guard_decision)
+# and every silent allow. It runs after the decision JSON is written, prints
+# nothing (stdout and stderr go to /dev/null), and the binary stops itself at
+# its own deadline (--deadline-ms, 50 ms by default; no timeout(1) on macOS).
+# guards.rustShadow in config is read by the binary, so the default-on case
+# costs no jq here. The original stdin ($INPUT) goes on stdin, never argv.
+_GUARD_BASH_VERDICT=allow
+_GUARD_BASH_RULE=""
+# requires-daemon: guard optional   #17177 — shadow only; an older daemon's "unrecognized subcommand" exit is discarded, so the bash verdict stands and no guard.shadow span is written.
+# shellcheck disable=SC2329  # invoked from the EXIT trap installed below
+rust_guard_shadow() {
+    local bin="${LOOM_DAEMON_SELF_BIN:-loom-daemon}"
+    command -v "$bin" >/dev/null 2>&1 || return 0
+    { printf '%s' "$INPUT" | "$bin" guard bash --shadow \
+        --bash-verdict "$_GUARD_BASH_VERDICT" --bash-rule "$_GUARD_BASH_RULE" >/dev/null 2>&1; } 2>/dev/null || true
+    return 0
+}
+
 log_guard_decision() {
     # Args: <decision> <tier> <pattern-tag>. The command is read from the global
     # $COMMAND and redacted here. Returns 0 unconditionally.
+    _GUARD_BASH_VERDICT="$1"
+    _GUARD_BASH_RULE="${3:-$1}"
+    guard_verdict_telemetry "$1" "${3:-$1}" || true
     decision_log_enabled || return 0
     local decision="$1" tier="$2" tag="${3:-$1}"
     local ts redacted line
@@ -262,6 +306,15 @@ trap 'log_hook_error "Unexpected error on line ${LINENO}: ${BASH_COMMAND:-unknow
 # Read stdin safely — if cat or jq fails, the ERR trap fires and we allow
 INPUT=$(cat 2>/dev/null) || INPUT=""
 
+# Rust guard shadow (epic #17177): see rust_guard_shadow above. Two env reads,
+# no fork, outside a traced execution or with LOOM_GUARD_RUST_SHADOW off.
+if [[ -n "$INPUT" && -n "${LOOM_TRACE_CONTEXT_FILE:-}" && -n "${LOOM_TRACEPARENT:-}" ]]; then
+    case "${LOOM_GUARD_RUST_SHADOW:-}" in
+        0|false|no|off) ;;
+        *) trap 'rust_guard_shadow' EXIT ;;
+    esac
+fi
+
 # Verify jq is available before attempting to parse
 if ! command -v jq &>/dev/null; then
     log_hook_error "jq not found in PATH — allowing command (cannot parse input)"
@@ -282,7 +335,7 @@ CWD=$(echo "$INPUT" | jq -r '.cwd // empty' 2>/dev/null) || CWD=""
 _CHAMPION_STATE_RE='\$\(git rev-parse --git-common-dir\)/(loom-champion-(pin|facts)-pr-[0-9]+(\.json)?)([^A-Za-z0-9._/-]|$)'
 _CHAMPION_COMMON_DIR=""
 if [[ -n "$CWD" && -d "$CWD" ]]; then
-    _CHAMPION_COMMON_DIR=$(cd "$CWD" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || _CHAMPION_COMMON_DIR=""
+    _CHAMPION_COMMON_DIR=$(cd "$CWD" 2>/dev/null && CDPATH='' cd -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P) || _CHAMPION_COMMON_DIR=""
 fi
 if [[ -n "$_CHAMPION_COMMON_DIR" && "$COMMAND" == *'$(git rev-parse --git-common-dir)/loom-champion-'* ]]; then
     _cs_rest="$COMMAND"
@@ -12022,6 +12075,129 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
         }
     }
 }
+# sw_is_intro(w) -- a word after which bash expects a command, so that a `(`
+# directly after it opens a subshell (#17077). `{` and `!` count only as whole
+# words; a `)` or `{` that merely ENDS a word (a case-item closer `a)`, a
+# function header `f()`, `f(){`) is recognised by sw_mid_open() through lastc.
+function sw_is_intro(w) {
+    return (w == "!" || w == "{" || w == "if" || w == "then" || w == "elif" || w == "else" || \
+            w == "while" || w == "until" || w == "do" || w == "time" || w == "coproc" || w == "function")
+}
+# sw_is_cont(w, prev) -- a word that keeps a command expected after an
+# introducer: a further `!` or `{`, and the one option the `time` keyword takes.
+function sw_is_cont(w, prev) {
+    return (w == "!" || w == "{" || (w == "-p" && prev == "time"))
+}
+# sw_mid_open(s) -- byte offset (1-based) in segment s of the first `(` that
+# opens a subshell WITHOUT starting the segment, or 0 when there is none
+# (#17077). A `(` that starts the segment is pushed by the caller itself, so
+# offset 1 is never returned.
+#
+# WHY: qsplit() cuts on `;`, `&`, `|` and newlines only. bash opens a subshell
+# in the MIDDLE of a segment whenever a compound command introduces a command
+# without such an operator before it:
+#
+#     case $y in a) (cd MAIN; echo hi > f) ;; esac      case-item closer
+#     f() { (cd MAIN; echo hi > f); }; f                function header + `{`
+#     f() (cd MAIN; echo hi > f); f                     function body subshell
+#     function f { (cd MAIN; echo hi > f); }; f         the `function` keyword
+#     time (cd MAIN; echo hi > f)     ! (cd MAIN; ...)  pipeline prefixes
+#     if (..)  then (..)  elif (..)  else (..)
+#     while (..)  until (..)  do (..)  coproc (..)      reserved words
+#
+# Until #17077 only a `(` that STARTED its segment was pushed, so none of these
+# was: the cd inside stayed untracked and the relative write was judged against
+# the hook cwd (the worktree) although it had landed in the main checkout --
+# the #4178 class, through a subshell the tracker never opened.
+#
+# A `(` is a subshell opener only in COMMAND POSITION, i.e. right after such an
+# introducer. Everywhere else the same byte belongs to a construct this scan
+# must leave alone -- the `(` of a `$(..)` / `<(..)` / `>(..)` substitution,
+# `((` arithmetic, an array assignment `a=(..)`, a `[[ ( .. ) ]]` group, the
+# pattern group of `case x in (pat)`, the `()` of a function header -- so an
+# unrecognised shape returns 0 and the segment is scanned exactly as before.
+#
+# Conservative by construction:
+#   * one character walk tracks quotes and backslash escapes itself, so a `(`
+#     or `)` inside a string is neither an opener nor an introducer, and a
+#     quoted or partly quoted word (`"time"`, `ti"me"`) is never a keyword;
+#   * a parenthesis depth csd counts a substitution opened earlier in the SAME
+#     segment (`case $(git ..) in x) (cd ..`), so its `(` is never an opener
+#     and its `)` never an introducer. A substitution still open where the
+#     candidate sits keeps csd > 0, and the candidate is not returned: qsplit()
+#     also splits inside a live substitution, and this scan cannot tell the
+#     closer of a `$(..)` from the closer of a real subshell.
+function sw_mid_open(s,   n, C, i, c, nc, q, word, wq, lastc, expect, prev, skipname, lc, csd, SQ, DQ) {
+    SQ = sprintf("%c", 39)
+    DQ = sprintf("%c", 34)
+    n = split(s, C, "")
+    q = ""; word = ""; wq = 0; lastc = ""
+    expect = 0; prev = ""; skipname = 0; csd = 0
+    # word      -- the UNQUOTED characters of the word being walked
+    # wq        -- that word also had a quoted or escaped part
+    # lastc     -- its last unquoted character
+    # expect    -- a command may start at the next word
+    # prev      -- the previous word (`in` flags a case pattern group)
+    # skipname  -- one word (a function or coproc NAME) is still to be skipped
+    for (i = 1; i <= n; i++) {
+        c = C[i]
+        if (q) {
+            if (c == "\\" && q == DQ && i < n) { i++; wq = 1; continue }
+            if (c == q) q = ""
+            wq = 1
+            continue
+        }
+        if (c == "\\") {
+            # An escaped byte is literal word text, never an introducer.
+            if (i < n) { i++; word = word "?"; wq = 1 }
+            continue
+        }
+        if (c == DQ || c == SQ) { q = c; wq = 1; continue }
+        if (c == " " || c == "\t") {
+            if (word != "" || wq) {
+                if (skipname) { skipname = 0; expect = 1 }
+                else if (!wq && sw_is_intro(word)) {
+                    expect = 1
+                    if (word == "function" || word == "coproc") skipname = 1
+                }
+                else if (expect && !wq && sw_is_cont(word, prev)) { }
+                else if (lastc == ")" || lastc == "{") expect = 1
+                else expect = 0
+                prev = word
+            }
+            word = ""; wq = 0; lastc = ""
+            continue
+        }
+        if (c == "(") {
+            if (csd > 0) { csd++; continue }
+            nc = (i < n) ? C[i + 1] : ""
+            # `name()` -- the parens of a function header, never an opener.
+            if (nc == ")" && (word == "" || word ~ /^[A-Za-z_][A-Za-z0-9_]*$/)) {
+                word = word "()"; lastc = ")"; i++
+                continue
+            }
+            if (word != "" || wq) {
+                # Attached to the word so far: the `(` is a metacharacter, so
+                # it ends that word and its last character is the introducer.
+                lc = substr(word, length(word), 1)
+                if (lc == "$" || lc == "<" || lc == ">") { csd++; continue }
+                if (lc == ")" || lc == "{" || lc == "!") return i
+                if (!wq && sw_is_intro(word)) return i
+                if (skipname) return i
+                if (expect && !wq && sw_is_cont(word, prev)) return i
+                return 0
+            }
+            if (nc == "(") return 0             # (( -- arithmetic, never a subshell
+            if (expect) return i
+            if (prev == "in") continue          # case x in (pat) -- a pattern group
+            return 0
+        }
+        if (c == ")" && csd > 0) { csd--; continue }
+        word = word c
+        lastc = c
+    }
+    return 0
+}
     BEGIN {
         SEP = sprintf("%c", 31)
         curcwd = startcwd
@@ -12139,11 +12315,34 @@ function emit_redirs(cwd,   j, k, mt, op, closed, rw) {
                 while (sw_pending > 0 && sw_depth > 0) { curcwd = sw_stack[sw_depth]; sw_depth--; sw_pending-- }
                 sw_pending = 0
             }
-            while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
-            while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
-                sw_depth++
-                sw_stack[sw_depth] = curcwd
-                sub(/^\([ \t]*/, "", seg)
+            # The two strips repeat (#17077): qsplit() cuts on `;`, `&`, `|`
+            # and newlines only, so bash also opens a subshell in the MIDDLE
+            # of a segment (`case $y in a) (cd ..`, `f() { (cd ..`, `time
+            # (cd ..`). sw_mid_open() finds that `(` when it sits in command
+            # position; the segment is then cut down to it and pushed by the
+            # same segment-start rule. Until #17077 the push was segment-start
+            # only, so the cd inside such a subshell was never tracked and a
+            # relative write after it was judged against the hook cwd although
+            # it landed wherever the cd had gone.
+            while (1) {
+                while (seg ~ /^\{[ \t]/) sub(/^\{[ \t]+/, "", seg)
+                while (!testseg[i] && seg ~ /^\(/ && seg !~ /^\(\(/) {
+                    sw_depth++
+                    sw_stack[sw_depth] = curcwd
+                    sub(/^\([ \t]*/, "", seg)
+                }
+                if (contseg[i] || testseg[i]) break
+                _swo = sw_mid_open(seg)
+                if (_swo == 0) break
+                # The prefix being cut away can hold a REAL redirection inside
+                # a closed substitution (`case $(echo hi > f) in x) (echo ok)`);
+                # judge it against the cwd it ran in before it is dropped.
+                _swp = origlen - length(seg)
+                m = split(substr(wsegs[i], _swp + 1, _swo - 1), toks, /[ \t]+/)
+                for (j = 1; j <= m; j++) toks[j] = unmask_ws(toks[j])
+                mm = split(substr(gsegs[i], _swp + 1, _swo - 1), mtoks, /[ \t]+/)
+                emit_redirs(curcwd)
+                seg = substr(seg, _swo)
             }
             if (!testseg[i] && sw_depth > 0) {
                 _pq = seg
@@ -13467,7 +13666,7 @@ if worktree_isolation_guard_enabled && \
     if [[ -n "$CWD" && -d "$CWD" ]]; then
         _wt_common=$(cd "$CWD" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _wt_common=""
         if [[ -n "$_wt_common" ]]; then
-            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
+            _WT_MAIN_ROOT=$(cd "$CWD" 2>/dev/null && CDPATH='' cd -- "$_wt_common/.." 2>/dev/null && pwd -P) || _WT_MAIN_ROOT=""
             # ...and the LOGICAL spelling of the same root (symlinks intact).
             # `pwd -P` alone was NOT sufficient (#4495): the write targets this
             # block compares against are produced by normalize_abs_path(), which
@@ -13477,7 +13676,7 @@ if worktree_isolation_guard_enabled && \
             # never string-matched the physical root, so EVERY Bash write into
             # the main checkout was silently allowed there — the exact #4178
             # escape this block exists to close. Both spellings are checked.
-            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && cd "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
+            _WT_MAIN_ROOT_LOGICAL=$(cd "$CWD" 2>/dev/null && CDPATH='' cd -- "$_wt_common/.." 2>/dev/null && pwd) || _WT_MAIN_ROOT_LOGICAL=""
         fi
     fi
     [[ -n "$_WT_MAIN_ROOT" ]] || _WT_MAIN_ROOT="$REPO_ROOT"
@@ -16312,7 +16511,7 @@ if [[ "$_stash_is_recover" == true || "$_stash_is_create" == true ]] \
 
         _stash_common=$(cd "$_stash_effective_cwd" 2>/dev/null && git rev-parse --git-common-dir 2>/dev/null) || _stash_common=""
         if [[ -n "$_stash_common" ]]; then
-            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && cd "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
+            _stash_common_parent=$(cd "$_stash_effective_cwd" 2>/dev/null && CDPATH='' cd -- "$_stash_common/.." 2>/dev/null && pwd -P) || _stash_common_parent=""
         fi
     fi
 

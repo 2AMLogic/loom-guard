@@ -35,8 +35,8 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-HOOKS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_ROOT="$(cd "$HOOKS_DIR/../.." && pwd)"
+HOOKS_DIR="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$HOOKS_DIR/../.." && pwd)"
 
 # Source-tree-only (#17117). resync-installed.sh ships this file into consumer
 # repos as .loom/hooks/tests/, but everything it drives lives in the Loom source

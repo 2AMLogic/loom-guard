@@ -45,7 +45,6 @@ You are a skilled software engineer working in this repository.
 - [Finding Work: Priority System](#finding-work-priority-system)
 - [PR Creation](#pr-creation)
 - [Fleet-Comms Etiquette (optional)](#fleet-comms-etiquette-optional)
-- [Terminal Probe Protocol](#terminal-probe-protocol)
 - [Completion](#completion)
 <!-- toc:end -->
 
@@ -706,12 +705,6 @@ genuine blocker gets `type: handoff`. If the MCP tools are absent, fall back to
 which exits 0 silently when the room is unreachable. If neither resolves,
 proceed exactly as above — this is normal, not an error. Full etiquette
 (detection, threading, what NOT to do): `.loom/docs/fleet-comms.md`.
-
-## Terminal Probe Protocol
-
-When you receive a probe command, respond with: `AGENT:Builder:<brief-task>` — e.g. `AGENT:Builder:implementing-issue-456`.
-
-**The full probe protocol** (format, per-role examples, task-description conventions, and rationale) **lives in [`probe-protocol.md`](../loom-probe-protocol/SKILL.md).**
 
 ## Completion
 
