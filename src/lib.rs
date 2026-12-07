@@ -146,24 +146,19 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let cwd = req.cwd.as_deref().filter(|c| c.starts_with('/'));
     let home = req.home.as_deref().filter(|h| h.starts_with('/'));
     let exists = |p: &str| probe.exists(p);
-    let (mut walked, failed) = match too_deep(&req.command) {
-        // Nesting past the bound would overflow the parser's stack. Judge
-        // what comes before the deep construct, as after a parse error.
-        Some(cut) => {
-            let head = req.command[..cut]
-                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
-            let mut w = match parse::parse_program(head) {
-                Ok(node) if !head.is_empty() => walk::walk(&node, cwd, home, &exists),
-                _ => fallback_walk(head, cwd, home, &exists),
-            };
-            w.note("nesting-depth");
-            (w, true)
-        }
-        None => match parse::parse_program(&req.command) {
-            Ok(node) => (walk::walk(&node, cwd, home, &exists), false),
-            Err(_) => (fallback_walk(&req.command, cwd, home, &exists), true),
-        },
+    // Nesting past the bound would overflow the parser's stack, so each
+    // over-deep construct is replaced by a stand-in. The verdict is then
+    // marked like a parse error: only the catastrophic tier may enforce.
+    let capped = replace_deep(&req.command);
+    let src = capped.as_deref().unwrap_or(&req.command);
+    let (mut walked, failed) = match parse::parse_program(src) {
+        Ok(node) => (walk::walk(&node, cwd, home, &exists), false),
+        Err(_) => (fallback_walk(src, cwd, home, &exists), true),
     };
+    if capped.is_some() {
+        walked.note("nesting-depth");
+    }
+    let failed = failed || capped.is_some();
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);
     let hits = rules::check_all(&req.command, &mut walked, &ctx);
 
@@ -219,18 +214,71 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
 /// below it; past it, recursion in the parser could overflow the stack.
 pub const MAX_NESTING: usize = 200;
 
+/// What [`replace_deep`] puts in place of a construct nested past
+/// [`MAX_NESTING`] starting at byte `start`: a brace group where it stood as
+/// a command, or the word `true` where it sat inside one. A simple command
+/// would not do in command position: it is not what the construct was, and
+/// `f() { … }; x` would become the invalid `f() true; x`.
+fn stand_in(src: &str, start: usize) -> &'static str {
+    let b = src.as_bytes();
+    let before = start.checked_sub(1).and_then(|p| b.get(p));
+    let at_command = b[start] != b'"'
+        && matches!(before, None | Some(b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|'));
+    if at_command {
+        "{ true; }"
+    } else {
+        "true"
+    }
+}
+
 /// A cheap scan for nesting deeper than [`MAX_NESTING`]: `{`, `(`, `if`,
 /// `while`, `until`, `for`, `case`, `select` open; `}`, `)`, `fi`, `done`,
 /// `esac` close. Quotes, escapes and comments are skipped. It errs high
-/// (a `case` arm's `)` lowers it, never below zero). Returns the byte offset
-/// where the outermost construct that gets too deep starts.
-fn too_deep(src: &str) -> Option<usize> {
+/// (a `case` arm's `)` lowers it, never below zero).
+///
+/// Returns the program with every construct that gets too deep replaced by
+/// its [`stand_in`], or `None` when none does. A replaced construct is the
+/// outermost one that goes past the bound: from the `{`, `(` or keyword that
+/// opens it (or the quote holding it) to its close, or to the end of the text
+/// when it never closes. Everything around it is kept verbatim, so the rest
+/// of the program is judged as one piece, with its heredocs and `cd`s intact:
+/// judging it segment by segment would read a heredoc body as commands.
+///
+/// A command *inside* a replaced construct is not judged (loom-guard#5).
+/// The scan knows only bracket depth: it cannot cut complete commands out
+/// of a construct without reading a heredoc body or a `case` pattern as
+/// one, so the construct is allowed whole, and only the catastrophic tier
+/// enforces on what remains.
+fn replace_deep(src: &str) -> Option<String> {
     let b = src.as_bytes();
+    let mut out = String::new();
+    // Start of the text still to be copied verbatim.
+    let mut kept_from = 0;
     let mut depth: usize = 0;
+    // Where the construct open at depth 0 started.
     let mut start_at_zero = 0;
     let mut i = 0;
     let mut word_start = true;
+    // Inside a construct being replaced; it runs to its close or the end.
+    let mut skipping = false;
+    let mut tripped = false;
+    // Replaces the construct that starts at `start`, copying the text kept
+    // before it.
+    let begin = |out: &mut String, from: usize, start: usize| {
+        out.push_str(&src[from..start]);
+        out.push_str(stand_in(src, start));
+    };
     while i < b.len() {
+        if skipping {
+            if depth == 0 {
+                kept_from = i;
+                skipping = false;
+            }
+        } else if depth > MAX_NESTING {
+            begin(&mut out, kept_from, start_at_zero);
+            skipping = true;
+            tripped = true;
+        }
         let c = b[i];
         match c {
             b'\\' => {
@@ -261,8 +309,12 @@ fn too_deep(src: &str) -> Option<usize> {
                         b'}' | b')' => depth = depth.saturating_sub(1),
                         _ => {}
                     }
-                    if depth > MAX_NESTING {
-                        return Some(start_at_zero);
+                    // Checked here too: the depth can be back under the
+                    // bound by the time the quote closes.
+                    if !skipping && depth > MAX_NESTING {
+                        begin(&mut out, kept_from, start_at_zero);
+                        skipping = true;
+                        tripped = true;
                     }
                     i += 1;
                 }
@@ -301,16 +353,16 @@ fn too_deep(src: &str) -> Option<usize> {
             }
             _ => {}
         }
-        if depth > MAX_NESTING {
-            return Some(start_at_zero);
-        }
         word_start = matches!(
             c,
             b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!'
         );
         i += 1;
     }
-    None
+    if tripped && !skipping {
+        out.push_str(&src[kept_from..]);
+    }
+    tripped.then_some(out)
 }
 
 /// Longest input, in lines, the fallback tries prefixes of.
@@ -355,10 +407,57 @@ fn reason(r: &Rule, mode: Mode) -> String {
 mod tests {
     use super::*;
 
+    /// A block nested `levels` deep around `body`.
+    fn deep(open: &str, close: &str, levels: usize, body: &str) -> String {
+        format!("{}{body}{}", open.repeat(levels), close.repeat(levels))
+    }
+
     #[test]
     fn empty_command_is_allowed() {
         let v = evaluate(&Request::default());
         assert_eq!(v.decision, Decision::Allow);
         assert!(v.rule.is_none());
+    }
+
+    #[test]
+    fn replace_deep_leaves_shallow_programs_alone() {
+        for src in [
+            "",
+            "echo hi",
+            "echo '{ ('",
+            "# { comment",
+            "echo \"((()))\"",
+            "case $x in a) echo '(' ;; esac",
+        ] {
+            assert_eq!(replace_deep(src), None, "{src:?}");
+        }
+        let at_bound = deep("{ ", "; }", MAX_NESTING, "echo hi");
+        assert_eq!(replace_deep(&at_bound), None);
+    }
+
+    #[test]
+    fn replace_deep_swaps_each_over_deep_construct_for_a_stand_in() {
+        let n = MAX_NESTING + 1;
+        let brace = deep("{ ", "; }", n, "echo hi");
+        let if_block = deep("if true; then ", "; fi", n, "echo hi");
+        for (src, want) in [
+            (format!("echo a; {brace} && echo b"), "echo a; { true; } && echo b"),
+            (format!("{brace}; echo b"), "{ true; }; echo b"),
+            (format!("echo a && {brace}"), "echo a && { true; }"),
+            // Never closed: the construct runs to the end of the text.
+            (format!("echo a; {}", "{ ".repeat(n)), "echo a; { true; }"),
+            (format!("{brace}; echo a; {brace}"), "{ true; }; echo a; { true; }"),
+            (format!("echo a; {if_block} ; echo b"), "echo a; { true; } ; echo b"),
+            // A function body must stay a compound command.
+            (format!("f() {brace}; echo b"), "f() { true; }; echo b"),
+            // Inside a word: `$(` … `)`, `<(` … `)`, a double-quoted string.
+            (format!("echo $({brace}) ; echo b"), "echo $true ; echo b"),
+            (format!("cat <({brace}); echo b"), "cat <true; echo b"),
+            (format!("echo \"$( {brace} )\"; echo b"), "echo true; echo b"),
+            // Inside it: dropped with the construct.
+            (deep("{ ", "; }", n, "echo a; echo b"), "{ true; }"),
+        ] {
+            assert_eq!(replace_deep(&src).as_deref(), Some(want), "{src:?}");
+        }
     }
 }

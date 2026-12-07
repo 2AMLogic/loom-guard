@@ -7,6 +7,14 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+### Fixed
+
+- A construct nested past the depth bound no longer hides the rest of the
+  command. The guard now judges everything around it, so a catastrophic
+  command after it is denied; before, only what preceded it was judged. A
+  command inside the over-deep construct is still not judged: the guard
+  allows the construct whole and records `nesting-depth` with `parse=failed`.
+
 ## [0.1.0] - 2026-12-07
 
 First release: the Rust guard, ready to run in shadow mode next to the bash

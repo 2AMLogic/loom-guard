@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 
 use loom_guard::config::Config;
-use loom_guard::{evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Verdict};
+use loom_guard::{
+    evaluate_with, Decision, Mode, ParseStatus, RepoInfo, RepoProbe, Request, Verdict, MAX_NESTING,
+};
 
 const HOME: &str = "/home/u";
 const REPO: &str = "/w/repo";
@@ -300,25 +302,123 @@ fn partial_globs_are_not_whole_directories() {
     }
 }
 
+/// Block shapes for the nesting tests, each past [`MAX_NESTING`] once
+/// [`deep_block`] repeats it `MAX_NESTING + 100` times.
+const DEEP_SHAPES: [(&str, &str); 4] = [
+    ("{ ", "; }"),
+    ("( { ", "; } )"),
+    ("if true; then ", "; fi"),
+    ("while true; do ", "; done"),
+];
+
+/// A block nested `levels` deep around `body`.
+fn deep_block(open: &str, close: &str, levels: usize, body: &str) -> String {
+    format!("{}{body}{}", open.repeat(levels), close.repeat(levels))
+}
+
 #[test]
-fn deep_nesting_is_allowed_unless_a_catastrophic_command_precedes_it() {
-    for (open, close) in [("{ ", "; }"), ("( { ", "; } )"), ("if true; then ", "; fi")] {
-        let deep = format!("{}echo hi{}", open.repeat(10_000), close.repeat(10_000));
-        let v = eval(&deep);
+fn deep_nesting_is_allowed() {
+    for (open, close) in DEEP_SHAPES {
+        let v = eval(&deep_block(open, close, 10_000, "echo hi"));
         assert_eq!(v.decision, Decision::Allow, "{open}");
         assert_eq!(v.parse, ParseStatus::Failed);
         assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
-        // A catastrophic command before the deep block is still judged,
-        // on the same line or an earlier one.
-        for sep in ["; ", " && ", "\n"] {
-            let cmd = cat(&["rm -r", "f /", sep, &deep]);
-            let v = eval(&cmd);
-            assert_eq!(v.decision, Decision::Deny, "{sep:?} {open}: {:?}", v.unresolved);
-        }
     }
     // Ordinary nesting is untouched.
-    let v = eval(&format!("{}echo hi{}", "{ ".repeat(50), "; }".repeat(50)));
+    let v = eval(&deep_block("{ ", "; }", 50, "echo hi"));
     assert_eq!(v.parse, ParseStatus::Understood);
+}
+
+#[test]
+fn a_catastrophic_command_beside_a_deep_block_is_judged() {
+    for (open, close) in DEEP_SHAPES {
+        let deep = deep_block(open, close, MAX_NESTING + 100, "echo hi");
+        // Before the deep block, on the same line or an earlier one.
+        for sep in ["; ", " && ", " || ", "\n"] {
+            let v = eval(&cat(&["rm -r", "f /", sep, &deep]));
+            assert_eq!(v.decision, Decision::Deny, "before, {sep:?} {open}: {:?}", v.unresolved);
+        }
+        // After it too: only the over-deep construct goes unjudged, whatever
+        // separates it from the rest.
+        for sep in ["; ", " && ", " || ", "\n"] {
+            let v = eval(&cat(&[&deep, sep, "rm -r", "f /"]));
+            assert_eq!(v.decision, Decision::Deny, "after, {sep:?} {open}: {:?}", v.unresolved);
+            assert_eq!(v.parse, ParseStatus::Failed);
+            assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+        }
+        // As a function body: what stands in for it must be a compound
+        // command too, or the rest of the line is not a command of its own.
+        let v = eval(&cat(&["f() ", &deep, "; rm -r", "f /"]));
+        assert_eq!(v.decision, Decision::Deny, "function body {open}: {v:?}");
+    }
+}
+
+#[test]
+fn a_catastrophic_command_inside_a_deep_block_is_not_judged() {
+    // Known gap (loom-guard#5): the cap drops the outermost over-deep
+    // construct whole, so nothing inside it is judged, at any depth, though
+    // bash would run it.
+    let rm = cat(&["rm -r", "f /"]);
+    for (open, close) in DEEP_SHAPES {
+        let n = MAX_NESTING + 100;
+        let innermost = deep_block(open, close, n, &rm);
+        let after_the_inner = format!(
+            "{}echo hi{}; {rm};{}",
+            open.repeat(n),
+            close.repeat(n / 2),
+            close.repeat(n - n / 2)
+        );
+        for cmd in [innermost, after_the_inner] {
+            let v = eval(&cmd);
+            assert_eq!(v.decision, Decision::Allow, "{open}: {v:?}");
+            assert_eq!(v.parse, ParseStatus::Failed);
+            assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+            assert!(v.matches.is_empty(), "{open}: {v:?}");
+        }
+    }
+}
+
+#[test]
+fn after_the_nesting_cap_only_the_catastrophic_tier_enforces() {
+    let j = serde_json::json!({"guards": {"modes": {"force-op:all": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&j));
+    let mut req = Request {
+        command: String::new(),
+        cwd: Some(WT.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::new(),
+    };
+    let reset = cat(&["git ", "reset --hard HEAD~1"]);
+    req.command = reset.clone();
+    assert_eq!(evaluate_with(&req, &cfg, &Probe).decision, Decision::Deny);
+    // The same promoted rule after a deep block is logged, not enforced.
+    let deep = deep_block("{ ", "; }", MAX_NESTING + 100, "echo hi");
+    req.command = cat(&[&deep, "; ", &reset]);
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Failed);
+    assert!(
+        v.matches
+            .iter()
+            .any(|m| m.rule == "force-op:all" && m.mode == Mode::Log),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn a_heredoc_body_around_a_deep_block_stays_prose() {
+    // The rest of the program is judged whole, not line by line: a line
+    // inside a heredoc body is prose, not a command.
+    let deep = deep_block("{ ", "; }", MAX_NESTING + 100, "echo hi");
+    let cmd = format!("cat <<'EOF'\n{deep}\n{}\nEOF\n", cat(&["rm -r", "f /"]));
+    let v = eval(&cmd);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(
+        v.matches
+            .iter()
+            .all(|m| !m.rule.starts_with("catastrophic:")),
+        "{v:?}"
+    );
 }
 
 #[test]

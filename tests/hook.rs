@@ -44,11 +44,17 @@ fn deep_nesting_exits_zero_with_no_output() {
         assert_eq!(code, 0, "{open}");
         assert!(stdout.is_empty(), "{open}: {stdout}");
 
-        // A catastrophic command before the deep block is still denied.
-        let cmd = [&["rm -r", "f / ; "].concat(), deep.as_str()].concat();
-        let (code, stdout) = run_hook(&cmd);
-        assert_eq!(code, 0, "{open}");
-        assert!(stdout.contains("\"deny\""), "{open}: {stdout}");
+        // A catastrophic command before the deep block is still denied, and
+        // so is one after it.
+        let rm = ["rm -r", "f /"].concat();
+        for cmd in [
+            [rm.as_str(), " ; ", deep.as_str()].concat(),
+            [deep.as_str(), " ; ", rm.as_str()].concat(),
+        ] {
+            let (code, stdout) = run_hook(&cmd);
+            assert_eq!(code, 0, "{open}");
+            assert!(stdout.contains("\"deny\""), "{open}: {stdout}");
+        }
     }
 }
 
