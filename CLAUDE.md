@@ -15,10 +15,18 @@ these are the local ones.
   Never reuse or rename an id: add a new one and retire the old one.
 - **Unknown means log and allow.** If the parser can't parse a command, or a
   write target can't be resolved, the verdict is `allow`, with `parse=failed` or
-  `resolved=false` recorded. Never deny on a guess.
-- **Every rule ships in `log` mode.** Promoting a rule to `ask` or `deny` is a
-  one-line change to its default mode, and the PR must cite its verdict
-  telemetry (fires, workarounds, sampled real catches).
+  `parse=unresolved` and the construct class recorded. Never deny on a guess.
+- **Every rule ships in `log` mode, except the catastrophic tier.** The
+  catastrophic tier ships at the bash guard's current mode (`deny`, or `ask`
+  where bash asks) and no configuration weakens it. It is exactly: recursive
+  `rm` of `/`, `~`/`$HOME`, a repository's primary checkout (or an ancestor of
+  it) or its `.git`; `dd`/`mkfs` and similar onto a disk device; a force push to
+  the default branch; and deleting a remote repository. Every other rule,
+  including those whose id keeps the bash `catastrophic:` telemetry prefix,
+  ships in `log`. Promoting a rule to `ask` or `deny`, or adding one to the
+  catastrophic tier, is a one-line change to its entry in `src/rules.rs`, and
+  the PR must cite its verdict telemetry (fires, workarounds, sampled real
+  catches).
 - **The corpus is the spec.** Every behaviour change adds or updates rows in
   `tests/corpus/`. Never commit a literal catastrophic command: build it at
   runtime, as the corpus does, so an agent reading the file doesn't trip a

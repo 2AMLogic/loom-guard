@@ -34,17 +34,103 @@ edge cases fed a constant stream of fixes
 
 ## Interface
 
-- stdin: Claude Code `PreToolUse` JSON (`tool_input.command`, `cwd`).
-- stdout: nothing (allow), or the `hookSpecificOutput` decision JSON. The exit
-  code is always 0.
+- Library: `loom_guard::evaluate(&Request) -> Verdict` (or `evaluate_with` for
+  a resolved `Config` and a repository probe). The verdict carries the
+  decision, the deciding rule id, `would` (what a `log`-mode rule would have
+  done), the parse status (`understood`, `unresolved`, `failed`), every rule
+  that matched, and the construct classes that could not be resolved.
+- Binary `loom-guard`: stdin is the Claude Code `PreToolUse` JSON
+  (`tool_input.command`, `cwd`); stdout is nothing (allow) or the
+  `hookSpecificOutput` decision JSON. The exit code is always 0.
+  `loom-guard --verdict` prints the full verdict JSON instead.
 - Config: env override, then `.loom/config.json` `guards.<name>`, then the
-  shipped default. The Repo Skills spellings (`REPO_GUARD_*`) are read too.
+  shipped default. The Repo Skills spellings (`REPO_GUARD_*`, `REPO_RM_SCOPE`,
+  `REPO_FORCE_SCOPE`) are read too and win over the `LOOM_*` ones. One rule's
+  mode can be set with `guards.modes.<rule-id>` or
+  `LOOM_GUARD_MODE_<RULE_ID>` (non-alphanumerics become `_`). The catastrophic
+  tier is never weakened by configuration.
+
+## Rules
+
+`Mode` is the shipped default; `Would` is what the rule does when enforced
+(and what a `log`-mode verdict records). `Toggle` is the family switch
+(`guards.<name>`) that turns it off. Ids reuse the bash guard's telemetry
+category names as prefixes.
+
+| Rule id | Tier | Mode | Would | Toggle |
+|---|---|---|---|---|
+| `catastrophic:rm-root` | catastrophic | deny | deny | — |
+| `catastrophic:rm-home` | catastrophic | deny | deny | — |
+| `catastrophic:rm-repo` | catastrophic | deny | deny | — |
+| `catastrophic:disk-wipe` | catastrophic | deny | deny | — |
+| `catastrophic:force-push-default` | catastrophic | deny | deny | — |
+| `catastrophic:force-push-default-implicit` | catastrophic | ask | ask | — |
+| `catastrophic:gh-repo-delete` | catastrophic | deny | deny | — |
+| `catastrophic:gh-repo-archive` | standard | log | deny | — |
+| `catastrophic:curl-pipe-shell` | standard | log | deny | — |
+| `catastrophic:fork-bomb` | standard | log | deny | — |
+| `catastrophic:aws-s3-rm-recursive` | standard | log | deny | — |
+| `catastrophic:aws-s3-rb` | standard | log | deny | — |
+| `catastrophic:cfn-delete-stack` | standard | log | deny | — |
+| `catastrophic:docker-system-prune` | standard | log | deny | — |
+| `rm-protected-path` | standard | log | deny | — |
+| `rm-scope-outside-repo` | standard | log | deny | rmScope |
+| `rm-scope-unresolved-var` | standard | log | deny | rmScope |
+| `force-op:all` | standard | log | ask | — |
+| `force-op:protected` | standard | log | ask | — |
+| `force-op:detached` | standard | log | ask | — |
+| `ask:git-clean` | standard | log | ask | — |
+| `ask:git-checkout-dot` | standard | log | ask | — |
+| `ask:git-restore-dot` | standard | log | ask | — |
+| `git-read-tree` | standard | log | deny | gitReadTree |
+| `stash-scope:main-checkout` | standard | log | ask | stashScope |
+| `stash-scope:worktree-collision` | standard | log | ask | stashScope |
+| `stash-scope:unknown-cwd` | standard | log | ask | stashScope |
+| `primary-checkout-mutation:commit` | standard | log | deny | primaryCheckoutMutation |
+| `primary-checkout-mutation:switch` | standard | log | deny | primaryCheckoutMutation |
+| `primary-checkout-mutation:checkout` | standard | log | deny | primaryCheckoutMutation |
+| `primary-checkout-mutation:gh-pr-checkout` | standard | log | deny | primaryCheckoutMutation |
+| `worktree-write-confinement` | standard | log | deny | worktreeIsolation |
+| `worktree-write-confinement-peer` | standard | log | deny | worktreeIsolation |
+| `worktree-write-confinement-unresolved-var` | standard | log | deny | worktreeIsolation |
+| `worktree-write-confinement-opaque-heredoc` | standard | log | deny | worktreeIsolation |
+| `ask:gh-release-delete` | standard | log | ask | — |
+| `ask:aws-iam-delete` | standard | log | ask | — |
+| `ask:kubectl-delete` | standard | log | ask | — |
+| `ask:kubectl-rollout-restart` | standard | log | ask | — |
+| `ask:kubectl-drain` | standard | log | ask | — |
+| `ask:sky-down` | standard | log | ask | — |
+| `ask:sky-stop` | standard | log | ask | — |
+| `ask:systemctl` | standard | log | ask | — |
+| `ask:printenv-secret` | standard | log | ask | — |
+| `ask:aws-credentials-read` | standard | log | ask | — |
+| `ask:ssh-key-read` | standard | log | ask | — |
+| `cloud-cli:aws` | standard | log | ask | cloudCli |
+| `cloud-cli:aws-s3` | standard | log | ask | cloudCli |
+| `cloud-cli:docker` | standard | log | ask | cloudCli |
+| `cloud-delete-ask` | standard | log | ask | — |
+| `lifecycle` | standard | log | deny | — |
+| `sql-ddl` | standard | log | deny | sql |
+| `sql-delete-no-where` | standard | log | deny | sql |
+| `reversible-gh:pr-close` | standard | log | ask | reversibleGh |
+| `reversible-gh:issue-close` | standard | log | ask | reversibleGh |
+| `reversible-gh:label-delete` | standard | log | ask | reversibleGh |
+| `gh-comment-body-literal-at` | standard | log | deny | — |
+| `gh-edit-body-literal-at` | standard | log | deny | — |
+| `gh-api-rawfield-body-literal-at` | standard | log | deny | — |
+| `loom:gh-pr-merge-redirect` | standard | log | deny | — |
+| `cargo-clean-scope-outside-repo` | standard | log | deny | cargoClean |
 
 ## Status
 
-Under construction (loom#17177). The parity corpus lives in
-`tests/corpus/`, and the bash guards stay authoritative until the Rust guard
-matches or improves on every corpus row in shadow mode.
+Under construction (loom#17177). The parity corpus and its agreement report
+live in [`tests/corpus/`](tests/corpus/); the bash guards stay authoritative
+until the Rust guard runs in shadow mode and its recorded verdicts are
+reviewed. Not ported: the tmpfs and read-only-dirs families and the masker
+(the parser replaces it).
+
+Latency: `cargo build --release && cargo run --release --example latency`
+spawns the binary once per corpus row and reports cold-process percentiles.
 
 ## License
 
