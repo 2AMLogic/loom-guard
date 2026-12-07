@@ -7,6 +7,46 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Fixed
+
+- A command after a block nested past the cap (200 levels) is judged again
+  ([#5](https://github.com/2AMLogic/loom-guard/issues/5)). Before, only the
+  text before the outermost too-deep construct was judged, and everything
+  after it was allowed. Now the nesting scanner also splits the command into
+  top-level segments, at newlines and at the control operators `;`, `&`, `|`,
+  `&&`, `||`, `|&`, `;;` and `;&` met at nesting depth zero, outside quotes,
+  escapes and comments (the `&` of `>&`, `<&` and `&>`, and the `|` of `>|`,
+  are redirections and do not split). A segment that nests past the cap is cut where its outermost
+  too-deep construct starts, keeping the text before it (`:` if none); every
+  other segment, and every separator, is kept as written. The result is parsed
+  and judged as one command, so a `cd` or an assignment before the deep block
+  still applies after it. If that does not parse, it is parsed again with each
+  over-deep segment replaced by `:` whole, and then the whole-line fallback
+  runs. As before, the verdict records `parse=failed` and `nesting-depth`, and
+  only catastrophic-tier rules enforce. Still allowed unjudged: commands
+  inside the deep block or after it in the same segment, and everything after
+  a block that is never closed.
+
+### Changed
+
+- The parity corpus is recopied from Loom commit `ea1dc14`, after
+  [loom#17219](https://github.com/2AMLogic/loom/pull/17219) encoded
+  catastrophic command words at the source
+  ([#4](https://github.com/2AMLogic/loom-guard/issues/4)). It has 4,104 rows;
+  agreement is 3,746 of 4,095 judged rows (91%), against 3,748 of 4,097 for
+  the copy it replaces. 22 rows that Loom's own check still lets through are
+  encoded here; `tests/corpus/README.md` lists them and both sha256 sums.
+
+### Added
+
+- Test `committed_corpus_holds_no_literal_catastrophic_spelling`: it fails if
+  a line of the corpus, `REPORT.md` or the corpus README matches Loom's list
+  of catastrophic spellings, or if a corpus row trips a catastrophic-tier rule
+  when each `{{}}` is read as a space rather than nothing
+  ([#4](https://github.com/2AMLogic/loom-guard/issues/4)).
+
 ## [0.1.0] - 2026-12-07
 
 First release: the Rust guard, ready to run in shadow mode next to the bash
