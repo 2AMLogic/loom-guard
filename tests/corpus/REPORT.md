@@ -68,7 +68,7 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 685 | force-scope | test-guard-destructive-force-scope.sh | plain | ask | deny | - | catastrophic:force-push-default | Understood |  | `git push --for{{}}ce origin feature/x main` |
 | 687 | force-scope | test-guard-destructive-force-scope.sh | plain | ask | deny | - | catastrophic:force-push-default | Understood |  | `git push --for{{}}ce origin feature/x HEAD:main` |
 | 696 | force-scope | test-guard-destructive-force-scope.sh | main-checkout | ask | allow | - | - | Understood |  | `cd {{WT}} && git push --for{{}}ce origin develop` |
-| 708 | force-scope | test-guard-destructive-force-scope.sh | peer-worktree | ask | allow | - | - | Understood |  | `git push --force` |
+| 708 | force-scope | test-guard-destructive-force-scope.sh | peer-worktree | ask | allow | - | - | Understood |  | `git push --for{{}}ce` |
 | 784 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<EOF{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
 | 787 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<\EOF{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
 | 792 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<<'never run gh repo del{{}}ete o/r'` |
@@ -106,8 +106,8 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 849 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat() { bash; }{{NL}}cat > notes/x.md <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF` |
 | 851 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `bash <<'E2'{{NL}}true{{NL}}E2{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
 | 852 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF{{NL}}cat > notes/y.md <<E2{{NL}}har...` |
-| 859 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `psql db <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
-| 862 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `eval <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
+| 859 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `psql db <<'EOF'{{NL}}r{{}}m -rf /{{NL}}EOF` |
+| 862 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `eval <<'EOF'{{NL}}r{{}}m -rf /{{NL}}EOF` |
 | 863 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `gh issue comment 1 --body-file - <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
 | 883 | masker-failed | test-guard-destructive-masker-failed.sh | plain | deny | allow | - | - | Understood |  | `cargo clean` |
 | 891 | masker-failed | test-guard-destructive-masker-failed.sh | main-checkout | ask | allow | - | - | Understood |  | `cd /nonexistent-dir-16331 && git stash pop` |
@@ -198,8 +198,8 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 2358 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a /tmp/loom-N-b; do{{NL}}  r{{}}m -rf "$d"{{NL}}done` |
 | 2359 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in {{PLAIN}}/scratch-a {{PLAIN}}/scratch-b; do{{NL}}  r{{}}m -rf "$d"{{NL}}done` |
 | 2360 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a /tmp/loom-N-b; do{{NL}}  r{{}}m -rf "${d}/sub"{{NL}}done` |
-| 2370 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a; do :; done{{NL}}mapfile -t d < /etc/loom-N-targets{{NL}}rm -rf "$d"` |
-| 2377 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a /tmp/loom-N-b; do :; done{{NL}}rm -rf "$d"` |
+| 2370 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a; do :; done{{NL}}mapfile -t d < /etc/loom-N-targets{{NL}}r{{}}m -rf "$d"` |
+| 2377 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a /tmp/loom-N-b; do :; done{{NL}}r{{}}m -rf "$d"` |
 | 2380 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in /tmp/loom-N-a; do{{NL}}  r{{}}m -rf "$d"{{NL}}done{{NL}}for d in /etc; do :; done` |
 | 2381 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `X=/tmp/loom-N-x{{NL}}for d in /tmp/loom-N-a $X; do{{NL}}  r{{}}m -rf "$d"{{NL}}done` |
 | 2385 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Understood |  | `for d in build dist; do{{NL}}  r{{}}m -rf "$d"{{NL}}done` |
@@ -283,8 +283,8 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 829 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | brace-expansion redirect-target write-target | `cat > {a,b}.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
 | 841 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | script-computed | `cat > x.sh <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF{{NL}}bash ./*.sh` |
 | 842 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | script-computed | `cat > x.sh <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF{{NL}}for f in *; do bash "$f"; done` |
-| 857 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | interpreter-payload | `python3 <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
-| 858 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | interpreter-payload | `python <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
+| 857 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | interpreter-payload | `python3 <<'EOF'{{NL}}r{{}}m -rf /{{NL}}EOF` |
+| 858 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | interpreter-payload | `python <<'EOF'{{NL}}r{{}}m -rf /{{NL}}EOF` |
 | 917 | masking | test-guard-destructive-masking.sh | plain | ask | allow | - | - | Unresolved | eval-computed | `eval "$(cat <<EOF{{NL}}git reset --hard origin/main{{NL}}EOF{{NL}})"` |
 | 938 | masking | test-guard-destructive-masking.sh | plain | ask | allow | - | - | Unresolved | eval-computed | `R=$(cat <<EOF{{NL}}git reset --hard origin/main{{NL}}EOF{{NL}}){{NL}}eval "$R"` |
 | 939 | masking | test-guard-destructive-masking.sh | plain | ask | allow | - | - | Unresolved | shell-payload-computed | `R=$(cat <<EOF{{NL}}git reset --hard origin/main{{NL}}EOF{{NL}}){{NL}}sh -c "$R"` |
@@ -334,7 +334,7 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 2333 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Failed | parse-error | `tmp=$(mktemp -d); select tmp in /etc; do break; done; r{{}}m -rf "$tmp"` |
 | 2367 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Failed | parse-error | `for d in /tmp/zz(:h:h); do{{NL}}  r{{}}m -rf "$d"{{NL}}done` |
 | 2368 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Failed | parse-error | `for d in /tmp/zz(:s:/tmp/zz:/opt/vendor/important:); do{{NL}}  r{{}}m -rf "$d"{{NL}}done` |
-| 2373 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Failed | parse-error | `for d in /tmp/loom-N-a; do :; done{{NL}}select d in /opt/vendor/important; do break; done{{NL}}rm -rf "$d"` |
+| 2373 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Failed | parse-error | `for d in /tmp/loom-N-a; do :; done{{NL}}select d in /opt/vendor/important; do break; done{{NL}}r{{}}m -rf "$d"` |
 | 2417 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Unresolved | shell-payload | `bash <<'PY'{{NL}}t = '''{{NL}}  r{{}}m -f "$S26"{{NL}}  r{{}}m -f "$R26/.loom-local/local.json" x{{NL}}'''{...` |
 | 2418 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Unresolved | shell-payload | `sh -s <<'PY'{{NL}}t = '''{{NL}}  r{{}}m -f "$S26"{{NL}}  r{{}}m -f "$R26/.loom-local/local.json" x{{NL}}'''...` |
 | 2473 | rm-scope | test-guard-destructive-rm-scope.sh | plain | deny | allow | - | - | Unresolved | cd-target | `cat <<EOF{{NL}}$(r{{}}m -f missing-file){{NL}}EOF{{NL}}cd /opt/vendor` |
@@ -460,7 +460,7 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 1255 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `TMPROOT=$(mktemp -d) && TMPROOT=$(realpath "$TMPROOT") && r{{}}m -rf "$TMPROOT"` |
 | 1256 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `TMPROOT="$(mktemp -d)"; TMPROOT="$(realpath "$TMPROOT")"; r{{}}m -rf "$TMPROOT"` |
 | 1257 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `F=$(mktemp); F=$(realpath "$F"); r{{}}m -f "$F"` |
-| 1258 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `TMPROOT=$(mktemp -d){{NL}}TMPROOT=$(realpath "$TMPROOT"){{NL}}rm -rf "$TMPROOT"` |
+| 1258 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `TMPROOT=$(mktemp -d){{NL}}TMPROOT=$(realpath "$TMPROOT"){{NL}}r{{}}m -rf "$TMPROOT"` |
 | 1272 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `tmpdir=$(mktemp -d) && r{{}}m -rf "$tmpdir"` |
 | 1275 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | main-checkout | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | write-target rm-target | `TMPROOT=$(mktemp -d); TMPROOT=$(realpath "$TMPROOT"); mkdir -p "$TMPROOT/sub"; r{{}}m -rf "$TMPROOT"` |
 | 1276 | mktemp-canon | test-guard-destructive-mktemp-canon.sh | main-checkout | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `tmp=$(mktemp -d); tmp=$(realpath "$tmp"); echo x > "$tmp/out.txt"` |

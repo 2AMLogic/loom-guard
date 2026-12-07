@@ -2,26 +2,30 @@
 
 `guard-engine-compat-corpus.tsv` is the bash guard's parity corpus, copied
 from `2AMLogic/loom` `tests/hooks/fixtures/guard-engine-compat-corpus.tsv`,
-with one local change: 22 rows that still held a catastrophic command
-literally have its command word or flag split with `{{}}`, as this repo's
-rules require. `{{}}` decodes to nothing, so every decoded command is
-unchanged.
+with one local change: 60 rows that still held a catastrophic command, or
+a recursive or forced remove, literally have its command word or flag split
+with `{{}}`, as this repo's rules require. `{{}}` decodes to nothing, so
+every decoded command is unchanged.
 
 - Source: loom commit `ea1dc147506404e5db32afb73c264ee5dc736123` (`main`
   after [loom#17219](https://github.com/2AMLogic/loom/pull/17219), which
-  encodes every catastrophic command word at the source).
+  encodes catastrophic command words at the source).
 - sha256 of the source file at that commit:
   `14cbd31cc9e5c038417d07d4fac14bae84d8213d18891ff1ff40290404575e70`; of this
   encoded copy:
-  `13a25f0f88ea8f9d1cc346b55c551fb33cef46b173430dd65d20ec5698d26672`.
-- The 22 rows (lines 189, 317, 682, 725, 853–856, 860, 861, 1089,
-  1161–1164, 3544, 3604, 3644, 3822, 3878, 3880 and 4112) are ones Loom's
-  own check (`GC_FORBIDDEN_RAW` / `GC_FORBIDDEN_RE` in
-  `tests/hooks/lib/guard-corpus.sh`) lets through: a recursive remove of `/`
-  right after a `{{NL}}` token (the check does not count `}` as a word
-  boundary), a force-with-lease push to `main`, and force pushes of `HEAD` or
-  with no refspec. Here `r{{}}m` and `--for{{}}ce` break them. When Loom encodes them
-  too, recopy and drop this item.
+  `54f06416c93b16c2f3b0ba6c2181d3f9fa74311bee51539ee83dec7821dfa00e`.
+- The 60 rows are lines 189, 317, 352, 682, 693, 708, 725, 730, 737, 750,
+  853–862, 895, 1034, 1089, 1161–1165, 1169, 1258, 1261, 1271, 2217, 2291,
+  2361–2363, 2365, 2369–2374, 2377, 2379, 2393, 2395–2397, 2402, 2420, 3544,
+  3604, 3644, 3822, 3878, 3880, 3884 and 4112. Loom's own check
+  (`GC_FORBIDDEN_RAW` / `GC_FORBIDDEN_RE` in `tests/hooks/lib/guard-corpus.sh`)
+  lets them through for two reasons. Its regex does not count `}` as a word
+  boundary, so a remove right after a `{{NL}}` token is missed. And its list
+  names force pushes only to `origin main` and `origin master`, so a
+  force-with-lease push to `main` and a force push of `HEAD` or with no
+  refspec are missed. Here `r{{}}m` and `--for{{}}ce` break them (in any
+  column, notes included). When Loom encodes them too, recopy and drop this
+  item.
 - 4,104 data rows. The columns, the `{{…}}` encoding and the status values are
   described in `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header
   points there.
@@ -45,7 +49,11 @@ is wrong on some rows, and some differences are by design (see `REPORT.md`).
 
 `committed_corpus_holds_no_literal_catastrophic_spelling` (in
 `tests/corpus.rs`) keeps this directory clean. It fails if a line of the
-corpus, `REPORT.md` or this file matches Loom's list of catastrophic
-spellings, or if a row still trips a catastrophic-tier rule when each `{{}}`
-is read as a space instead of nothing (so the phrase is there without a
-break).
+corpus, `REPORT.md` or this file holds a catastrophic spelling, or if a
+corpus row trips a catastrophic-tier rule when each `{{}}` is read as a space
+instead of nothing. The spellings are Loom's list with both gaps above
+closed: `{{NL}}` and `{{TAB}}` are read as a newline and a tab, `{` and `}`
+count as word boundaries, and any `git … push` with `--force` (with or
+without `-with-lease`) or `-f` counts when it names `main`, `master` or
+`HEAD`, or no refspec. `REPORT.md` quotes each command as encoded in the
+corpus, never decoded, so it stays clean when the corpus is.

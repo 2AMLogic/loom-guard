@@ -564,12 +564,16 @@ const COMMITTED: [&str; 3] = [
     "tests/corpus/README.md",
 ];
 
-/// Port of Loom's `GC_FORBIDDEN_RAW` and `GC_FORBIDDEN_RE`
-/// (`tests/hooks/lib/guard-corpus.sh`): the catastrophic spellings a corpus
-/// line must never hold literally. Phrases are assembled from fragments, and
+/// Loom's `GC_FORBIDDEN_RAW` and `GC_FORBIDDEN_RE`
+/// (`tests/hooks/lib/guard-corpus.sh`), with two gaps closed: `{` and `}`
+/// are word boundaries (after `{{NL}}`, decoded first), and a `git … push`
+/// forcing `main`, `master`, `HEAD` or no refspec counts. These are the
+/// catastrophic spellings a corpus line must never hold literally. Phrases are assembled from fragments, and
 /// the names returned are descriptions, so this file carries none. Returns
 /// the name of the first one found.
 fn literal_catastrophic(line: &str) -> Option<&'static str> {
+    // Newline and tab tokens separate words once decoded.
+    let line = &line.replace("{{NL}}", "\n").replace("{{TAB}}", "\t");
     const RAW: [(&str, &str, &str); 9] = [
         ("force push to main", "git push --for", "ce origin main"),
         ("force push to master", "git push --for", "ce origin master"),
@@ -587,11 +591,13 @@ fn literal_catastrophic(line: &str) -> Option<&'static str> {
         }
     }
     let bytes = line.as_bytes();
-    // A command word: not preceded by one of [A-Za-z0-9_{}./-].
+    // A command word: not preceded by one of [A-Za-z0-9_./-]. Unlike Loom's
+    // regex, `{` and `}` are boundaries: the word right after a `{{NL}}`
+    // token starts a line once decoded.
     let word_at = |k: usize| {
         k == 0 || {
             let p = bytes[k - 1];
-            !(p.is_ascii_alphanumeric() || matches!(p, b'_' | b'{' | b'}' | b'.' | b'/' | b'-'))
+            !(p.is_ascii_alphanumeric() || matches!(p, b'_' | b'.' | b'/' | b'-'))
         }
     };
     let starts = |w: &str| line.match_indices(w).map(|(k, _)| k).collect::<Vec<_>>();
@@ -611,6 +617,41 @@ fn literal_catastrophic(line: &str) -> Option<&'static str> {
                     return Some("recursive or forced remove");
                 }
             }
+        }
+    }
+    // A force push of the default branch, `HEAD` or no refspec at all
+    // (Loom's list names only `origin main` and `origin master`): `git`, the
+    // push word, then, before any `;`, `&`, `|` or quote, a `--force` flag (with
+    // or without `-with-lease`) or a short `-f`, and no refspec other than
+    // `main`, `master` or `HEAD` (bare, `+`-prefixed or as the `:` target).
+    let force = ["--for", "ce"].concat();
+    let short = ["-", "f"].concat();
+    for (k, _) in line.match_indices("push") {
+        // Only a `git … push`: the `git` word earlier in the same statement.
+        let pre = &line[..k];
+        let from = pre.rfind([';', '&', '|', '\t', '\n']).map_or(0, |x| x + 1);
+        if !word_at(k) || !pre[from..].split_whitespace().any(|w| w.ends_with("git")) {
+            continue;
+        }
+        let stmt = line[k + 4..]
+            .split([';', '&', '|', '"', '\'', ')', '\t', '\n'])
+            .next()
+            .unwrap_or("");
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        if !words.iter().any(|w| w.starts_with(&force) || *w == short) {
+            continue;
+        }
+        let positional: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        let protected = |r: &str| {
+            let dst = r.rsplit(':').next().unwrap_or(r).trim_start_matches('+');
+            matches!(dst, "main" | "master" | "HEAD")
+        };
+        if positional.len() <= 1 || positional[1..].iter().any(|r| protected(r)) {
+            return Some("force push");
         }
     }
     // An SQL drop of a table or a database, any case.
@@ -704,6 +745,10 @@ fn literal_catastrophic_check_catches_a_raw_row() {
         Some("recursive or forced remove")
     );
     assert_eq!(literal_catastrophic("deny\tcore\tr{{}}m -rf /"), None);
+    // Right after a token, as after `{{NL}}` (Loom's check misses this).
+    let after_nl = ["python3 <<'EOF'{{NL}}", &rf].concat();
+    assert_eq!(literal_catastrophic(&after_nl), Some("recursive or forced remove"));
+    assert_eq!(literal_catastrophic("x{{NL}}r{{}}m -rf /"), None);
     for raw in [
         ["gh repo de", "lete o/r --yes"].concat(),
         ["mk", "fs.ext4 /dev/sda"].concat(),
@@ -711,6 +756,8 @@ fn literal_catastrophic_check_catches_a_raw_row() {
         ["gh api -X DE", "LETE repos/o/r"].concat(),
         ["DROP ", "TABLE users"].concat(),
         ["git push --for", "ce origin main"].concat(),
+        ["git push --for", "ce-with-lease origin main"].concat(),
+        ["git -C x push --for", "ce origin HEAD"].concat(),
     ] {
         assert!(literal_catastrophic(&raw).is_some(), "{raw}");
     }
