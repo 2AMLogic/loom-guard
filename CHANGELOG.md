@@ -7,6 +7,24 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+### Fixed
+
+- A bracket inside a double-quoted string no longer counts toward the nesting
+  cap ([#11](https://github.com/2AMLogic/loom-guard/issues/11)). Before, a run
+  of more than 200 `(` inside `"…"` left the scanner's depth raised after the
+  closing quote, so every command after it was treated as part of an
+  over-deep block and allowed unjudged with `parse=failed`. The scanner now
+  reads the quoting as the shell does: a bracket inside `'…'` or `"…"` is
+  text. Code put inside a quote (`"$( { … } )"`, `` "`{ … }`" ``) and a
+  `${…}` still nest, and are cut where the quote opens, so the text before
+  them is still judged.
+- `$((…))` is read as arithmetic, so its `<<` is a shift, not a heredoc.
+  Before, the lines after `echo $((1<<2))` were skipped as a heredoc body up
+  to a line holding only `2`, and a block nested past the cap there was never
+  counted. Its parentheses do not nest either, unquoted or inside double
+  quotes. A `#` right after `))` is part of the word, as in bash, not a
+  comment.
+
 ## [0.1.1] - 2026-12-07
 
 ### Fixed

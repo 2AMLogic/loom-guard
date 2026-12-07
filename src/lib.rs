@@ -249,15 +249,65 @@ struct Segment {
     cut: Option<usize>,
 }
 
+/// What [`scan`] is inside, innermost last; empty while it reads unquoted code.
+#[derive(Debug, Clone, Copy)]
+enum Frame {
+    /// `"…"`, opened at its quote: a bare bracket there is text, and only
+    /// `$(`, `` ` ``, `${` and `$((` are syntax.
+    Double(usize),
+    /// `'…'`: nothing in it is syntax.
+    Single,
+    /// `${…}` opened inside a quote or arithmetic: as [`Frame::Double`], but
+    /// its `}` closes it.
+    Param(usize),
+    /// `$((…))`, opened at its `$`, with its own `(` still unclosed: `(` and
+    /// `)` are arithmetic and `<<` a shift, so nothing in it nests.
+    Arith { start: usize, parens: usize },
+    /// `$(…)` or `` `…` `` opened inside a quote or arithmetic: code, ended
+    /// by the `)` or `` ` `` that takes depth below `level`.
+    Sub { level: usize, backtick: bool },
+}
+
+impl Frame {
+    /// The byte its construct opens at; 0 for a frame that is never the
+    /// outermost.
+    fn start(self) -> usize {
+        match self {
+            Frame::Double(at) | Frame::Param(at) | Frame::Arith { start: at, .. } => at,
+            _ => 0,
+        }
+    }
+}
+
+/// Whether [`scan`] is reading code: unquoted, or inside a substitution.
+fn in_code(stack: &[Frame]) -> bool {
+    matches!(stack.last(), None | Some(Frame::Sub { .. }))
+}
+
+/// Opens one nesting level inside a quote or arithmetic. The level belongs to
+/// the construct it sits in, so that is where the cut of an over-deep segment
+/// starts and the head kept parses on its own.
+fn open(depth: &mut usize, start_at_zero: &mut usize, stack: &mut Vec<Frame>, frame: Frame) {
+    if *depth == 0 {
+        *start_at_zero = stack.first().map_or(0, |f| f.start());
+    }
+    *depth += 1;
+    stack.push(frame);
+}
+
 /// A cheap scan for nesting deeper than [`MAX_NESTING`], which also splits
 /// the command into top-level segments. `{`, `(`, `if`, `while`, `until`,
 /// `for`, `case`, `select` open; `}`, `)`, `fi`, `done`, `esac` close.
 /// Quotes, escapes, comments and heredoc bodies (from the newline after a
-/// `<<WORD` or `<<-WORD` to the line holding only `WORD`) are skipped. Depth
-/// errs high (a `case` arm's `)` lowers it, never below zero). A segment ends at a newline or a control
-/// operator (`;`, `&`, `|`, and the two-character `&&`, `||`, `|&`, `;;`,
-/// `;&`) met at depth zero; the `&` of `>&`, `<&` and `&>` and the `|` of
-/// `>|` are redirections, not separators.
+/// `<<WORD` or `<<-WORD` to the line holding only `WORD`) are skipped. The
+/// depth is counted as the shell reads it: a bracket inside `'…'` or `"…"` is
+/// text, and nothing in `$((…))` nests (its `<<` is a shift); only code put
+/// inside a quote (`"$( { … } )"`, `` "`{ … }`" ``) and `${…}` open there.
+/// Depth errs high (a `case` arm's `)` lowers it, never below zero). A segment
+/// ends at a newline or a control operator (`;`, `&`, `|`, and the
+/// two-character `&&`, `||`, `|&`, `;;`, `;&`) met at depth zero outside
+/// every quote; the `&` of `>&`, `<&` and `&>` and the `|` of `>|` are
+/// redirections, not separators.
 fn scan(src: &str) -> Vec<Segment> {
     let b = src.as_bytes();
     let mut segments = Vec::new();
@@ -272,6 +322,8 @@ fn scan(src: &str) -> Vec<Segment> {
     let mut word_start = true;
     // Heredocs opened on the current line: (delimiter, strip leading tabs).
     let mut pending: Vec<(Vec<u8>, bool)> = Vec::new();
+    // The quotes and expansions being read, innermost last.
+    let mut stack: Vec<Frame> = Vec::new();
     let over = |depth: usize, start_at_zero: usize, seg: &mut Segment| {
         if depth > MAX_NESTING && seg.cut.is_none() {
             seg.cut = Some(start_at_zero);
@@ -281,7 +333,7 @@ fn scan(src: &str) -> Vec<Segment> {
         segments.push(Segment { end, ..seg });
     };
     while i < b.len() {
-        if b[i] == b'\n' && !pending.is_empty() {
+        if b[i] == b'\n' && !pending.is_empty() && in_code(&stack) {
             // The bodies belong to this segment; the newline that ends the
             // last delimiter line is the separator.
             i = skip_heredoc_bodies(b, i, &pending);
@@ -291,120 +343,202 @@ fn scan(src: &str) -> Vec<Segment> {
             }
         }
         let c = b[i];
-        match c {
-            // `<<<` is a here-string: no body follows.
-            b'<' if b[i..].starts_with(b"<<<") => {
-                i += 3;
-                word_start = false;
-                continue;
-            }
-            b'<' if b.get(i + 1) == Some(&b'<') => {
-                let (delim, strip, end) = heredoc_word(b, i + 2);
-                if !delim.is_empty() {
-                    pending.push((delim, strip));
-                }
-                i = end;
-                word_start = false;
-                continue;
-            }
-            b'\\' => {
-                i += 2;
-                word_start = false;
-                continue;
-            }
-            b'\'' => {
-                i += 1;
-                while i < b.len() && b[i] != b'\'' {
-                    i += 1;
+        let next = b.get(i + 1).copied();
+        // `$((` is arithmetic wherever `$` is syntax, and nests nothing.
+        if c == b'$'
+            && next == Some(b'(')
+            && b.get(i + 2) == Some(&b'(')
+            && !matches!(stack.last(), Some(Frame::Single))
+        {
+            stack.push(Frame::Arith {
+                start: i,
+                parens: 0,
+            });
+            i += 3;
+            word_start = false;
+            continue;
+        }
+        let mut popped = false;
+        match stack.last().copied() {
+            Some(Frame::Single) => {
+                if c == b'\'' {
+                    stack.pop();
+                    popped = true;
                 }
             }
-            b'"' => {
-                // `"$( { … } )"` nests code inside quotes: count brackets
-                // there too (keywords only matter at word starts outside).
-                let quote = i;
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    match b[i] {
-                        b'\\' => i += 1,
-                        b'{' | b'(' => {
+            Some(Frame::Double(_)) | Some(Frame::Param(_)) | Some(Frame::Arith { .. }) => {
+                let arith = matches!(stack.last(), Some(Frame::Arith { .. }));
+                let param = matches!(stack.last(), Some(Frame::Param(_)));
+                match c {
+                    b'\\' => i += 1,
+                    b'(' if arith => {
+                        if let Some(Frame::Arith { parens, .. }) = stack.last_mut() {
+                            *parens += 1;
+                        }
+                    }
+                    b')' if arith
+                        && matches!(stack.last(), Some(Frame::Arith { parens: 1.., .. })) =>
+                    {
+                        if let Some(Frame::Arith { parens, .. }) = stack.last_mut() {
+                            *parens -= 1;
+                        }
+                    }
+                    // `))` closes the arithmetic; a lone `)` is taken as its
+                    // end too, so nothing after it is left unread.
+                    b')' if arith => {
+                        stack.pop();
+                        popped = true;
+                        if next == Some(b')') {
+                            i += 1;
+                        }
+                    }
+                    b'}' if param => {
+                        depth = depth.saturating_sub(1);
+                        stack.pop();
+                        popped = true;
+                    }
+                    b'"' if arith || param => stack.push(Frame::Double(i)),
+                    b'\'' if arith => stack.push(Frame::Single),
+                    b'"' => {
+                        stack.pop();
+                        popped = true;
+                    }
+                    b'$' if next == Some(b'(') => {
+                        let level = depth + 1;
+                        open(
+                            &mut depth,
+                            &mut start_at_zero,
+                            &mut stack,
+                            Frame::Sub {
+                                level,
+                                backtick: false,
+                            },
+                        );
+                        i += 2;
+                        over(depth, start_at_zero, &mut seg);
+                        word_start = true;
+                        continue;
+                    }
+                    b'`' => {
+                        let level = depth + 1;
+                        open(
+                            &mut depth,
+                            &mut start_at_zero,
+                            &mut stack,
+                            Frame::Sub {
+                                level,
+                                backtick: true,
+                            },
+                        );
+                    }
+                    b'$' if next == Some(b'{') => {
+                        open(&mut depth, &mut start_at_zero, &mut stack, Frame::Param(i));
+                    }
+                    _ => {}
+                }
+            }
+            None | Some(Frame::Sub { .. }) => match c {
+                // `<<<` is a here-string: no body follows.
+                b'<' if b[i..].starts_with(b"<<<") => {
+                    i += 3;
+                    word_start = false;
+                    continue;
+                }
+                b'<' if next == Some(b'<') => {
+                    let (delim, strip, end) = heredoc_word(b, i + 2);
+                    if !delim.is_empty() {
+                        pending.push((delim, strip));
+                    }
+                    i = end;
+                    word_start = false;
+                    continue;
+                }
+                b'\\' => {
+                    i += 2;
+                    word_start = false;
+                    continue;
+                }
+                b'\'' => stack.push(Frame::Single),
+                b'"' => stack.push(Frame::Double(i)),
+                b'#' if word_start => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'{' | b'(' => {
+                    if depth == 0 {
+                        start_at_zero = i;
+                    }
+                    depth += 1;
+                }
+                b'`' if matches!(stack.last(), Some(Frame::Sub { backtick: true, .. })) => {
+                    depth = depth.saturating_sub(1)
+                }
+                b'}' | b')' => depth = depth.saturating_sub(1),
+                b'\n' | b';' | b'&' | b'|' if depth == 0 && stack.is_empty() => {
+                    let prev = i.checked_sub(1).map(|p| b[p]);
+                    let redirection = match c {
+                        b'&' => matches!(prev, Some(b'>' | b'<')) || next == Some(b'>'),
+                        b'|' => prev == Some(b'>'),
+                        _ => false,
+                    };
+                    if !redirection {
+                        close(seg, i, &mut segments);
+                        let width = match (c, next) {
+                            (b'&', Some(b'&'))
+                            | (b'|', Some(b'|' | b'&'))
+                            | (b';', Some(b';' | b'&')) => 2,
+                            _ => 1,
+                        };
+                        i += width;
+                        seg = Segment {
+                            start: i,
+                            end: i,
+                            cut: None,
+                        };
+                        word_start = true;
+                        continue;
+                    }
+                }
+                _ if word_start && c.is_ascii_alphabetic() => {
+                    let end = b[i..]
+                        .iter()
+                        .position(|x| !x.is_ascii_alphanumeric() && *x != b'_')
+                        .map_or(b.len(), |n| i + n);
+                    match &src[i..end] {
+                        "if" | "while" | "until" | "for" | "case" | "select" => {
                             if depth == 0 {
-                                start_at_zero = quote;
+                                start_at_zero = i;
                             }
                             depth += 1;
                         }
-                        b'}' | b')' => depth = depth.saturating_sub(1),
+                        "fi" | "done" | "esac" => depth = depth.saturating_sub(1),
                         _ => {}
                     }
                     over(depth, start_at_zero, &mut seg);
-                    i += 1;
-                }
-            }
-            b'#' if word_start => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'{' | b'(' => {
-                if depth == 0 {
-                    start_at_zero = i;
-                }
-                depth += 1;
-            }
-            b'}' | b')' => depth = depth.saturating_sub(1),
-            b'\n' | b';' | b'&' | b'|' if depth == 0 => {
-                let prev = i.checked_sub(1).map(|p| b[p]);
-                let next = b.get(i + 1).copied();
-                let redirection = match c {
-                    b'&' => matches!(prev, Some(b'>' | b'<')) || next == Some(b'>'),
-                    b'|' => prev == Some(b'>'),
-                    _ => false,
-                };
-                if !redirection {
-                    close(seg, i, &mut segments);
-                    let width = match (c, next) {
-                        (b'&', Some(b'&'))
-                        | (b'|', Some(b'|' | b'&'))
-                        | (b';', Some(b';' | b'&')) => 2,
-                        _ => 1,
-                    };
-                    i += width;
-                    seg = Segment {
-                        start: i,
-                        end: i,
-                        cut: None,
-                    };
-                    word_start = true;
+                    i = end;
+                    word_start = false;
                     continue;
                 }
+                _ => {}
+            },
+        }
+        // The `)` or `` ` `` that takes depth below a substitution opened
+        // inside a quote ends it.
+        if let Some(Frame::Sub { level, backtick }) = stack.last().copied() {
+            let closer = if backtick { b'`' } else { b')' };
+            if c == closer && depth < level {
+                stack.pop();
+                popped = true;
             }
-            _ if word_start && c.is_ascii_alphabetic() => {
-                let end = b[i..]
-                    .iter()
-                    .position(|x| !x.is_ascii_alphanumeric() && *x != b'_')
-                    .map_or(b.len(), |n| i + n);
-                match &src[i..end] {
-                    "if" | "while" | "until" | "for" | "case" | "select" => {
-                        if depth == 0 {
-                            start_at_zero = i;
-                        }
-                        depth += 1;
-                    }
-                    "fi" | "done" | "esac" => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                over(depth, start_at_zero, &mut seg);
-                i = end;
-                word_start = false;
-                continue;
-            }
-            _ => {}
         }
         over(depth, start_at_zero, &mut seg);
-        word_start = matches!(
-            c,
-            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!'
-        );
+        word_start = !popped
+            && matches!(
+                c,
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!'
+            );
         i += 1;
     }
     close(seg, b.len().max(seg.start), &mut segments);
@@ -636,12 +770,13 @@ mod tests {
 
     #[test]
     fn the_parser_never_gets_more_than_max_openers() {
-        let big = "( ".repeat(MAX_OPENERS);
-        // Hidden from the depth count by a never-ending `<<`, so only the
-        // opener budget sees it.
-        let src = format!("a\necho $((1<<2))\n{big}\nb");
+        let big = "( ".repeat(MAX_OPENERS + 1);
+        // In a heredoc body, hidden from the depth count, so only the opener
+        // budget sees it.
+        let src = format!("a\ncat <<'EOF'\n{big}\nEOF\nb");
         let out = without_deep_segments(&src).expect("over the budget");
         assert!(openers(out.as_bytes()) <= MAX_OPENERS);
+        assert_eq!(out, "a\n:\nb");
         let small = format!("a; {}; b", "( ".repeat(10));
         assert_eq!(without_deep_segments(&small), None);
         // Segments that fit are kept on both sides of one that does not.
@@ -649,6 +784,42 @@ mod tests {
         let src = format!("a; {flat}; {flat}; b");
         let want = format!("a; {flat};:; b");
         assert_eq!(without_deep_segments(&src), Some(want));
+    }
+
+    #[test]
+    fn scan_counts_only_code_for_the_depth() {
+        let many = "(".repeat(MAX_NESTING + 1);
+        // Brackets inside double quotes are text: they neither raise the
+        // depth nor keep a separator from splitting.
+        let segs = scan(&format!("echo \"{many}{many}\"; x"));
+        assert_eq!(segs.len(), 2, "{segs:?}");
+        assert!(segs.iter().all(|s| s.cut.is_none()), "{segs:?}");
+        // Nor does a closing one lower it.
+        assert_eq!(scan("{ echo \"}\"; } ; x").len(), 2);
+        // Code put inside a quote still nests, from where the quote opens.
+        let deep =
+            format!("{}echo hi{}", "{ ".repeat(MAX_NESTING + 1), "; }".repeat(MAX_NESTING + 1));
+        for (open, close) in [("\"$(", " )\""), ("\"`", "`\"")] {
+            let segs = scan(&format!("echo {open}{deep}{close}; x"));
+            assert_eq!(segs.len(), 2, "{open}: {segs:?}");
+            assert_eq!(segs[0].cut, Some(5), "{open}");
+        }
+        // A quote inside the substitution does not end the one around it, and
+        // its heredoc is still read.
+        assert_eq!(scan(r#"echo "$( echo ")" ")" )"; x"#).len(), 2);
+        assert_eq!(scan("\"$(cat <<'E'\na;b\nE\n)\"; x").len(), 2);
+        // `$((` is arithmetic: its `<<` is a shift, not a heredoc, so the
+        // lines after it are read, and its parentheses do not nest.
+        assert_eq!(scan("echo $((1<<2))\nx\n2\ny").len(), 4);
+        let parens = format!("{}1{}", "(".repeat(MAX_NESTING + 1), ")".repeat(MAX_NESTING + 1));
+        for src in [
+            format!("echo $(({parens})); x"),
+            format!("echo \"$(({parens}))\"; x"),
+        ] {
+            let segs = scan(&src);
+            assert_eq!(segs.len(), 2, "{segs:?}");
+            assert!(segs.iter().all(|s| s.cut.is_none()), "{segs:?}");
+        }
     }
 
     #[test]

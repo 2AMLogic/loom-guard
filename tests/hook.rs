@@ -77,18 +77,49 @@ fn deep_block_after_an_apostrophe_heredoc_exits_zero() {
     assert_eq!(v["decision"], "deny", "{stdout}");
     assert_eq!(v["parse"], "failed", "{stdout}");
 
-    // A `<<` the scanner takes for a heredoc that never ends (an arithmetic
-    // shift) hides the depth from it entirely. The opener budget still keeps
-    // the block away from the parser: allowed, exit 0, in both modes.
-    let shift = ["echo $((1<<2))\n", deep.as_str(), "; ", rf.as_str()].concat();
-    let (code, stdout) = run_hook(&shift);
+    // A heredoc that never ends hides the depth from the scanner entirely.
+    // The opener budget still keeps the block away from the parser: allowed,
+    // exit 0, in both modes.
+    let endless = ["cat <<'EOF'\n", deep.as_str(), "; ", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&endless);
     assert_eq!(code, 0);
     assert!(stdout.is_empty(), "{stdout}");
-    let (code, stdout) = run_mode(&shift, &["--verdict"]);
+    let (code, stdout) = run_mode(&endless, &["--verdict"]);
     assert_eq!(code, 0);
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
     assert_eq!(v["decision"], "allow", "{stdout}");
     assert_eq!(v["parse"], "failed", "{stdout}");
+    // An arithmetic shift is not a heredoc (loom-guard#11): the block on the
+    // line after it is counted and cut, and the command after that is judged.
+    let shift = ["echo $((1<<2))\n", deep.as_str(), "; ", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&shift);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("\"deny\""), "{stdout}");
+    let (code, stdout) = run_mode(&shift, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "deny", "{stdout}");
+    assert_eq!(v["parse"], "failed", "{stdout}");
+}
+
+/// loom-guard#11: a bracket inside a double-quoted string is text, not
+/// nesting. A run of more than 200 of them used to keep the scanner's depth
+/// raised after the closing quote, so a catastrophic command after it was
+/// allowed unjudged.
+#[test]
+fn quoted_bracket_run_does_not_hide_a_catastrophic_command() {
+    let rf = ["rm -r", "f /"].concat();
+    for run in ["(".repeat(300), "{".repeat(300), "( {".repeat(300)] {
+        let cmd = ["echo \"", run.as_str(), "\"; ", rf.as_str()].concat();
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("\"deny\""), "{stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{stdout}");
+        assert_eq!(v["parse"], "understood", "{stdout}");
+    }
 }
 
 #[test]
