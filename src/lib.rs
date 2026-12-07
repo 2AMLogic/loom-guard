@@ -54,8 +54,10 @@ pub enum ParseStatus {
     Understood,
     /// Parsed, but some target could not be resolved (computed path, eval).
     Unresolved,
-    /// The parser rejected the command. The verdict is allow, except for
-    /// catastrophic-tier rules matched on lines that did parse on their own.
+    /// The parser rejected the command, or it nests past [`MAX_NESTING`].
+    /// The verdict is allow, except for catastrophic-tier rules matched on
+    /// the lines that did parse on their own, or, past the nesting cap, on
+    /// the text outside the over-deep blocks (`without_deep_segments`).
     Failed,
 }
 
@@ -146,15 +148,22 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let cwd = req.cwd.as_deref().filter(|c| c.starts_with('/'));
     let home = req.home.as_deref().filter(|h| h.starts_with('/'));
     let exists = |p: &str| probe.exists(p);
-    let (mut walked, failed) = match too_deep(&req.command) {
-        // Nesting past the bound would overflow the parser's stack. Judge
-        // what comes before the deep construct, as after a parse error.
-        Some(cut) => {
-            let head = req.command[..cut]
-                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
-            let mut w = match parse::parse_program(head) {
-                Ok(node) if !head.is_empty() => walk::walk(&node, cwd, home, &exists),
-                _ => fallback_walk(head, cwd, home, &exists),
+    let (mut walked, failed) = match without_deep_segments(&req.command) {
+        // Nesting past the bound would overflow the parser's stack. Each
+        // top-level segment under the bound is still judged; only the text
+        // from where a segment gets too deep to that segment's end is dropped
+        // (see `without_deep_segments`). As after a parse error, only the
+        // catastrophic tier may enforce.
+        Some(rest) => {
+            // A head that does not parse where it stands (`! ` before the
+            // block) is dropped too, before falling back to whole lines.
+            let parsed = parse::parse_program(&rest).or_else(|_| {
+                let bare = without_deep_segments_with(&req.command, false).unwrap_or_default();
+                parse::parse_program(&bare)
+            });
+            let mut w = match parsed {
+                Ok(node) => walk::walk(&node, cwd, home, &exists),
+                Err(_) => fallback_walk(&rest, cwd, home, &exists),
             };
             w.note("nesting-depth");
             (w, true)
@@ -219,17 +228,42 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
 /// below it; past it, recursion in the parser could overflow the stack.
 pub const MAX_NESTING: usize = 200;
 
-/// A cheap scan for nesting deeper than [`MAX_NESTING`]: `{`, `(`, `if`,
-/// `while`, `until`, `for`, `case`, `select` open; `}`, `)`, `fi`, `done`,
-/// `esac` close. Quotes, escapes and comments are skipped. It errs high
-/// (a `case` arm's `)` lowers it, never below zero). Returns the byte offset
-/// where the outermost construct that gets too deep starts.
-fn too_deep(src: &str) -> Option<usize> {
+/// One top-level segment of a command, as [`scan`] splits it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Segment {
+    /// Byte range of the segment, separators excluded.
+    start: usize,
+    end: usize,
+    /// Byte offset where the outermost construct that gets too deep starts,
+    /// if this segment nests past [`MAX_NESTING`].
+    cut: Option<usize>,
+}
+
+/// A cheap scan for nesting deeper than [`MAX_NESTING`], which also splits
+/// the command into top-level segments. `{`, `(`, `if`, `while`, `until`,
+/// `for`, `case`, `select` open; `}`, `)`, `fi`, `done`, `esac` close.
+/// Quotes, escapes and comments are skipped. Depth errs high (a `case` arm's
+/// `)` lowers it, never below zero). A segment ends at a newline or a control
+/// operator (`;`, `&`, `|`, and the two-character `&&`, `||`, `|&`, `;;`,
+/// `;&`) met at depth zero; the `&` of `>&`, `<&` and `&>` and the `|` of
+/// `>|` are redirections, not separators.
+fn scan(src: &str) -> Vec<Segment> {
     let b = src.as_bytes();
+    let mut segments = Vec::new();
+    let mut seg = Segment {
+        start: 0,
+        end: 0,
+        cut: None,
+    };
     let mut depth: usize = 0;
     let mut start_at_zero = 0;
     let mut i = 0;
     let mut word_start = true;
+    let over = |depth: usize, start_at_zero: usize, seg: &mut Segment| {
+        if depth > MAX_NESTING && seg.cut.is_none() {
+            seg.cut = Some(start_at_zero);
+        }
+    };
     while i < b.len() {
         let c = b[i];
         match c {
@@ -261,9 +295,7 @@ fn too_deep(src: &str) -> Option<usize> {
                         b'}' | b')' => depth = depth.saturating_sub(1),
                         _ => {}
                     }
-                    if depth > MAX_NESTING {
-                        return Some(start_at_zero);
-                    }
+                    over(depth, start_at_zero, &mut seg);
                     i += 1;
                 }
             }
@@ -280,6 +312,33 @@ fn too_deep(src: &str) -> Option<usize> {
                 depth += 1;
             }
             b'}' | b')' => depth = depth.saturating_sub(1),
+            b'\n' | b';' | b'&' | b'|' if depth == 0 => {
+                let prev = i.checked_sub(1).map(|p| b[p]);
+                let next = b.get(i + 1).copied();
+                let redirection = match c {
+                    b'&' => matches!(prev, Some(b'>' | b'<')) || next == Some(b'>'),
+                    b'|' => prev == Some(b'>'),
+                    _ => false,
+                };
+                if !redirection {
+                    seg.end = i;
+                    segments.push(seg);
+                    let width = match (c, next) {
+                        (b'&', Some(b'&'))
+                        | (b'|', Some(b'|' | b'&'))
+                        | (b';', Some(b';' | b'&')) => 2,
+                        _ => 1,
+                    };
+                    i += width;
+                    seg = Segment {
+                        start: i,
+                        end: i,
+                        cut: None,
+                    };
+                    word_start = true;
+                    continue;
+                }
+            }
             _ if word_start && c.is_ascii_alphabetic() => {
                 let end = b[i..]
                     .iter()
@@ -295,22 +354,63 @@ fn too_deep(src: &str) -> Option<usize> {
                     "fi" | "done" | "esac" => depth = depth.saturating_sub(1),
                     _ => {}
                 }
+                over(depth, start_at_zero, &mut seg);
                 i = end;
                 word_start = false;
                 continue;
             }
             _ => {}
         }
-        if depth > MAX_NESTING {
-            return Some(start_at_zero);
-        }
+        over(depth, start_at_zero, &mut seg);
         word_start = matches!(
             c,
             b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!'
         );
         i += 1;
     }
-    None
+    seg.end = b.len().max(seg.start);
+    segments.push(seg);
+    segments
+}
+
+/// `None` when no top-level segment nests past [`MAX_NESTING`]. Otherwise
+/// the command with each over-deep segment cut short where its outermost
+/// too-deep construct starts (trailing blanks and `;&|` trimmed; `:` if
+/// nothing is left), and every other segment, separator and byte kept as
+/// written. So a command before, after or beside the deep block, joined by
+/// `;`, `&&`, `||`, `&`, `|` or a newline, is still judged, with the `cd`s
+/// and assignments around it. Text inside the deep block, and anything that
+/// follows it in the same segment, is not judged: the block is allowed
+/// unjudged, as "unknown means log and allow" asks. A block that is never
+/// closed runs to the end of the command, so everything after it is inside
+/// it.
+fn without_deep_segments(src: &str) -> Option<String> {
+    without_deep_segments_with(src, true)
+}
+
+/// [`without_deep_segments`]; with `keep_head` false, an over-deep segment
+/// is replaced by `:` whole.
+fn without_deep_segments_with(src: &str, keep_head: bool) -> Option<String> {
+    let segments = scan(src);
+    if segments.iter().all(|s| s.cut.is_none()) {
+        return None;
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for s in segments {
+        let Some(cut) = s.cut else { continue };
+        out.push_str(&src[at..s.start]);
+        let head = src[s.start..cut]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
+        out.push_str(if !keep_head || head.trim().is_empty() {
+            ":"
+        } else {
+            head
+        });
+        at = s.end;
+    }
+    out.push_str(&src[at..]);
+    Some(out)
 }
 
 /// Longest input, in lines, the fallback tries prefixes of.
@@ -354,6 +454,41 @@ fn reason(r: &Rule, mode: Mode) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_splits_at_top_level_operators_only() {
+        let src = "a 2>&1 >| b &>c; d && e || f | g |& h & i\nj ;; k { l; m; }";
+        let parts: Vec<&str> = scan(src).iter().map(|s| &src[s.start..s.end]).collect();
+        assert_eq!(
+            parts,
+            [
+                "a 2>&1 >| b &>c",
+                " d ",
+                " e ",
+                " f ",
+                " g ",
+                " h ",
+                " i",
+                "j ",
+                " k { l; m; }"
+            ]
+        );
+        assert!(scan(src).iter().all(|s| s.cut.is_none()));
+        // Separators inside quotes or a comment do not split.
+        let src = "echo 'a;b' \"c && d\" # e; f";
+        assert_eq!(scan(src).len(), 1);
+    }
+
+    #[test]
+    fn only_the_over_deep_segment_is_cut() {
+        let deep = format!("x {}y{}", "{ ".repeat(MAX_NESTING + 1), "; }".repeat(MAX_NESTING + 1));
+        let src = format!("a; {deep} && b");
+        let segs = scan(&src);
+        assert_eq!(segs.iter().filter(|s| s.cut.is_some()).count(), 1);
+        assert_eq!(without_deep_segments(&src).as_deref(), Some("a; x&& b"));
+        assert_eq!(without_deep_segments_with(&src, false).as_deref(), Some("a;:&& b"));
+        assert_eq!(without_deep_segments("a; b"), None);
+    }
 
     #[test]
     fn empty_command_is_allowed() {

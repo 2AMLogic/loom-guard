@@ -321,6 +321,55 @@ fn deep_nesting_is_allowed_unless_a_catastrophic_command_precedes_it() {
     assert_eq!(v.parse, ParseStatus::Understood);
 }
 
+/// loom-guard#5: when the nesting cap trips, every top-level segment under
+/// the cap is still judged; only the over-deep block itself is not.
+#[test]
+fn deep_nesting_does_not_hide_a_catastrophic_command_after_it() {
+    let rf = cat(&["rm -r", "f /"]);
+    let blocks = [("{ ", "; }"), ("( { ", "; } )"), ("if true; then ", "; fi")];
+    for (open, close) in blocks {
+        let deep = format!("{}echo hi{}", open.repeat(300), close.repeat(300));
+        // After the deep block, joined by any top-level separator.
+        for sep in ["; ", " && ", " || ", "\n", " & ", " | "] {
+            let cmd = cat(&[&deep, sep, &rf]);
+            let v = eval(&cmd);
+            assert_eq!(v.decision, Decision::Deny, "{sep:?} {open}: {:?}", v.unresolved);
+            assert_eq!(v.rule, Some("catastrophic:rm-root"));
+            assert_eq!(v.parse, ParseStatus::Failed);
+            assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+        }
+        // Between two deep blocks.
+        let v = eval(&cat(&[&deep, "; ", &rf, "; ", &deep]));
+        assert_eq!(v.decision, Decision::Deny, "{open}");
+        // A `cd` before the deep block still applies to a command after it.
+        let v = eval(&cat(&["cd / && ", &deep, " && rm -r", "f *"]));
+        assert_eq!(v.decision, Decision::Deny, "{open}: {v:?}");
+        // Only the catastrophic tier enforces: other rules stay in log.
+        let v = eval(&cat(&[&deep, "; git reset --hard"]));
+        assert_eq!(v.decision, Decision::Allow, "{open}: {v:?}");
+
+        // Documented gap: a command INSIDE the over-deep block is not judged
+        // (the parser cannot be run on it), so it is allowed with
+        // parse=failed and `nesting-depth` recorded.
+        let inside = format!("{}{rf}{}", open.repeat(300), close.repeat(300));
+        let v = eval(&inside);
+        assert_eq!(v.decision, Decision::Allow, "{open}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed);
+        assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+        // So is anything after a block that never closes: it is inside it.
+        let v = eval(&cat(&[&open.repeat(300), "echo hi; ", &rf]));
+        assert_eq!(v.decision, Decision::Allow, "{open}: {v:?}");
+    }
+    let deep = format!("{}echo hi{}", "{ ".repeat(300), "; }".repeat(300));
+    // A redirection after the deep block stays part of its segment.
+    let v = eval(&cat(&[&deep, " 2>&1 >| out; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    // A head that cannot stand alone (`! ` before the block) is dropped
+    // rather than letting the rest go unjudged.
+    let v = eval(&cat(&["! ", &deep, "; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+}
+
 #[test]
 fn disk_tools_that_only_read_are_quiet() {
     for cmd in [
