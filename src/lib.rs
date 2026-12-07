@@ -54,7 +54,8 @@ pub enum ParseStatus {
     Understood,
     /// Parsed, but some target could not be resolved (computed path, eval).
     Unresolved,
-    /// The parser rejected the command, or it nests past [`MAX_NESTING`].
+    /// The parser rejected the command, or it nests past [`MAX_NESTING`] or
+    /// holds more than [`MAX_OPENERS`] openers.
     /// The verdict is allow, except for catastrophic-tier rules matched on
     /// the lines that did parse on their own, or, past the nesting cap, on
     /// the text outside the over-deep blocks (`without_deep_segments`).
@@ -149,7 +150,9 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let home = req.home.as_deref().filter(|h| h.starts_with('/'));
     let exists = |p: &str| probe.exists(p);
     let (mut walked, failed) = match without_deep_segments(&req.command) {
-        // Nesting past the bound would overflow the parser's stack. Each
+        // Nesting past the bound would overflow the parser's stack (and so
+        // could more openers than MAX_OPENERS, if the scan misreads the
+        // quoting). Each
         // top-level segment under the bound is still judged; only the text
         // from where a segment gets too deep to that segment's end is dropped
         // (see `without_deep_segments`). As after a parse error, only the
@@ -228,6 +231,13 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
 /// below it; past it, recursion in the parser could overflow the stack.
 pub const MAX_NESTING: usize = 200;
 
+/// Most openers ([`openers`]: brackets and compound-command keywords, counted
+/// blind to quotes, comments and heredocs) in the text handed to the parser.
+/// Nothing nests deeper than it has openers, so this bounds the parser's
+/// recursion even where [`scan`] reads the quoting differently from the
+/// parser (a heredoc body holding an apostrophe, say).
+pub const MAX_OPENERS: usize = 20_000;
+
 /// One top-level segment of a command, as [`scan`] splits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Segment {
@@ -242,8 +252,9 @@ struct Segment {
 /// A cheap scan for nesting deeper than [`MAX_NESTING`], which also splits
 /// the command into top-level segments. `{`, `(`, `if`, `while`, `until`,
 /// `for`, `case`, `select` open; `}`, `)`, `fi`, `done`, `esac` close.
-/// Quotes, escapes and comments are skipped. Depth errs high (a `case` arm's
-/// `)` lowers it, never below zero). A segment ends at a newline or a control
+/// Quotes, escapes, comments and heredoc bodies (from the newline after a
+/// `<<WORD` or `<<-WORD` to the line holding only `WORD`) are skipped. Depth
+/// errs high (a `case` arm's `)` lowers it, never below zero). A segment ends at a newline or a control
 /// operator (`;`, `&`, `|`, and the two-character `&&`, `||`, `|&`, `;;`,
 /// `;&`) met at depth zero; the `&` of `>&`, `<&` and `&>` and the `|` of
 /// `>|` are redirections, not separators.
@@ -259,14 +270,43 @@ fn scan(src: &str) -> Vec<Segment> {
     let mut start_at_zero = 0;
     let mut i = 0;
     let mut word_start = true;
+    // Heredocs opened on the current line: (delimiter, strip leading tabs).
+    let mut pending: Vec<(Vec<u8>, bool)> = Vec::new();
     let over = |depth: usize, start_at_zero: usize, seg: &mut Segment| {
         if depth > MAX_NESTING && seg.cut.is_none() {
             seg.cut = Some(start_at_zero);
         }
     };
+    let close = |seg: Segment, end: usize, segments: &mut Vec<Segment>| {
+        segments.push(Segment { end, ..seg });
+    };
     while i < b.len() {
+        if b[i] == b'\n' && !pending.is_empty() {
+            // The bodies belong to this segment; the newline that ends the
+            // last delimiter line is the separator.
+            i = skip_heredoc_bodies(b, i, &pending);
+            pending.clear();
+            if i >= b.len() {
+                break;
+            }
+        }
         let c = b[i];
         match c {
+            // `<<<` is a here-string: no body follows.
+            b'<' if b[i..].starts_with(b"<<<") => {
+                i += 3;
+                word_start = false;
+                continue;
+            }
+            b'<' if b.get(i + 1) == Some(&b'<') => {
+                let (delim, strip, end) = heredoc_word(b, i + 2);
+                if !delim.is_empty() {
+                    pending.push((delim, strip));
+                }
+                i = end;
+                word_start = false;
+                continue;
+            }
             b'\\' => {
                 i += 2;
                 word_start = false;
@@ -321,8 +361,7 @@ fn scan(src: &str) -> Vec<Segment> {
                     _ => false,
                 };
                 if !redirection {
-                    seg.end = i;
-                    segments.push(seg);
+                    close(seg, i, &mut segments);
                     let width = match (c, next) {
                         (b'&', Some(b'&'))
                         | (b'|', Some(b'|' | b'&'))
@@ -368,22 +407,108 @@ fn scan(src: &str) -> Vec<Segment> {
         );
         i += 1;
     }
-    seg.end = b.len().max(seg.start);
-    segments.push(seg);
+    close(seg, b.len().max(seg.start), &mut segments);
     segments
 }
 
-/// `None` when no top-level segment nests past [`MAX_NESTING`]. Otherwise
-/// the command with each over-deep segment cut short where its outermost
-/// too-deep construct starts (trailing blanks and `;&|` trimmed; `:` if
-/// nothing is left), and every other segment, separator and byte kept as
-/// written. So a command before, after or beside the deep block, joined by
-/// `;`, `&&`, `||`, `&`, `|` or a newline, is still judged, with the `cd`s
-/// and assignments around it. Text inside the deep block, and anything that
-/// follows it in the same segment, is not judged: the block is allowed
-/// unjudged, as "unknown means log and allow" asks. A block that is never
-/// closed runs to the end of the command, so everything after it is inside
-/// it.
+/// The heredoc word after `<<` at `at`: its delimiter with quotes and
+/// backslashes removed, whether `<<-` strips leading tabs, and the offset
+/// after the word.
+fn heredoc_word(b: &[u8], mut at: usize) -> (Vec<u8>, bool, usize) {
+    let strip = b.get(at) == Some(&b'-');
+    if strip {
+        at += 1;
+    }
+    while matches!(b.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let mut delim = Vec::new();
+    while let Some(&c) = b.get(at) {
+        if c.is_ascii_whitespace() || matches!(c, b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') {
+            break;
+        }
+        if !matches!(c, b'\'' | b'"' | b'\\') {
+            delim.push(c);
+        }
+        at += 1;
+    }
+    (delim, strip, at)
+}
+
+/// From the newline at `nl`, skips each pending heredoc body in turn and
+/// returns the offset of the newline that ends the last delimiter line (or
+/// the end of the input if a body is never closed).
+fn skip_heredoc_bodies(b: &[u8], nl: usize, pending: &[(Vec<u8>, bool)]) -> usize {
+    let mut end = nl;
+    for (delim, strip) in pending {
+        loop {
+            if end >= b.len() {
+                return b.len();
+            }
+            let start = end + 1;
+            let stop = b[start.min(b.len())..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map_or(b.len(), |n| start + n);
+            end = stop;
+            let mut line = &b[start.min(b.len())..stop];
+            if *strip {
+                while let [b'\t', rest @ ..] = line {
+                    line = rest;
+                }
+            }
+            if line == delim.as_slice() {
+                break;
+            }
+        }
+    }
+    end
+}
+
+/// Openers in `b` with nothing skipped: `{`, `(`, and the words `if`,
+/// `while`, `until`, `for`, `case` and `select` wherever they start a word.
+fn openers(b: &[u8]) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if matches!(c, b'{' | b'(') {
+            n += 1;
+            i += 1;
+        } else if c.is_ascii_alphabetic() {
+            let end = b[i..]
+                .iter()
+                .position(|x| !x.is_ascii_alphanumeric() && *x != b'_')
+                .map_or(b.len(), |k| i + k);
+            let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            if boundary
+                && matches!(&b[i..end], b"if" | b"while" | b"until" | b"for" | b"case" | b"select")
+            {
+                n += 1;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+/// `None` when no top-level segment nests past [`MAX_NESTING`] and the whole
+/// command holds at most [`MAX_OPENERS`] openers. Otherwise the command with
+/// each over-deep segment cut short where its outermost too-deep construct
+/// starts (trailing blanks and `;&|` trimmed; `:` if nothing is left), and
+/// every other segment, separator and byte kept as written. So a command
+/// before, after or beside the deep block, joined by `;`, `&&`, `||`, `&`,
+/// `|` or a newline, is still judged, with the `cd`s and assignments around
+/// it. Text inside the deep block, and anything that follows it in the same
+/// segment, is not judged: the block is allowed unjudged, as "unknown means
+/// log and allow" asks. A block that is never closed runs to the end of the
+/// command, so everything after it is inside it.
+///
+/// Segments are kept in order while their openers fit in [`MAX_OPENERS`];
+/// a segment that does not fit is replaced by `:`, and later segments that
+/// fit are still kept. So the result never holds more than [`MAX_OPENERS`].
 fn without_deep_segments(src: &str) -> Option<String> {
     without_deep_segments_with(src, true)
 }
@@ -392,21 +517,34 @@ fn without_deep_segments(src: &str) -> Option<String> {
 /// is replaced by `:` whole.
 fn without_deep_segments_with(src: &str, keep_head: bool) -> Option<String> {
     let segments = scan(src);
-    if segments.iter().all(|s| s.cut.is_none()) {
+    if segments.iter().all(|s| s.cut.is_none()) && openers(src.as_bytes()) <= MAX_OPENERS {
         return None;
     }
-    let mut out = String::with_capacity(src.len());
+    let mut out = String::with_capacity(src.len().min(1 << 20));
+    let mut budget = MAX_OPENERS;
     let mut at = 0;
     for s in segments {
-        let Some(cut) = s.cut else { continue };
         out.push_str(&src[at..s.start]);
-        let head = src[s.start..cut]
-            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
-        out.push_str(if !keep_head || head.trim().is_empty() {
-            ":"
+        let kept = match s.cut {
+            None => &src[s.start..s.end],
+            Some(_) if !keep_head => ":",
+            Some(cut) => {
+                let head = src[s.start..cut]
+                    .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
+                if head.trim().is_empty() {
+                    ":"
+                } else {
+                    head
+                }
+            }
+        };
+        let n = openers(kept.as_bytes());
+        if n <= budget {
+            out.push_str(kept);
+            budget -= n;
         } else {
-            head
-        });
+            out.push(':');
+        }
         at = s.end;
     }
     out.push_str(&src[at..]);
@@ -477,6 +615,40 @@ mod tests {
         // Separators inside quotes or a comment do not split.
         let src = "echo 'a;b' \"c && d\" # e; f";
         assert_eq!(scan(src).len(), 1);
+    }
+
+    #[test]
+    fn scan_keeps_heredoc_bodies_in_their_segment() {
+        let src = "cat <<'EOF' >x; y\nit's; (\nEOF\nz <<-\"E\"\n\t{\n\tE\nw";
+        let parts: Vec<&str> = scan(src).iter().map(|s| &src[s.start..s.end]).collect();
+        assert_eq!(
+            parts,
+            [
+                "cat <<'EOF' >x",
+                " y\nit's; (\nEOF",
+                "z <<-\"E\"\n\t{\n\tE",
+                "w"
+            ]
+        );
+        // `<<<` is a here-string, not a heredoc.
+        assert_eq!(scan("cat <<< x\ny").len(), 2);
+    }
+
+    #[test]
+    fn the_parser_never_gets_more_than_max_openers() {
+        let big = "( ".repeat(MAX_OPENERS);
+        // Hidden from the depth count by a never-ending `<<`, so only the
+        // opener budget sees it.
+        let src = format!("a\necho $((1<<2))\n{big}\nb");
+        let out = without_deep_segments(&src).expect("over the budget");
+        assert!(openers(out.as_bytes()) <= MAX_OPENERS);
+        let small = format!("a; {}; b", "( ".repeat(10));
+        assert_eq!(without_deep_segments(&small), None);
+        // Segments that fit are kept on both sides of one that does not.
+        let flat = "(:)".repeat(MAX_OPENERS * 3 / 4);
+        let src = format!("a; {flat}; {flat}; b");
+        let want = format!("a; {flat};:; b");
+        assert_eq!(without_deep_segments(&src), Some(want));
     }
 
     #[test]

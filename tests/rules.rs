@@ -368,6 +368,20 @@ fn deep_nesting_does_not_hide_a_catastrophic_command_after_it() {
     // rather than letting the rest go unjudged.
     let v = eval(&cat(&["! ", &deep, "; ", &rf]));
     assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    // A heredoc opened inside the deep block: its body is part of the cut
+    // segment, so its prose is not judged as commands.
+    let body = cat(&["rm -r", "f ~"]);
+    let cmd =
+        format!("{}cat <<'EOF'{}\n{body}\nEOF\necho after", "{ ".repeat(300), "; }".repeat(300));
+    let v = eval(&cmd);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    // A heredoc before the deep block whose body holds an apostrophe does
+    // not hide the block or what follows it.
+    let v = eval(&cat(&["cat <<'EOF'\nit's\nEOF\n", &deep, "; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    // `<<-` strips leading tabs from the delimiter line.
+    let v = eval(&cat(&["cat <<-EOF\nit's\n\tEOF\n", &deep, "; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
 }
 
 #[test]

@@ -7,12 +7,17 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn run_hook(command: &str) -> (i32, String) {
+    run_mode(command, &[])
+}
+
+fn run_mode(command: &str, args: &[&str]) -> (i32, String) {
     let input = serde_json::json!({
         "tool_input": {"command": command},
         "cwd": "/",
     })
     .to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_loom-guard"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -50,6 +55,40 @@ fn deep_nesting_exits_zero_with_no_output() {
         assert_eq!(code, 0, "{open}");
         assert!(stdout.contains("\"deny\""), "{open}: {stdout}");
     }
+}
+
+/// The Judge's repro on #10: an apostrophe in a heredoc body used to open a
+/// quote in the nesting scanner that swallowed the rest, so a 100,000-level
+/// block after it was never counted and the parser overflowed its stack
+/// (SIGABRT). Both modes must exit 0, and the command after the block is
+/// still judged.
+#[test]
+fn deep_block_after_an_apostrophe_heredoc_exits_zero() {
+    let rf = ["rm -r", "f /"].concat();
+    let deep = format!("{}true{}", "{ ".repeat(100_000), "; }".repeat(100_000));
+    let heredoc = "cat <<'EOF'\nit's\nEOF\n";
+    let cmd = [heredoc, deep.as_str(), "; ", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("\"deny\""), "{stdout}");
+    let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "deny", "{stdout}");
+    assert_eq!(v["parse"], "failed", "{stdout}");
+
+    // A `<<` the scanner takes for a heredoc that never ends (an arithmetic
+    // shift) hides the depth from it entirely. The opener budget still keeps
+    // the block away from the parser: allowed, exit 0, in both modes.
+    let shift = ["echo $((1<<2))\n", deep.as_str(), "; ", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&shift);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+    let (code, stdout) = run_mode(&shift, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "allow", "{stdout}");
+    assert_eq!(v["parse"], "failed", "{stdout}");
 }
 
 #[test]
