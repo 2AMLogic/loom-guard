@@ -90,6 +90,7 @@ impl RepoProbe for Fixture {
                     is_primary: false,
                     managed_worktrees: true,
                     branch: Some(branch.into()),
+                    default_branch: None,
                 });
             }
         }
@@ -112,6 +113,7 @@ impl RepoProbe for Fixture {
                     is_primary: true,
                     managed_worktrees: managed,
                     branch: Some("main".into()),
+                    default_branch: None,
                 });
             }
         }

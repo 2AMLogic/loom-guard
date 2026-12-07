@@ -506,6 +506,9 @@ impl Walker<'_> {
                 return v.split_whitespace().map(Arg::lit).collect();
             }
         }
+        if let Some(words) = brace_alternatives(w) {
+            return words.iter().flat_map(|w| self.expand(w, sc)).collect();
+        }
         vec![self.resolve(w, sc)]
     }
 
@@ -1559,6 +1562,68 @@ struct Redirs {
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
     out_procsubs: Vec<Node>,
+}
+
+/// Most words one brace list may expand to.
+const MAX_BRACE_WORDS: usize = 8;
+
+/// Expand the first plain brace list (`{a,b}`, no nesting) in an unquoted
+/// literal part into one word per alternative. Ranges (`{1..3}`) and nested
+/// lists are left alone (and later recorded as unresolved).
+fn brace_alternatives(w: &Word) -> Option<Vec<Word>> {
+    let parts = w.parts.as_ref()?;
+    // Bound the product: at most two lists of MAX_BRACE_WORDS each.
+    let lists: usize = parts
+        .iter()
+        .map(|p| match p {
+            Part::Lit {
+                text,
+                quoted: false,
+            } => text.matches('{').count(),
+            _ => 0,
+        })
+        .sum();
+    if lists > 2 {
+        return None;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        let Part::Lit {
+            text,
+            quoted: false,
+        } = p
+        else {
+            continue;
+        };
+        let Some(open) = text.find('{') else { continue };
+        let Some(len) = text[open..].find('}') else {
+            continue;
+        };
+        let inner = &text[open + 1..open + len];
+        if !inner.contains(',') || inner.contains('{') || inner.contains("..") {
+            continue;
+        }
+        let alts: Vec<&str> = inner.split(',').collect();
+        if alts.len() > MAX_BRACE_WORDS {
+            return None;
+        }
+        let (pre, post) = (&text[..open], &text[open + len + 1..]);
+        return Some(
+            alts.iter()
+                .map(|alt| {
+                    let mut np = parts.clone();
+                    np[i] = Part::Lit {
+                        text: format!("{pre}{alt}{post}"),
+                        quoted: false,
+                    };
+                    Word {
+                        raw: w.raw.clone(),
+                        parts: Some(np),
+                    }
+                })
+                .collect(),
+        );
+    }
+    None
 }
 
 /// `{a,b}` or `{1..3}`: expands to several words.

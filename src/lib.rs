@@ -146,23 +146,35 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let cwd = req.cwd.as_deref().filter(|c| c.starts_with('/'));
     let home = req.home.as_deref().filter(|h| h.starts_with('/'));
     let exists = |p: &str| probe.exists(p);
-    let (mut walked, failed) = match parse::parse_program(&req.command) {
-        Ok(node) => (walk::walk(&node, cwd, home, &exists), false),
-        Err(_) => (fallback_walk(&req.command, cwd, home, &exists), true),
+    let (mut walked, failed) = match too_deep(&req.command) {
+        // Nesting past the bound would overflow the parser's stack. Judge
+        // what comes before the deep construct, as after a parse error.
+        Some(cut) => {
+            let head = req.command[..cut]
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'));
+            let mut w = match parse::parse_program(head) {
+                Ok(node) if !head.is_empty() => walk::walk(&node, cwd, home, &exists),
+                _ => fallback_walk(head, cwd, home, &exists),
+            };
+            w.note("nesting-depth");
+            (w, true)
+        }
+        None => match parse::parse_program(&req.command) {
+            Ok(node) => (walk::walk(&node, cwd, home, &exists), false),
+            Err(_) => (fallback_walk(&req.command, cwd, home, &exists), true),
+        },
     };
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);
     let hits = rules::check_all(&req.command, &mut walked, &ctx);
 
     let mut matches: Vec<Match> = hits
         .iter()
-        .map(|h| {
-            let r = rules::rule(h.rule);
-            Match {
-                rule: r.id,
-                tier: r.tier,
-                mode: r.mode_in(cfg),
-                action: r.action,
-            }
+        .filter_map(|h| rules::rule(h.rule))
+        .map(|r| Match {
+            rule: r.id,
+            tier: r.tier,
+            mode: r.mode_in(cfg),
+            action: r.action,
         })
         // After a parse failure only the catastrophic tier may enforce, and
         // only on lines that parsed alone; everything else is logged.
@@ -195,12 +207,110 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
                 } else {
                     Decision::Ask
                 };
-                v.reason = Some(reason(rules::rule(top.rule), top.mode));
+                v.reason = rules::rule(top.rule).map(|r| reason(r, top.mode));
             }
         }
     }
     v.matches = matches;
     v
+}
+
+/// Deepest nesting of compound commands judged. Real commands stay far
+/// below it; past it, recursion in the parser could overflow the stack.
+pub const MAX_NESTING: usize = 200;
+
+/// A cheap scan for nesting deeper than [`MAX_NESTING`]: `{`, `(`, `if`,
+/// `while`, `until`, `for`, `case`, `select` open; `}`, `)`, `fi`, `done`,
+/// `esac` close. Quotes, escapes and comments are skipped. It errs high
+/// (a `case` arm's `)` lowers it, never below zero). Returns the byte offset
+/// where the outermost construct that gets too deep starts.
+fn too_deep(src: &str) -> Option<usize> {
+    let b = src.as_bytes();
+    let mut depth: usize = 0;
+    let mut start_at_zero = 0;
+    let mut i = 0;
+    let mut word_start = true;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\\' => {
+                i += 2;
+                word_start = false;
+                continue;
+            }
+            b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                // `"$( { … } )"` nests code inside quotes: count brackets
+                // there too (keywords only matter at word starts outside).
+                let quote = i;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    match b[i] {
+                        b'\\' => i += 1,
+                        b'{' | b'(' => {
+                            if depth == 0 {
+                                start_at_zero = quote;
+                            }
+                            depth += 1;
+                        }
+                        b'}' | b')' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    if depth > MAX_NESTING {
+                        return Some(start_at_zero);
+                    }
+                    i += 1;
+                }
+            }
+            b'#' if word_start => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'{' | b'(' => {
+                if depth == 0 {
+                    start_at_zero = i;
+                }
+                depth += 1;
+            }
+            b'}' | b')' => depth = depth.saturating_sub(1),
+            _ if word_start && c.is_ascii_alphabetic() => {
+                let end = b[i..]
+                    .iter()
+                    .position(|x| !x.is_ascii_alphanumeric() && *x != b'_')
+                    .map_or(b.len(), |n| i + n);
+                match &src[i..end] {
+                    "if" | "while" | "until" | "for" | "case" | "select" => {
+                        if depth == 0 {
+                            start_at_zero = i;
+                        }
+                        depth += 1;
+                    }
+                    "fi" | "done" | "esac" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                i = end;
+                word_start = false;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > MAX_NESTING {
+            return Some(start_at_zero);
+        }
+        word_start = matches!(
+            c,
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!'
+        );
+        i += 1;
+    }
+    None
 }
 
 /// Longest input, in lines, the fallback tries prefixes of.

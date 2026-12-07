@@ -18,7 +18,21 @@ use loom_guard::config::{load_config_json, Config};
 use loom_guard::{evaluate_with, Decision, FsProbe, RepoProbe, Request, REQUEST_ENV};
 use serde_json::{json, Value};
 
+/// Stack for the evaluation thread. The nesting bound keeps recursion far
+/// below this; the headroom covers what the bound's scan undercounts.
+const STACK_BYTES: usize = 256 << 20;
+
 fn main() {
+    // The hook must exit 0 whatever happens: a panic in evaluation is an
+    // allow, printed as nothing.
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(run)
+        .map(|t| t.join());
+}
+
+fn run() {
     let verdict_mode = std::env::args().nth(1).is_some_and(|a| a == "--verdict");
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {

@@ -213,11 +213,9 @@ pub static RULES: &[Rule] = &[
 ];
 
 /// Look a rule up by id.
-pub fn rule(id: &str) -> &'static Rule {
-    RULES
-        .iter()
-        .find(|r| r.id == id)
-        .unwrap_or_else(|| panic!("unknown rule id {id}"))
+/// The rule with this id, if there is one.
+pub fn rule(id: &str) -> Option<&'static Rule> {
+    RULES.iter().find(|r| r.id == id)
 }
 
 impl Rule {
@@ -314,7 +312,12 @@ struct Hits {
 
 impl Hits {
     fn add(&mut self, id: &'static str) {
-        let _ = rule(id); // ids are checked in tests; this panics on a typo
+        // An unknown id is a bug the `every_added_id_exists` test catches;
+        // in a release build it is dropped rather than crashing the hook.
+        debug_assert!(rule(id).is_some(), "unknown rule id {id}");
+        if rule(id).is_none() {
+            return;
+        }
         if !self.list.iter().any(|h| h.rule == id) {
             self.list.push(Hit { rule: id });
         }
@@ -493,6 +496,8 @@ pub fn is_disk_device(p: &str) -> bool {
     .iter()
     .any(|p| starts_alpha_then(p))
         || d.starts_with("mapper/")
+        // udev's stable names: /dev/disk/by-id/…, by-uuid, by-path, by-label.
+        || d.strip_prefix("disk/by-").is_some_and(|r| r.contains('/') && !r.ends_with('/'))
 }
 
 fn disk_tool(name: &str, args: &[Arg]) -> bool {
@@ -500,8 +505,40 @@ fn disk_tool(name: &str, args: &[Arg]) -> bool {
     let has = |w: &str| args.iter().any(|a| a.is(w));
     match name {
         n if n.starts_with("mkfs") || n.starts_with("newfs") => dev_operand(),
-        "mke2fs" | "mkswap" | "mkdosfs" | "mkntfs" | "wipefs" | "blkdiscard" | "shred"
-        | "sfdisk" => dev_operand(),
+        "mke2fs" | "mkswap" | "mkdosfs" | "mkntfs" | "blkdiscard" | "shred" => dev_operand(),
+        // Without -a, wipefs only lists signatures.
+        "wipefs" => {
+            dev_operand()
+                && args.iter().filter_map(Arg::as_str).any(|t| {
+                    t == "--all"
+                        || t.starts_with("--offset")
+                        || (t.starts_with('-')
+                            && !t.starts_with("--")
+                            && t[1..].contains(['a', 'o']))
+                })
+        }
+        // sfdisk's listing modes read the table; the rest write it.
+        "sfdisk" => {
+            dev_operand()
+                && !args.iter().filter_map(Arg::as_str).any(|t| {
+                    matches!(
+                        t,
+                        "-l" | "--list"
+                            | "-d"
+                            | "--dump"
+                            | "-J"
+                            | "--json"
+                            | "-s"
+                            | "--show-size"
+                            | "-V"
+                            | "--verify"
+                            | "-F"
+                            | "--list-free"
+                            | "-n"
+                            | "--no-act"
+                    )
+                })
+        }
         "sgdisk" => {
             dev_operand()
                 && args
@@ -614,20 +651,23 @@ fn rm(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
             continue;
         };
-        // For a glob, judge the directory whose contents it names.
+        // A glob is judged by the directory it lists. Only a last segment
+        // that matches everything (`*`, `.*`) means "that directory's
+        // contents"; a partial pattern (`build*`, `*.bak`) names some
+        // children and never reaches the catastrophic checks.
+        let mut whole = false;
         let (dir, is_glob) = if t.glob {
             let text = t.as_str().unwrap_or_default();
             let cut = text.find(['*', '?', '[']).unwrap_or(text.len());
             let prefix = &text[..cut];
-            let base = if prefix.ends_with('/') || prefix.is_empty() {
-                prefix.trim_end_matches('/').to_owned()
-            } else {
-                // `/tm*` names siblings: judge the parent.
-                prefix
-                    .rsplit_once('/')
-                    .map(|(d, _)| d.to_owned())
-                    .unwrap_or_default()
-            };
+            let last = text.rsplit('/').next().unwrap_or(text);
+            whole = matches!(last, "*" | ".*")
+                && !text[..text.len() - last.len()].contains(['*', '?', '[']);
+            // The directory before the first globbed segment.
+            let base = prefix
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_owned())
+                .unwrap_or_default();
             let abs = if base.is_empty() && text.starts_with('/') {
                 "/".to_owned()
             } else if base.starts_with('/') {
@@ -645,15 +685,16 @@ fn rm(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         } else {
             (path.clone(), false)
         };
-        if dir == "/" {
+        let catastrophic_scope = !is_glob || whole;
+        if catastrophic_scope && dir == "/" {
             h.add("catastrophic:rm-root");
             continue;
         }
-        if ctx.home.is_some_and(|home| dir == repo::normalize(home)) {
+        if catastrophic_scope && ctx.home.is_some_and(|home| dir == repo::normalize(home)) {
             h.add("catastrophic:rm-home");
             continue;
         }
-        if recursive && is_repo_destruction(&dir, is_glob, ctx) {
+        if catastrophic_scope && recursive && is_repo_destruction(&dir, is_glob, ctx) {
             h.add("catastrophic:rm-repo");
             continue;
         }
@@ -905,8 +946,10 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                     }
                 })
                 .collect();
-            let is_default =
-                |b: &Option<String>| b.as_deref().is_some_and(|b| b == "main" || b == "master");
+            let is_default = |b: &Option<String>| {
+                b.as_deref()
+                    .is_some_and(|b| default_branch(repo_info.as_ref(), b))
+            };
             let explicit_default = refspecs
                 .iter()
                 .zip(&dests)
@@ -945,7 +988,9 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         "switch" if pcm => {
             let creates = has("-c") || has("-C") || has("--create") || has("--orphan");
             let pos = positionals(rest, &[]);
-            let target_default = pos.first().is_some_and(|t| *t == "main" || *t == "master");
+            let target_default = pos
+                .first()
+                .is_some_and(|t| default_branch(repo_info.as_ref(), t));
             if creates || !target_default {
                 h.add("primary-checkout-mutation:switch");
             }
@@ -991,6 +1036,15 @@ fn pathspec_all(rest: &[Arg]) -> bool {
         .any(|a| a.is(".") || a.is("./") || a.is(":/") || a.is(":/."))
 }
 
+/// `b` is the default branch of the repository (`origin/HEAD` when known,
+/// else `main`/`master`).
+fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
+    match info {
+        Some(r) => r.is_default(b),
+        None => b == "main" || b == "master",
+    }
+}
+
 fn force_op(ctx: &Ctx, h: &mut Hits, branch: Option<&str>, cwd_unknown: bool) {
     match ctx.cfg.force_scope {
         ForceScope::Off => {}
@@ -1027,8 +1081,9 @@ fn pcm_checkout(rest: &[Arg], creates: bool, cwd: Option<&str>, ctx: &Ctx, h: &m
         return;
     }
     let Some(first) = pos.first() else { return };
+    let info = cwd.and_then(|c| ctx.repo_of(c));
     match first.as_str() {
-        Some("main" | "master") => {}
+        Some(t) if default_branch(info.as_ref(), t) => {}
         Some("-") => h.add("primary-checkout-mutation:checkout"),
         Some(t) => {
             let is_path = cwd.is_some_and(|c| ctx.probe.exists(&repo::join(c, t)));
@@ -1146,7 +1201,11 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
             let delete = flag_value(&["-X", "--method"])
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case("DELETE"));
-            let e = endpoint.trim_start_matches('/');
+            let e = endpoint
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim_matches('/');
             let segs: Vec<&str> = e.split('/').collect();
             if delete
                 && segs.len() == 3
@@ -1359,6 +1418,43 @@ fn cargo_clean(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
 mod tests {
     use super::*;
 
+    /// Every id passed to `add(…)` in this file names a rule (a typo would
+    /// otherwise silently drop the hit in a release build).
+    #[test]
+    fn every_added_id_exists() {
+        let src = include_str!("rules.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap()];
+        let mut n = 0;
+        for (at, _) in body.match_indices(".add(") {
+            // The argument: up to the matching `)`, outside string literals.
+            let call = &body[at + 5..];
+            let (mut depth, mut in_str, mut end) = (1, false, call.len());
+            for (i, c) in call.char_indices() {
+                match c {
+                    '"' => in_str = !in_str,
+                    '(' if !in_str => depth += 1,
+                    ')' if !in_str => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let pieces: Vec<&str> = call[..end].split('"').collect();
+            for (k, lit) in pieces.iter().enumerate() {
+                // Skip comparison operands (`if *verb == "comment"`).
+                if k % 2 == 1 && !pieces[k - 1].trim_end().ends_with("==") {
+                    assert!(rule(lit).is_some(), "add({lit:?}) names no rule");
+                    n += 1;
+                }
+            }
+        }
+        assert!(n > 40, "found only {n} add() ids");
+    }
+
     #[test]
     fn ids_are_unique_and_prefixed() {
         let mut seen = std::collections::HashSet::new();
@@ -1382,8 +1478,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.modes.insert("catastrophic:rm-root".into(), Mode::Log);
         cfg.modes.insert("force-op:all".into(), Mode::Ask);
-        assert_eq!(rule("catastrophic:rm-root").mode_in(&cfg), Mode::Deny);
-        assert_eq!(rule("force-op:all").mode_in(&cfg), Mode::Ask);
+        assert_eq!(rule("catastrophic:rm-root").unwrap().mode_in(&cfg), Mode::Deny);
+        assert_eq!(rule("force-op:all").unwrap().mode_in(&cfg), Mode::Ask);
     }
 
     #[test]

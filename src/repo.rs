@@ -23,6 +23,20 @@ pub struct RepoInfo {
     pub managed_worktrees: bool,
     /// Current branch of this checkout, if `HEAD` names one.
     pub branch: Option<String>,
+    /// The repository's default branch, from `refs/remotes/origin/HEAD`
+    /// when that is set (`None`: fall back to `main`/`master`).
+    pub default_branch: Option<String>,
+}
+
+impl RepoInfo {
+    /// Whether `branch` is the default branch: `origin/HEAD`'s target when
+    /// known, else `main` or `master`.
+    pub fn is_default(&self, branch: &str) -> bool {
+        match &self.default_branch {
+            Some(d) => branch == d,
+            None => branch == "main" || branch == "master",
+        }
+    }
 }
 
 /// Answers "which checkout is this path in?".
@@ -52,6 +66,7 @@ impl RepoProbe for FsProbe {
                     return Some(RepoInfo {
                         branch: read_branch(&dotgit.join("HEAD")),
                         managed_worktrees: has_managed_worktrees(cur),
+                        default_branch: read_default_branch(&dotgit),
                         primary: top.clone(),
                         is_primary: true,
                         toplevel: top,
@@ -72,6 +87,7 @@ impl RepoProbe for FsProbe {
                 return Some(RepoInfo {
                     toplevel: top,
                     managed_worktrees: has_managed_worktrees(primary_path),
+                    default_branch: read_default_branch(&primary_path.join(".git")),
                     primary,
                     is_primary: false,
                     branch,
@@ -85,6 +101,14 @@ impl RepoProbe for FsProbe {
 fn read_branch(head: &Path) -> Option<String> {
     let s = fs::read_to_string(head).ok()?;
     s.trim().strip_prefix("ref: refs/heads/").map(str::to_owned)
+}
+
+fn read_default_branch(common_dir: &Path) -> Option<String> {
+    let s = fs::read_to_string(common_dir.join("refs/remotes/origin/HEAD")).ok()?;
+    s.trim()
+        .strip_prefix("ref: refs/remotes/origin/")
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned)
 }
 
 fn has_managed_worktrees(primary: &Path) -> bool {
@@ -134,6 +158,25 @@ pub fn is_within(path: &str, dir: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_branch_comes_from_origin_head() {
+        let dir = std::env::temp_dir().join(format!("loom-guard-repo-{}", std::process::id()));
+        let refs = dir.join(".git/refs/remotes/origin");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/trunk\n").unwrap();
+        let top = dir.to_string_lossy().into_owned();
+
+        let info = FsProbe.repo_of(&top).unwrap();
+        assert_eq!(info.default_branch, None);
+        assert!(info.is_default("main") && info.is_default("master"));
+
+        fs::write(refs.join("HEAD"), "ref: refs/remotes/origin/trunk\n").unwrap();
+        let info = FsProbe.repo_of(&top).unwrap();
+        assert_eq!(info.default_branch.as_deref(), Some("trunk"));
+        assert!(info.is_default("trunk") && !info.is_default("main"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn normalizes() {

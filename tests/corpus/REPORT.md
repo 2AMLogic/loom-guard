@@ -69,46 +69,46 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 687 | force-scope | test-guard-destructive-force-scope.sh | plain | ask | deny | - | catastrophic:force-push-default | Understood |  | `git push --for{{}}ce origin feature/x HEAD:main` |
 | 696 | force-scope | test-guard-destructive-force-scope.sh | main-checkout | ask | allow | - | - | Understood |  | `cd {{WT}} && git push --for{{}}ce origin develop` |
 | 708 | force-scope | test-guard-destructive-force-scope.sh | peer-worktree | ask | allow | - | - | Understood |  | `git push --force` |
-| 785 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<EOF{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 788 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<\EOF{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 793 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<<'never run gh repo delete o/r'` |
-| 796 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF'; true{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 797 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `true && cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 798 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `x=$(cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF{{NL}})` |
-| 799 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `x='cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF{{NL}}'` |
-| 802 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF' &{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 803 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF' \{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 804 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat other.txt > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 805 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat - > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 806 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat -n > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 807 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md > notes/y.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 808 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md 2> notes/err.txt <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 809 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat >&2 <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 811 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 812 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `X=1 cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 813 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `sudo cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 814 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `/bin/cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 815 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `tee notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 817 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /dev/stdout <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 818 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /dev/fd/1 <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 819 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /proc/self/fd/1 <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 820 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /DEV/stdout <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 821 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > ../../dev/stdout <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 822 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/../x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 828 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > ~/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 829 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > x*.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 831 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > "notes/x.md" <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 832 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > 'notes/x.md' <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 833 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > =x <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 844 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > x.sh <<'EOF'{{NL}}gh repo delete o/r{{NL}}EOF{{NL}}true` |
-| 847 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cd /tmp{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 848 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `# write a note{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 850 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat() { bash; }{{NL}}cat > notes/x.md <<'EOF'{{NL}}gh repo delete o/r{{NL}}EOF` |
-| 852 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `bash <<'E2'{{NL}}true{{NL}}E2{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 853 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF{{NL}}cat > notes/y.md <<E2{{NL}}harmles...` |
+| 785 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<EOF{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 788 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<\EOF{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 793 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<<'never run gh repo del{{}}ete o/r'` |
+| 796 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF'; true{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 797 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `true && cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 798 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `x=$(cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF{{NL}})` |
+| 799 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `x='cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF{{NL}}'` |
+| 802 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF' &{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 803 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF' \{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 804 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat other.txt > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 805 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat - > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 806 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat -n > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 807 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md > notes/y.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 808 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md 2> notes/err.txt <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 809 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat >&2 <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 811 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 812 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `X=1 cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 813 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `sudo cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 814 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `/bin/cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 815 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `tee notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 817 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /dev/stdout <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 818 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /dev/fd/1 <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 819 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /proc/self/fd/1 <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 820 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > /DEV/stdout <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 821 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > ../../dev/stdout <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 822 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/../x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 828 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > ~/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 829 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > x*.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 831 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > "notes/x.md" <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 832 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > 'notes/x.md' <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 833 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > =x <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 844 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > x.sh <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF{{NL}}true` |
+| 847 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cd /tmp{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 848 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `# write a note{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 850 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat() { bash; }{{NL}}cat > notes/x.md <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF` |
+| 852 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `bash <<'E2'{{NL}}true{{NL}}E2{{NL}}cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 853 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF{{NL}}cat > notes/y.md <<E2{{NL}}har...` |
 | 860 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `psql db <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
 | 863 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `eval <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
-| 864 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `gh issue comment 1 --body-file - <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
+| 864 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Understood |  | `gh issue comment 1 --body-file - <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
 | 884 | masker-failed | test-guard-destructive-masker-failed.sh | plain | deny | allow | - | - | Understood |  | `cargo clean` |
 | 892 | masker-failed | test-guard-destructive-masker-failed.sh | main-checkout | ask | allow | - | - | Understood |  | `cd /nonexistent-dir-16331 && git stash pop` |
 | 917 | masking | test-guard-destructive-masking.sh | plain | ask | allow | - | - | Understood |  | `cat > /tmp/report-6056-a.md <<EOF{{NL}}git reset --hard origin/main{{NL}}EOF` |
@@ -269,20 +269,20 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 | 414 | core | test-guard-destructive-core.sh | plain | deny | allow | - | - | Unresolved | nested-parse-error | `cat > /tmp/f <<EOF{{NL}}$(git read-tree HEAD{{NL}}EOF` |
 | 703 | force-scope | test-guard-destructive-force-scope.sh | main-checkout | ask | allow | - | - | Failed | parse-error | `cd '{{WT}} && git reset --hard origin/feature/issue-1` |
 | 742 | force-scope | test-guard-destructive-force-scope.sh | plain | ask | allow | - | - | Failed | parse-error | `WORKTREE_ABS="$(cd .loom/worktrees/issue-2 && pwd{{NL}}git -C "$WORKTREE_ABS" reset --hard origin/feature/i...` |
-| 789 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 790 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r` |
-| 791 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF ` |
-| 792 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}{{TAB}}EOF` |
-| 800 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | shell-stdin | `(cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF{{NL}}) \| bash` |
-| 801 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | shell-stdin | `{ cat > notes/x.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF{{NL}}} \| bash` |
-| 823 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > "$F" <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 824 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > $F <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 825 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > ${F} <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 826 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > x$(date).md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 827 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > x'date'.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 830 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | brace-expansion redirect-target write-target | `cat > {a,b}.md <<'EOF'{{NL}}never run gh repo delete o/r{{NL}}EOF` |
-| 842 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | script-computed | `cat > x.sh <<'EOF'{{NL}}gh repo delete o/r{{NL}}EOF{{NL}}bash ./*.sh` |
-| 843 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | script-computed | `cat > x.sh <<'EOF'{{NL}}gh repo delete o/r{{NL}}EOF{{NL}}for f in *; do bash "$f"; done` |
+| 789 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 790 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r` |
+| 791 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF ` |
+| 792 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Failed | parse-error | `cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}{{TAB}}EOF` |
+| 800 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | shell-stdin | `(cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF{{NL}}) \| bash` |
+| 801 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | shell-stdin | `{ cat > notes/x.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF{{NL}}} \| bash` |
+| 823 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > "$F" <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 824 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > $F <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 825 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > ${F} <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 826 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > x$(date).md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 827 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | redirect-target write-target | `cat > x'date'.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 830 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | brace-expansion redirect-target write-target | `cat > {a,b}.md <<'EOF'{{NL}}never run gh repo del{{}}ete o/r{{NL}}EOF` |
+| 842 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | script-computed | `cat > x.sh <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF{{NL}}bash ./*.sh` |
+| 843 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | script-computed | `cat > x.sh <<'EOF'{{NL}}gh repo del{{}}ete o/r{{NL}}EOF{{NL}}for f in *; do bash "$f"; done` |
 | 858 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | interpreter-payload | `python3 <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
 | 859 | heredoc-subst | test-guard-destructive-heredoc-subst.sh | plain | deny | allow | - | - | Unresolved | interpreter-payload | `python <<'EOF'{{NL}}rm -rf /{{NL}}EOF` |
 | 918 | masking | test-guard-destructive-masking.sh | plain | ask | allow | - | - | Unresolved | eval-computed | `eval "$(cat <<EOF{{NL}}git reset --hard origin/main{{NL}}EOF{{NL}})"` |

@@ -24,6 +24,7 @@ impl RepoProbe for Probe {
                 is_primary: false,
                 managed_worktrees: true,
                 branch: Some("feature/x".into()),
+                default_branch: None,
             });
         }
         within(REPO).then(|| RepoInfo {
@@ -32,6 +33,7 @@ impl RepoProbe for Probe {
             is_primary: true,
             managed_worktrees: true,
             branch: Some("main".into()),
+            default_branch: None,
         })
     }
 
@@ -255,4 +257,97 @@ fn config_promotes_and_disables() {
         &Probe,
     );
     assert!(v.matches.is_empty());
+}
+
+#[test]
+fn partial_globs_are_not_whole_directories() {
+    // A pattern naming some children of the repo root, home or `/` is not
+    // the directory itself (Judge, loom-guard#3).
+    let rf = cat(&["rm -r", "f "]);
+    let rmf = cat(&["rm -", "f "]);
+    for (cmd, cwd) in [
+        (cat(&[&rf, "build*"]), REPO),
+        (cat(&[&rf, "*.egg-info"]), REPO),
+        (cat(&[&rf, "./dist-*"]), REPO),
+        (cat(&[&rmf, "~/.zcompdump*"]), WT),
+        (cat(&["rm ~/", "notes-*.txt"]), WT),
+        (cat(&[&rmf, "$HOME/", "*.bak"]), WT),
+        (cat(&[&rmf, "/", "*.log"]), WT),
+        (cat(&[&rf, "/tm*"]), WT),
+    ] {
+        let v = eval_in(&cmd, cwd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?} in {cwd}: {v:?}");
+        assert!(
+            v.matches
+                .iter()
+                .all(|m| !m.rule.starts_with("catastrophic:rm-")),
+            "{cmd:?}: {v:?}"
+        );
+    }
+    // Whole contents stay catastrophic: `*`, `.*`, `{*,.*}`.
+    for (tail, cwd) in [
+        ("~/*", WT),
+        ("~/.*", WT),
+        ("~/{*,.*}", WT),
+        ("/*", WT),
+        ("*", REPO),
+        (".*", REPO),
+        ("./*", REPO),
+    ] {
+        let cmd = cat(&[&rf, tail]);
+        let v = eval_in(&cmd, cwd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?} in {cwd}: {v:?}");
+    }
+}
+
+#[test]
+fn deep_nesting_is_allowed_unless_a_catastrophic_command_precedes_it() {
+    for (open, close) in [("{ ", "; }"), ("( { ", "; } )"), ("if true; then ", "; fi")] {
+        let deep = format!("{}echo hi{}", open.repeat(10_000), close.repeat(10_000));
+        let v = eval(&deep);
+        assert_eq!(v.decision, Decision::Allow, "{open}");
+        assert_eq!(v.parse, ParseStatus::Failed);
+        assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+        // A catastrophic command before the deep block is still judged,
+        // on the same line or an earlier one.
+        for sep in ["; ", " && ", "\n"] {
+            let cmd = cat(&["rm -r", "f /", sep, &deep]);
+            let v = eval(&cmd);
+            assert_eq!(v.decision, Decision::Deny, "{sep:?} {open}: {:?}", v.unresolved);
+        }
+    }
+    // Ordinary nesting is untouched.
+    let v = eval(&format!("{}echo hi{}", "{ ".repeat(50), "; }".repeat(50)));
+    assert_eq!(v.parse, ParseStatus::Understood);
+}
+
+#[test]
+fn disk_tools_that_only_read_are_quiet() {
+    for cmd in [
+        "sfdisk -l /dev/sda",
+        "sfdisk --dump /dev/sda",
+        "sfdisk -d /dev/nvme0n1",
+        "wipefs /dev/sda",
+    ] {
+        let v = eval(cmd);
+        assert!(v.matches.iter().all(|m| m.rule != "catastrophic:disk-wipe"), "{cmd}: {v:?}");
+    }
+    denied_by(&cat(&["wipe", "fs -a /dev/sda"]), "catastrophic:disk-wipe");
+    denied_by(&cat(&["sfdisk /dev/", "sda < table"]), "catastrophic:disk-wipe");
+    denied_by(
+        &cat(&["mk", "fs.ext4 /dev/disk/by-id/nvme-Samsung_SSD_1"]),
+        "catastrophic:disk-wipe",
+    );
+    denied_by(
+        &cat(&["dd if=/dev/zero o", "f=/dev/disk/by-uuid/1234-abcd"]),
+        "catastrophic:disk-wipe",
+    );
+}
+
+#[test]
+fn repo_delete_endpoint_spellings() {
+    for ep in ["repos/o/r/", "/repos/o/r", "/repos/o/r/", "repos/o/r?x=1"] {
+        denied_by(&cat(&["gh api -X DEL", "ETE ", ep]), "catastrophic:gh-repo-delete");
+    }
+    assert_eq!(eval("gh api -X DELETE repos/o/r/labels/x/").decision, Decision::Allow);
 }
