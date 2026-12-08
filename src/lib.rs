@@ -57,8 +57,10 @@ pub enum ParseStatus {
     /// The parser rejected the command, or it nests past [`MAX_NESTING`] or
     /// holds more than [`MAX_OPENERS`] openers.
     /// The verdict is allow, except for catastrophic-tier rules matched on
-    /// the lines that did parse on their own, or, past the nesting cap, on
-    /// the text outside the over-deep blocks (`without_deep_segments`).
+    /// the lines that did parse on their own, on the whole command when a
+    /// here-document is left open (bash runs it, warning), or, past the
+    /// nesting cap, on the text outside the over-deep blocks
+    /// (`without_deep_segments`).
     Failed,
 }
 
@@ -189,7 +191,7 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
             action: r.action,
         })
         // After a parse failure only the catastrophic tier may enforce, and
-        // only on lines that parsed alone; everything else is logged.
+        // only on the text the fallback judged; everything else is logged.
         .map(|mut m| {
             if failed && m.tier != Tier::Catastrophic {
                 m.mode = Mode::Log;
@@ -309,8 +311,16 @@ fn open(depth: &mut usize, start_at_zero: &mut usize, stack: &mut Vec<Frame>, fr
 /// every quote; the `&` of `>&`, `<&` and `&>` and the `|` of `>|` are
 /// redirections, not separators.
 fn scan(src: &str) -> Vec<Segment> {
+    scan_open_heredocs(src).0
+}
+
+/// [`scan`], and the delimiters of the here-documents left open at the end
+/// of `src` (no line holds the delimiter), in the order bash reads their
+/// bodies.
+fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
     let b = src.as_bytes();
     let mut segments = Vec::new();
+    let mut left_open: Vec<Vec<u8>> = Vec::new();
     let mut seg = Segment {
         start: 0,
         end: 0,
@@ -336,7 +346,13 @@ fn scan(src: &str) -> Vec<Segment> {
         if b[i] == b'\n' && !pending.is_empty() && in_code(&stack) {
             // The bodies belong to this segment; the newline that ends the
             // last delimiter line is the separator.
-            i = skip_heredoc_bodies(b, i, &pending);
+            let (end, closed) = skip_heredoc_bodies(b, i, &pending);
+            if end >= b.len() {
+                // A body that never ends runs to the end of the input, and
+                // so hides every delimiter opened after it.
+                left_open.extend(pending[closed..].iter().map(|(d, _)| d.clone()));
+            }
+            i = end;
             pending.clear();
             if i >= b.len() {
                 break;
@@ -446,7 +462,7 @@ fn scan(src: &str) -> Vec<Segment> {
                 }
                 b'<' if next == Some(b'<') => {
                     let (delim, strip, end) = heredoc_word(b, i + 2);
-                    if !delim.is_empty() {
+                    if let Some(delim) = delim {
                         pending.push((delim, strip));
                     }
                     i = end;
@@ -542,13 +558,17 @@ fn scan(src: &str) -> Vec<Segment> {
         i += 1;
     }
     close(seg, b.len().max(seg.start), &mut segments);
-    segments
+    // Opened on the last line, with no newline after it to start the body.
+    left_open.extend(pending.into_iter().map(|(d, _)| d));
+    (segments, left_open)
 }
 
 /// The heredoc word after `<<` at `at`: its delimiter with quotes and
-/// backslashes removed, whether `<<-` strips leading tabs, and the offset
-/// after the word.
-fn heredoc_word(b: &[u8], mut at: usize) -> (Vec<u8>, bool, usize) {
+/// backslashes removed (`None` when no word follows, as after `<<;`: bash
+/// reports a syntax error and runs nothing), whether `<<-` strips leading
+/// tabs, and the offset after the word. A word that is empty once its
+/// quotes are removed (`<<''`) is a delimiter: an empty line ends it.
+fn heredoc_word(b: &[u8], mut at: usize) -> (Option<Vec<u8>>, bool, usize) {
     let strip = b.get(at) == Some(&b'-');
     if strip {
         at += 1;
@@ -557,6 +577,7 @@ fn heredoc_word(b: &[u8], mut at: usize) -> (Vec<u8>, bool, usize) {
         at += 1;
     }
     let mut delim = Vec::new();
+    let mut word = false;
     while let Some(&c) = b.get(at) {
         if c.is_ascii_whitespace() || matches!(c, b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') {
             break;
@@ -564,28 +585,32 @@ fn heredoc_word(b: &[u8], mut at: usize) -> (Vec<u8>, bool, usize) {
         if !matches!(c, b'\'' | b'"' | b'\\') {
             delim.push(c);
         }
+        word = true;
         at += 1;
     }
-    (delim, strip, at)
+    (word.then_some(delim), strip, at)
 }
 
 /// From the newline at `nl`, skips each pending heredoc body in turn and
 /// returns the offset of the newline that ends the last delimiter line (or
-/// the end of the input if a body is never closed).
-fn skip_heredoc_bodies(b: &[u8], nl: usize, pending: &[(Vec<u8>, bool)]) -> usize {
+/// the end of the input if a body is never closed), and how many bodies
+/// were closed before that.
+fn skip_heredoc_bodies(b: &[u8], nl: usize, pending: &[(Vec<u8>, bool)]) -> (usize, usize) {
     let mut end = nl;
-    for (delim, strip) in pending {
+    for (n, (delim, strip)) in pending.iter().enumerate() {
         loop {
-            if end >= b.len() {
-                return b.len();
+            // Nothing follows the last newline: there is no line left that
+            // could hold the delimiter (not even an empty one).
+            if end + 1 >= b.len() {
+                return (b.len(), n);
             }
             let start = end + 1;
-            let stop = b[start.min(b.len())..]
+            let stop = b[start..]
                 .iter()
                 .position(|&c| c == b'\n')
-                .map_or(b.len(), |n| start + n);
+                .map_or(b.len(), |k| start + k);
             end = stop;
-            let mut line = &b[start.min(b.len())..stop];
+            let mut line = &b[start..stop];
             if *strip {
                 while let [b'\t', rest @ ..] = line {
                     line = rest;
@@ -596,7 +621,7 @@ fn skip_heredoc_bodies(b: &[u8], nl: usize, pending: &[(Vec<u8>, bool)]) -> usiz
             }
         }
     }
-    end
+    (end, pending.len())
 }
 
 /// Openers in `b` with nothing skipped: `{`, `(`, and the words `if`,
@@ -688,10 +713,39 @@ fn without_deep_segments_with(src: &str, keep_head: bool) -> Option<String> {
 /// Longest input, in lines, the fallback tries prefixes of.
 const FALLBACK_MAX_LINES: usize = 200;
 
-/// After a top-level parse error, judge the longest prefix of whole lines
-/// that parses: bash runs the complete commands before a syntax error, then
-/// stops (loom ADR 0028 §2). Lines are not judged one by one, since a line
-/// inside a heredoc body is prose, not a command.
+/// `src` with a line holding its delimiter added after it for each
+/// here-document left open at the end of the input. Bash does not treat one
+/// as an error: it warns, reads the body to the end of the input, and runs
+/// the commands around it. `None` when none is left open.
+fn close_heredocs(src: &str) -> Option<String> {
+    let open = scan_open_heredocs(src).1;
+    if open.is_empty() {
+        return None;
+    }
+    let mut out =
+        String::with_capacity(src.len() + open.iter().map(|d| d.len() + 2).sum::<usize>());
+    out.push_str(src);
+    if !src.ends_with('\n') {
+        out.push('\n');
+    }
+    for delim in open {
+        out.push_str(&String::from_utf8_lossy(&delim));
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// After a top-level parse error, judge what bash would run.
+///
+/// A here-document left open is not a syntax error: bash warns, reads the
+/// body to the end of the input and runs the commands around it. So the
+/// command is first judged as bash reads it, with each such body closed at
+/// the end ([`close_heredocs`]); every body line stays prose.
+///
+/// Otherwise, judge the longest prefix of whole lines that parses: bash runs
+/// the complete commands before a syntax error, then stops (loom ADR 0028
+/// §2). Lines are not judged one by one, since a line inside a heredoc body
+/// is prose, not a command.
 fn fallback_walk(
     src: &str,
     cwd: Option<&str>,
@@ -701,6 +755,11 @@ fn fallback_walk(
     let lines: Vec<&str> = src.split_inclusive('\n').collect();
     if lines.len() > FALLBACK_MAX_LINES {
         return walk::Walk::default();
+    }
+    if let Some(closed) = close_heredocs(src) {
+        if let Ok(node) = parse::parse_program(&closed) {
+            return walk::walk(&node, cwd, home, exists);
+        }
     }
     for k in (1..lines.len()).rev() {
         let prefix: String = lines[..k].concat();
@@ -831,6 +890,86 @@ mod tests {
         assert_eq!(without_deep_segments(&src).as_deref(), Some("a; x&& b"));
         assert_eq!(without_deep_segments_with(&src, false).as_deref(), Some("a;:&& b"));
         assert_eq!(without_deep_segments("a; b"), None);
+    }
+
+    fn left_open(src: &str) -> Vec<String> {
+        scan_open_heredocs(src)
+            .1
+            .iter()
+            .map(|d| String::from_utf8_lossy(d).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn scan_reports_the_heredocs_left_open() {
+        // Closed, or none.
+        assert!(left_open("echo hi").is_empty());
+        assert!(left_open("cat <<EOF\nbody\nEOF").is_empty());
+        assert!(left_open("cat <<EOF; echo a\nbody\nEOF\necho b").is_empty());
+        assert!(left_open("cat <<< EOF").is_empty());
+        assert!(left_open("echo $(( 1 << E ))").is_empty());
+        // Opened on a line with no body after it, in every spelling.
+        for src in ["<<E; echo hi", "<<'E' echo hi", "<<-\"E\"\necho hi"] {
+            assert_eq!(left_open(src), ["E"], "{src:?}");
+        }
+        // The scanner keeps its segments: the body stays in the segment that
+        // follows the `;`.
+        let src = "<<E; echo hi";
+        let parts: Vec<&str> = scan(src).iter().map(|s| &src[s.start..s.end]).collect();
+        assert_eq!(parts, ["<<E", " echo hi"]);
+        // Several on one line, in the order their bodies are read; and one
+        // opened after a closed one.
+        assert_eq!(left_open("cat <<A <<B; echo hi"), ["A", "B"]);
+        assert_eq!(left_open("cat <<A\nA\ncat <<B"), ["B"]);
+        // A body that never ends holds every delimiter opened inside it.
+        assert_eq!(left_open("cat <<A\nbody <<B\nmore"), ["A"]);
+        assert_eq!(left_open("cat <<A <<B\nbody"), ["A", "B"]);
+        // Quotes, comments and arithmetic do not open one.
+        assert!(left_open("echo '<<E' hi").is_empty());
+        assert!(left_open("# <<E hi").is_empty());
+        // A delimiter that is empty once its quotes are removed is one: an
+        // empty line ends it. Nothing after the last newline is not a line.
+        assert_eq!(left_open("<<''; echo hi"), [""]);
+        assert_eq!(left_open("cat <<\"\"\nbody"), [""]);
+        assert!(left_open("cat <<''\nbody\n\necho hi").is_empty());
+        assert!(left_open("cat <<''\n\n").is_empty());
+        assert_eq!(left_open("cat <<''\n"), [""]);
+        assert_eq!(left_open("<<''; echo hi\n"), [""]);
+        assert_eq!(left_open("cat <<''\nbody\n"), [""]);
+        assert_eq!(left_open("cat <<E\nbody\n"), ["E"]);
+        // No word after `<<` opens nothing.
+        for src in [
+            "cat <<; echo hi",
+            "cat <<",
+            "cat <<\necho hi",
+            "cat <<-; echo hi",
+        ] {
+            assert!(left_open(src).is_empty(), "{src:?}");
+        }
+        let src = "cat <<; echo hi";
+        let parts: Vec<&str> = scan(src).iter().map(|s| &src[s.start..s.end]).collect();
+        assert_eq!(parts, ["cat <<", " echo hi"]);
+    }
+
+    #[test]
+    fn close_heredocs_ends_each_open_body_at_the_end_of_the_input() {
+        assert_eq!(close_heredocs("echo hi"), None);
+        assert_eq!(close_heredocs("cat <<EOF\nbody\nEOF"), None);
+        for (src, want) in [
+            ("<<E; echo hi", "<<E; echo hi\nE\n"),
+            ("<<E; echo hi\n", "<<E; echo hi\nE\n"),
+            ("cat <<A <<B; echo hi", "cat <<A <<B; echo hi\nA\nB\n"),
+            ("cat <<A\nbody", "cat <<A\nbody\nA\n"),
+            ("<<''; echo hi", "<<''; echo hi\n\n"),
+            ("<<''; echo hi\n", "<<''; echo hi\n\n"),
+        ] {
+            let closed = close_heredocs(src).unwrap_or_else(|| panic!("{src:?}"));
+            assert_eq!(closed, want);
+            assert!(parse::parse_program(&closed).is_ok(), "{src:?}");
+        }
+        assert_eq!(close_heredocs("cat <<; echo hi"), None);
+        // A syntax error elsewhere is not mended.
+        assert!(parse::parse_program(&close_heredocs("echo ); <<E").unwrap()).is_err());
     }
 
     #[test]

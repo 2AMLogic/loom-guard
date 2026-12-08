@@ -122,6 +122,33 @@ fn quoted_bracket_run_does_not_hide_a_catastrophic_command() {
     }
 }
 
+/// loom-guard#13: a here-document left open is no error for bash, which
+/// warns and runs the commands around it. The binary used to allow them
+/// unjudged with `parse=failed`.
+#[test]
+fn open_heredoc_does_not_hide_a_catastrophic_command() {
+    let rf = ["rm -r", "f /"].concat();
+    for cmd in [
+        ["<<E; ", rf.as_str()].concat(),
+        ["echo a; <<E && ", rf.as_str()].concat(),
+        [rf.as_str(), " <<'EOF'"].concat(),
+    ] {
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("\"deny\""), "{stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{stdout}");
+        assert_eq!(v["parse"], "failed", "{stdout}");
+    }
+    // The body, read to the end of the input, is prose.
+    let cmd = ["cat <<'EOF' > /tmp/f; echo done\n", rf.as_str(), "\n"].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+}
+
 #[test]
 fn malformed_input_exits_zero() {
     for input in ["", "not json", "{}", "{\"tool_input\":{}}"] {

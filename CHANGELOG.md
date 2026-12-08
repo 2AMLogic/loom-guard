@@ -9,6 +9,23 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A here-document left open no longer hides the commands around it from
+  judgment ([#13](https://github.com/2AMLogic/loom-guard/issues/13)). Bash
+  does not treat a `<<WORD` with no delimiter line as an error: it warns,
+  reads the body to the end of the input and runs the commands. The parser
+  rejects the whole command, so `<<E` followed by a recursive remove of `/`
+  was allowed with `parse=failed` while bash ran the remove. After a parse
+  error the guard now judges the command with each open here-document closed
+  at the end of the input, as bash reads it. The commands on the line and
+  before it are judged with their `cd`s and assignments, and the body lines
+  stay prose, judged only where a shell or a substitution runs them. The
+  verdict still records `parse=failed`, and only catastrophic-tier rules
+  enforce. A real syntax error still judges only the whole lines before it,
+  since bash stops there. A delimiter that is empty once its quotes are
+  removed (`<<''`, ended by an empty line) is read the same way. In the
+  parity corpus, 18 of Loom's rows with an open document (`#17062`, `#17071`,
+  `#17088`, `#17089`, `#17105`, `#17178`) move from "unresolved, allowed" to
+  agreement through a log-mode `would`.
 - A bracket inside a double-quoted string no longer counts toward the nesting
   cap ([#11](https://github.com/2AMLogic/loom-guard/issues/11)). Before, a run
   of more than 200 `(` inside `"…"` left the scanner's depth raised after the
