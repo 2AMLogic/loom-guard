@@ -11,6 +11,18 @@ It replaces the two bash guards, Loom's vendored `guard-destructive-generic.sh`
 edge cases fed a constant stream of fixes
 ([loom#17177](https://github.com/2AMLogic/loom/issues/17177)).
 
+### The 2AM Logic Rig
+
+Five composable tools for agent-driven software and hardware engineering — **[2amlogic.com/rig](https://2amlogic.com/rig)**. All five install side by side in the same repository.
+
+| Tool | Role |
+| :--- | :--- |
+| **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
+| **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
+| **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** *(this repo)* | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`repo`](https://github.com/2AMLogic/repo)** | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
+
 ## Design
 
 - **A real shell parser.** Commands are parsed with
