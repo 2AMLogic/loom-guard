@@ -12,7 +12,8 @@ every decoded command is unchanged.
   encodes catastrophic command words at the source).
 - sha256 of the source file at that commit:
   `14cbd31cc9e5c038417d07d4fac14bae84d8213d18891ff1ff40290404575e70`; of this
-  encoded copy:
+  file as copied, before the `loom-guard#13` rows were appended (its first
+  4,131 lines):
   `54f06416c93b16c2f3b0ba6c2181d3f9fa74311bee51539ee83dec7821dfa00e`.
 - The 60 rows are lines 189, 317, 352, 682, 693, 708, 725, 730, 737, 750,
   853–862, 895, 1034, 1089, 1161–1165, 1169, 1258, 1261, 1271, 2217, 2291,
@@ -26,7 +27,11 @@ every decoded command is unchanged.
   refspec are missed. Here `r{{}}m` and `--for{{}}ce` break them (in any
   column, notes included). When Loom encodes them too, recopy and drop this
   item.
-- 4,104 data rows. The columns, the `{{…}}` encoding and the status values are
+- 4,104 data rows from Loom, then 28 of this repo's own at the end (source
+  `loom-guard#13`, from
+  [loom-guard#13](https://github.com/2AMLogic/loom-guard/issues/13)): a
+  here-document left open, which bash runs with a warning. They are not in
+  Loom's file. The columns, the `{{…}}` encoding and the status values are
   described in `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header
   points there.
 

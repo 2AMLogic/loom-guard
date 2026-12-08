@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use loom_guard::config::Config;
 use loom_guard::{
-    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Verdict, MAX_NESTING,
+    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict, MAX_NESTING,
 };
 
 const HOME: &str = "/home/u";
@@ -499,4 +499,133 @@ fn repo_delete_endpoint_spellings() {
         denied_by(&cat(&["gh api -X DEL", "ETE ", ep]), "catastrophic:gh-repo-delete");
     }
     assert_eq!(eval("gh api -X DELETE repos/o/r/labels/x/").decision, Decision::Allow);
+}
+
+/// loom-guard#13: a here-document left open is no error for bash. It warns,
+/// reads the body to the end of the input and runs the commands around it,
+/// so the guard judges the command as bash reads it, with `parse=failed`.
+#[test]
+fn open_heredoc_does_not_hide_the_commands_around_it() {
+    let rf = cat(&["rm -r", "f /"]);
+    let failed = |v: &Verdict| {
+        assert_eq!(v.parse, ParseStatus::Failed, "{v:?}");
+        assert_eq!(v.unresolved.first(), Some(&"parse-error"), "{v:?}");
+    };
+    // The shape from the issue: any delimiter, any top-level separator. An
+    // empty delimiter (`<<''`) is one too; bash warns that it wanted `'`.
+    for heredoc in ["<<E", "<<'E'", "<<\"E\"", "<<-E", "<<''", "<<\"\""] {
+        for sep in ["; ", " && ", " || ", " | ", " & "] {
+            // With and without a newline ending the line.
+            for end in ["", "\n"] {
+                let v = eval(&cat(&[heredoc, sep, &rf, end]));
+                assert_eq!(v.decision, Decision::Deny, "{heredoc}{sep:?}{end:?}: {v:?}");
+                assert_eq!(v.rule, Some("catastrophic:rm-root"), "{heredoc}{sep:?}");
+                failed(&v);
+            }
+        }
+    }
+    // With commands before it, on the same line or an earlier one.
+    for pre in ["echo a; ", "echo a\n", "cd /tmp; "] {
+        let v = eval(&cat(&[pre, "<<E; ", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{pre:?}: {v:?}");
+        failed(&v);
+    }
+    // In the very command that opens it, and with two documents open.
+    for cmd in [
+        cat(&[&rf, " <<E"]),
+        cat(&["rm -r", "f ~ <<'EOF'"]),
+        cat(&["cat <<A <<B; ", &rf]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+    // The other catastrophic rules too.
+    for (cmd, rule) in [
+        (cat(&["<<E; gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete"),
+        (
+            cat(&["<<E; git push --for", "ce origin main"]),
+            "catastrophic:force-push-default",
+        ),
+        (cat(&["<<E; ", "mk", "fs.ext4 /dev/sda"]), "catastrophic:disk-wipe"),
+    ] {
+        denied_by(&cmd, rule);
+    }
+    // A `cd` or an assignment before it still applies after it, as in bash.
+    let v = eval_in(&cat(&["cd ", REPO, " <<E; rm -r", "f ."]), "/tmp");
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{v:?}");
+    let v = eval(&cat(&["D=/; <<E; rm -r", "f \"$D\""]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    let v = eval_in(&cat(&["cd /tmp <<E; rm -r", "f ."]), REPO);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{v:?}");
+
+    // What follows the newline is the body, read to the end of the input:
+    // prose, never a command, in a document written to a file or inside
+    // another open one.
+    for cmd in [
+        cat(&["cat <<'EOF' > /tmp/f; echo done\n", &rf, "\n"]),
+        cat(&["cat <<A\nbody <<B\n", &rf, "\n"]),
+        cat(&["cat <<'EOF'\n", &rf, "\nEOF\n<<E; echo done"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+    // Unless a shell reads the body: bash runs it.
+    for cmd in [
+        cat(&["cat <<E | sh\n", &rf, "\n"]),
+        cat(&["bash <<'EOF'\n", &rf, "\n"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+
+    // A real syntax error still stops bash: nothing is judged.
+    for cmd in [cat(&["echo )\n<<E; ", &rf]), cat(&["<<E; ", &rf, " && (("])] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+    // Only the catastrophic tier enforces after a parse failure.
+    logged_as(&cat(&["<<E; git reset --hard HEAD~1"]), WT, "force-op:all", Decision::Ask);
+    let v = eval(&cat(&["<<E; git reset --hard HEAD~1"]));
+    assert_eq!(v.parse, ParseStatus::Failed, "{v:?}");
+    // A benign command is allowed, and an interpreter's open body stays
+    // its payload.
+    let v = eval("<<E; echo hi");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+    failed(&v);
+    let v = eval("python3 - <<'EOF'\nimport os\n");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.unresolved.contains(&"interpreter-payload"), "{v:?}");
+    failed(&v);
+    // An empty delimiter ends at an empty line: a command on the opening
+    // line runs, and the lines up to the empty one are its body.
+    let v = eval(&cat(&["cat <<''; ", &rf, "\n\necho b\n"]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    let v = eval(&cat(&["cat <<''\n", &rf, "\n\necho b\n"]));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+    // `<<-` strips the tabs, so a line of only tabs ends it.
+    let v = eval(&cat(&["cat <<-\"\"\nbody\n\t\n", &rf, "\n"]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    // No word after `<<` is a syntax error: bash runs nothing.
+    for cmd in [
+        cat(&["cat <<; ", &rf]),
+        cat(&["cat <<-; ", &rf]),
+        cat(&["cat <<\n", &rf]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        failed(&v);
+    }
 }

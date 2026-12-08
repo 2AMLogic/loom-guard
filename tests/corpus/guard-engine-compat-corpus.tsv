@@ -4129,3 +4129,36 @@ deny	heredoc	width=1{{NL}}value=$(( 1 << width )){{NL}}printf '%s\n' "first line
 deny	heredoc	cat <<EOF{{NL}}body{{NL}}{{TAB}}EOF{{NL}}# $( halt )		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17178	tab-indented EOF does not close plain <<EOF; #-led span stays live	
 deny	heredoc	cat <<EOF{{NL}}body{{NL}}{{TAB}}EOF{{NL}}# $( halt ){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17178	same with a real EOF after the #-led line	
 deny	heredoc	cat <<EOF{{NL}}body{{NL}}# $( halt ){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#17178	control: no tab indent	
+#
+# --- loom-guard#13: a here-document left open (source = loom-guard#13) ---
+# Bash only warns about one: it reads the body to the end of the input and runs
+# the commands around it. The guard judges the command as bash reads it, with
+# parse=failed, so only the catastrophic tier enforces.
+deny	catastrophic	<<E; r{{}}m -rf {{}}/					loom-guard#13	the issue shape: the command after an open here-document is judged	
+deny	catastrophic	<<E && r{{}}m -rf {{}}/					loom-guard#13	same behind &&	
+deny	catastrophic	<<E || r{{}}m -rf {{}}/					loom-guard#13	same behind ||	
+deny	catastrophic	<<E | r{{}}m -rf {{}}/					loom-guard#13	same behind |	
+deny	catastrophic	<<E & r{{}}m -rf {{}}/					loom-guard#13	same behind &	
+deny	catastrophic	echo a; <<'E'; r{{}}m -rf {{}}/					loom-guard#13	a command before it, quoted delimiter	
+deny	catastrophic	echo a{{NL}}<<-E; r{{}}m -rf {{}}/					loom-guard#13	on the line after a command that parses, tab-stripping delimiter	
+deny	catastrophic	r{{}}m -rf {{}}/ <<E					loom-guard#13	in the command that opens it	
+deny	catastrophic	cat <<A <<B; r{{}}m -rf {{}}/					loom-guard#13	two open on one line	
+deny	catastrophic	cd {{REPO}} <<E; r{{}}m -rf .		main-checkout			loom-guard#13	a cd before it still applies after it	
+deny	catastrophic	<<E; git push --for{{}}ce origin main		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#13	force push after it	
+deny	catastrophic	<<E; gh repo del{{}}ete o/r --yes					loom-guard#13	repository delete after it	
+deny	catastrophic	cat <<E | sh{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	the body runs: an open document piped into a shell	
+deny	catastrophic	cat <<'E' | sh{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	the body runs: quoted, piped into a shell	
+deny	catastrophic	bash <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	the body runs: fed to bash	
+allow	catastrophic	cat <<'EOF' > /tmp/f; echo done{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	the body is prose in a quoted document written to a file	
+allow	catastrophic	cat <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF{{NL}}<<E; echo done					loom-guard#13	prose in a closed document, then an open one	
+allow	catastrophic	cat <<A{{NL}}body <<B{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	a delimiter opened inside an open body is prose	
+deny	catastrophic	cat <<'EOF' > /tmp/f; echo done; r{{}}m -rf {{}}/{{NL}}echo more{{NL}}					loom-guard#13	on the opening line it is a command; only the lines after the newline are its body	
+allow	catastrophic	echo ){{NL}}<<E; r{{}}m -rf {{}}/					loom-guard#13	a real syntax error first: bash stops and runs nothing	
+allow	catastrophic	<<E; r{{}}m -rf {{}}/ && ((					loom-guard#13	a real syntax error on the line: nothing runs	
+ask	force-scope	<<E; git reset --hard HEAD~1		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#13	only the catastrophic tier enforces after a parse failure: logged, would ask	
+allow	catastrophic	<<E; echo hi					loom-guard#13	control: a benign command after it	
+allow	catastrophic	python3 - <<'EOF'{{NL}}import os{{NL}}					loom-guard#13	control: an interpreter's open body stays its payload	
+deny	catastrophic	<<''; r{{}}m -rf {{}}/					loom-guard#13	a delimiter that is empty once its quotes are removed is one too: bash warns it wanted ''	
+allow	catastrophic	cat <<''{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	the body of an empty delimiter, read to the end of the input, is prose	
+allow	catastrophic	cat <<; r{{}}m -rf {{}}/					loom-guard#13	no word after << is a syntax error: bash runs nothing	
+deny	catastrophic	<<''; r{{}}m -rf {{}}/{{NL}}					loom-guard#13	same with the line ended by a newline: nothing follows it, so the document is still open	
