@@ -568,6 +568,12 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
 /// reports a syntax error and runs nothing), whether `<<-` strips leading
 /// tabs, and the offset after the word. A word that is empty once its
 /// quotes are removed (`<<''`) is a delimiter: an empty line ends it.
+///
+/// The delimiter is the word after quote removal, as bash reads it. A
+/// blank, an operator or a quote inside `'…'` or `"…"` is part of the word,
+/// so `<<'E F'` delimits with `E F`: read as `E`, the line that closes the
+/// body would not be the one bash wants, and the document would look
+/// unterminated to the parser too (loom-guard#16).
 fn heredoc_word(b: &[u8], mut at: usize) -> (Option<Vec<u8>>, bool, usize) {
     let strip = b.get(at) == Some(&b'-');
     if strip {
@@ -578,12 +584,37 @@ fn heredoc_word(b: &[u8], mut at: usize) -> (Option<Vec<u8>>, bool, usize) {
     }
     let mut delim = Vec::new();
     let mut word = false;
+    // The quote being read, if any.
+    let mut quote: Option<u8> = None;
     while let Some(&c) = b.get(at) {
-        if c.is_ascii_whitespace() || matches!(c, b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') {
+        if quote.is_none()
+            && (c.is_ascii_whitespace()
+                || matches!(c, b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'))
+        {
             break;
         }
-        if !matches!(c, b'\'' | b'"' | b'\\') {
-            delim.push(c);
+        // A backslash escapes the next byte, except inside `'…'`; inside
+        // `"…"` it does so only before `$`, `` ` ``, `"`, `\` and a newline.
+        // Backslash and newline together are a line continuation: both go.
+        let escaped = c == b'\\'
+            && quote != Some(b'\'')
+            && b.get(at + 1).is_some_and(|&n| {
+                quote != Some(b'"') || matches!(n, b'$' | b'`' | b'"' | b'\\' | b'\n')
+            });
+        if escaped {
+            if b[at + 1] != b'\n' {
+                delim.push(b[at + 1]);
+            }
+            at += 2;
+            word = true;
+            continue;
+        }
+        match c {
+            // A quote opens or closes one; the other kind is text inside it.
+            b'\'' | b'"' if quote.is_none_or(|q| q == c) => {
+                quote = if quote == Some(c) { None } else { Some(c) };
+            }
+            _ => delim.push(c),
         }
         word = true;
         at += 1;
@@ -949,6 +980,76 @@ mod tests {
         let src = "cat <<; echo hi";
         let parts: Vec<&str> = scan(src).iter().map(|s| &src[s.start..s.end]).collect();
         assert_eq!(parts, ["cat <<", " echo hi"]);
+    }
+
+    /// loom-guard#16: the delimiter is the word after quote removal, as bash
+    /// reads it. A blank or a quote inside quotes is part of it, not the end
+    /// of the word.
+    #[test]
+    fn heredoc_word_is_the_word_after_quote_removal() {
+        let word = |src: &str| heredoc_word(src.as_bytes(), src.find('<').unwrap() + 2);
+        let delim = |src: &str| String::from_utf8_lossy(&word(src).0.unwrap()).into_owned();
+        for (src, want) in [
+            ("<<'E F'", "E F"),
+            ("<<\"E F\"", "E F"),
+            ("<<E\\ F", "E F"),
+            ("<<'E'\\''F'", "E'F"),
+            ("<<E'F G'", "EF G"),
+            ("<<'E\tF'", "E\tF"),
+            ("<<'E\nF'", "E\nF"),
+            ("<<'E'F", "EF"),
+            ("<<\"E\\ F\"", "E\\ F"),
+            ("<<\"E\\\"F\"", "E\"F"),
+            ("<<\"E\\\\F\"", "E\\F"),
+            ("<<E\\'F", "E'F"),
+            ("<<E\\\nF", "EF"),
+            ("<<''", ""),
+            ("<<E", "E"),
+        ] {
+            assert_eq!(delim(src), want, "{src:?}");
+            assert_eq!(word(src).2, src.len(), "{src:?}: the word runs to the end");
+        }
+        // The word ends at an unquoted blank or operator, and the scan goes on
+        // after it, outside the quotes.
+        let (d, strip, end) = heredoc_word(b"<<- \"E F\">x", 2);
+        assert_eq!((d, strip, end), (Some(b"E F".to_vec()), true, 9));
+        // An unterminated quote runs to the end of the input: bash reports a
+        // syntax error.
+        assert_eq!(delim("<<'E F; echo hi"), "E F; echo hi");
+    }
+
+    #[test]
+    fn scan_reads_a_delimiter_with_quoted_whitespace() {
+        // loom-guard#16: the delimiter used to come out cut at the blank, so
+        // the body could not be closed at the end of the input and nothing on
+        // the line was judged.
+        for src in [
+            "<<'E F'; echo hi",
+            "<<\"E F\"; echo hi",
+            "<<E\\ F; echo hi",
+            "<<'E'\\''F'; echo hi",
+            "<<E'F G'; echo hi",
+            "<<'E\tF'; echo hi",
+        ] {
+            assert_eq!(left_open(src).len(), 1, "{src:?}");
+        }
+        assert_eq!(left_open("cat <<'E F' <<'G H'; echo hi"), ["E F", "G H"]);
+        // What follows the delimiter is code again: a separator there splits,
+        // and a quote opened after it closes.
+        let src = "<<'E F'; echo 'a;b' && ( echo c )";
+        let parts: Vec<&str> = scan(src).iter().map(|s| &src[s.start..s.end]).collect();
+        assert_eq!(parts, ["<<'E F'", " echo 'a;b' ", " ( echo c )"]);
+        // A body ends at the line holding the whole delimiter, and what comes
+        // after that line is read as code.
+        assert!(left_open("cat <<'E F'\nbody\nE F\necho hi").is_empty());
+        assert_eq!(left_open("cat <<'E F'\nbody\nE\nE F\ncat <<G"), ["G"]);
+        // The body is still read: a line that only looks like the delimiter
+        // does not end it.
+        assert_eq!(left_open("cat <<'E F'\nbody\nE\nmore"), ["E F"]);
+        // A quote left open inside the delimiter is a syntax error for bash;
+        // the scanner reads it the same way, as one word to the end.
+        assert_eq!(left_open("cat <<'E F; echo hi"), ["E F; echo hi"]);
+        assert_eq!(scan("cat <<'E F; echo hi").len(), 1);
     }
 
     #[test]

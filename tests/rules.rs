@@ -629,3 +629,111 @@ fn open_heredoc_does_not_hide_the_commands_around_it() {
         failed(&v);
     }
 }
+
+/// loom-guard#16: a delimiter holding quoted whitespace or a quote is the word
+/// after quote removal. The scanner read it blind to the quotes, so the line
+/// it appended never ended the document and nothing on the opener line was
+/// judged, while bash ran the commands after it.
+#[test]
+fn quoted_heredoc_delimiter_does_not_hide_the_commands_after_it() {
+    let rf = cat(&["rm -r", "f /"]);
+    let failed = |v: &Verdict| {
+        assert_eq!(v.parse, ParseStatus::Failed, "{v:?}");
+        assert_eq!(v.unresolved.first(), Some(&"parse-error"), "{v:?}");
+    };
+    let openers = [
+        "<<'E F'",
+        "<<\"E F\"",
+        "<<E\\ F",
+        "<<'E'\\''F'",
+        "<<E'F G'",
+        "<<'E\tF'",
+    ];
+    // Every spelling, behind every top-level separator, with and without a
+    // newline ending the line.
+    for heredoc in openers {
+        for sep in ["; ", " && ", " || ", " | ", " & "] {
+            for end in ["", "\n"] {
+                let cmd = cat(&["cat ", heredoc, sep, &rf, end]);
+                let v = eval(&cmd);
+                assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+                assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
+                failed(&v);
+            }
+        }
+    }
+    // With commands before it, with the other catastrophic rules, and with a
+    // `cd` before it that still applies.
+    for (cmd, rule) in [
+        (cat(&["echo a; <<'E F'; ", &rf]), "catastrophic:rm-root"),
+        (cat(&["echo a\n<<\"E F\"; ", &rf]), "catastrophic:rm-root"),
+        (cat(&["<<E'F G'; gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete"),
+        (
+            cat(&["<<'E F'; git push --for", "ce origin main"]),
+            "catastrophic:force-push-default",
+        ),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some(rule), "{cmd:?}");
+        failed(&v);
+    }
+    let v = eval_in(&cat(&["cd ", REPO, " <<'E F'; rm -r", "f ."]), "/tmp");
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{v:?}");
+    // Only the catastrophic tier enforces: a log-mode rule is logged.
+    let v = eval("cat <<'E F'; sky down cluster-zzz");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.rule, Some("ask:sky-down"), "{v:?}");
+    assert_eq!(v.would, Some(Decision::Ask), "{v:?}");
+    failed(&v);
+
+    // A document closed at a line holding the whole delimiter parses: the
+    // body is prose and what follows is judged as code.
+    for (delim, close) in [
+        ("<<'E F'", "E F"),
+        ("<<E'F G'", "EF G"),
+        ("<<'E'\\''F'", "E'F"),
+    ] {
+        let v = eval(&cat(&["cat ", delim, "\nbody\n", close, "\n", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{delim:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{delim:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{delim:?}: {v:?}");
+        let v = eval(&cat(&["cat ", delim, "\n", &rf, "\n", close, "\necho done\n"]));
+        assert_eq!(v.decision, Decision::Allow, "{delim:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{delim:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{delim:?}: {v:?}");
+        let v = eval(&cat(&["cat ", delim, " | sh\n", &rf, "\n"]));
+        assert_eq!(v.decision, Decision::Deny, "{delim:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{delim:?}");
+        failed(&v);
+    }
+
+    // A real syntax error still stops bash: nothing is judged. A quote left
+    // open in the delimiter is one.
+    for cmd in [
+        cat(&["cat <<'E F; ", &rf]),
+        cat(&["<<'E F'; ", &rf, " && (("]),
+        cat(&["echo )\n<<'E F'; ", &rf]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+    // Without whitespace or a quote in it, the delimiter was already read
+    // right.
+    for heredoc in ["<<'E'F", "<<E", "<<\"E\"F"] {
+        let v = eval(&cat(&[heredoc, "; ", &rf]));
+        assert_eq!(v.decision, Decision::Deny, "{heredoc:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{heredoc:?}");
+        failed(&v);
+    }
+    // What follows the delimiter is scanned as code again, so a block nested
+    // past the cap there is cut and the command after it is judged.
+    let deep = format!("{}echo hi{}", "{ ".repeat(300), "; }".repeat(300));
+    let v = eval(&cat(&["cat <<'E F'; ", &deep, "; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-root"), "{v:?}");
+    assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+}

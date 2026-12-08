@@ -27,13 +27,15 @@ every decoded command is unchanged.
   refspec are missed. Here `r{{}}m` and `--for{{}}ce` break them (in any
   column, notes included). When Loom encodes them too, recopy and drop this
   item.
-- 4,104 data rows from Loom, then 28 of this repo's own at the end (source
-  `loom-guard#13`, from
-  [loom-guard#13](https://github.com/2AMLogic/loom-guard/issues/13)): a
-  here-document left open, which bash runs with a warning. They are not in
-  Loom's file. The columns, the `{{…}}` encoding and the status values are
-  described in `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header
-  points there.
+- 4,104 data rows from Loom, then this repo's own at the end: 28 with source
+  `loom-guard#13` ([loom-guard#13](https://github.com/2AMLogic/loom-guard/issues/13)),
+  a here-document left open, which bash runs with a warning; and 20 with
+  source `loom-guard#16`
+  ([loom-guard#16](https://github.com/2AMLogic/loom-guard/issues/16)), a
+  delimiter holding quoted whitespace or a quote, which bash reads as the
+  word after quote removal. They are not in Loom's file. The columns, the
+  `{{…}}` encoding and the status values are described in
+  `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
 newline, `{{REPO}}` the fixture's primary checkout, and so on); `tests/corpus.rs`
