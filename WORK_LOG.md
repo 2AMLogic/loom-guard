@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2026-12-08
+
+- **PR #15**: fix: judge a command with an open here-document as bash reads it
+- **Issue #13** (closed): Unterminated heredoc on a line hides the commands after it from judgment
+
 ### 2026-12-07
 
 - **Issue #11** (closed): Nesting scanner: unmatched ( inside double quotes hides the commands after it
