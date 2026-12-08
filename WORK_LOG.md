@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-08
 
+- **Issue #16** (closed): Here-document delimiter with quoted whitespace still hides the commands after it
+- **PR #19**: fix: read a here-document delimiter through its quotes
 - **PR #15**: fix: judge a command with an open here-document as bash reads it
 - **Issue #13** (closed): Unterminated heredoc on a line hides the commands after it from judgment
 
