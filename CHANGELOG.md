@@ -9,6 +9,21 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A here-document delimiter holding quoted whitespace or a quote no longer
+  hides the commands after it from judgment
+  ([#16](https://github.com/2AMLogic/loom-guard/issues/16)). Bash takes the
+  delimiter as the word after quote removal, so `cat <<'E F'` delimits with
+  `E F` and runs the commands after it, warning only. The scanner read the
+  word cut at the first blank (`E`), so the line it appended to close the
+  body was not the one bash wanted, the document stayed open for the parser
+  and nothing on the line was judged: `cat <<'E F'` followed by a recursive
+  remove of `/` was allowed with `parse=failed` while bash ran the remove.
+  The scanner now reads the delimiter as bash does, through `'…'`, `"…"` and
+  a backslash, so `<<'E F'`, `<<"E F"`, `<<E\ F`, `<<'E'\''F'`, `<<E'F G'`
+  and `<<'E<TAB>F'` are judged like `<<E`. A document closed by a line
+  holding such a delimiter parses too, so the commands after that line are
+  judged as code. A quote left open in the delimiter is a syntax error for
+  bash, and still judges nothing. 20 corpus rows.
 - A here-document left open no longer hides the commands around it from
   judgment ([#13](https://github.com/2AMLogic/loom-guard/issues/13)). Bash
   does not treat a `<<WORD` with no delimiter line as an error: it warns,

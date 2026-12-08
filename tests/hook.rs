@@ -149,6 +149,44 @@ fn open_heredoc_does_not_hide_a_catastrophic_command() {
     assert!(stdout.is_empty(), "{stdout}");
 }
 
+/// loom-guard#16: a delimiter holding quoted whitespace or a quote is the word
+/// after quote removal. The scanner read it cut at the blank, so the document
+/// never closed and the binary allowed the commands after it unjudged.
+#[test]
+fn quoted_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
+    let rf = ["rm -r", "f /"].concat();
+    for cmd in [
+        ["cat <<'E F'; ", rf.as_str()].concat(),
+        ["cat <<\"E F\" && ", rf.as_str()].concat(),
+        ["cat <<E\\ F || ", rf.as_str()].concat(),
+        ["cat <<'E'\\''F' | ", rf.as_str()].concat(),
+    ] {
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0);
+        assert!(stdout.contains("\"deny\""), "{stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{stdout}");
+        assert_eq!(v["parse"], "failed", "{stdout}");
+    }
+    // Closed at a line holding the whole delimiter: the body is prose, and
+    // what follows that line is judged as code.
+    let cmd = ["cat <<E'F G'\n", rf.as_str(), "\nEF G\n"].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+    let cmd = ["cat <<E'F G'\nbody\nEF G\n", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("\"deny\""), "{stdout}");
+    let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "deny", "{stdout}");
+    assert_eq!(v["parse"], "understood", "{stdout}");
+}
+
 #[test]
 fn malformed_input_exits_zero() {
     for input in ["", "not json", "{}", "{\"tool_input\":{}}"] {

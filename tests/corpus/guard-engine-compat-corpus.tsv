@@ -4162,3 +4162,28 @@ deny	catastrophic	<<''; r{{}}m -rf {{}}/					loom-guard#13	a delimiter that is e
 allow	catastrophic	cat <<''{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#13	the body of an empty delimiter, read to the end of the input, is prose	
 allow	catastrophic	cat <<; r{{}}m -rf {{}}/					loom-guard#13	no word after << is a syntax error: bash runs nothing	
 deny	catastrophic	<<''; r{{}}m -rf {{}}/{{NL}}					loom-guard#13	same with the line ended by a newline: nothing follows it, so the document is still open	
+#
+# --- loom-guard#16: a delimiter with quoted whitespace (source = loom-guard#16) ---
+# Bash takes the delimiter as the word after quote removal, so a blank or a quote
+# inside quotes does not end it. The scanner read it cut at the blank, so the line that
+# closed the body was not the one bash wanted and nothing on the line was judged.
+deny	catastrophic	cat <<'E F'; r{{}}m -rf {{}}/					loom-guard#16	single-quoted blank in the delimiter: judged as bash reads it	
+deny	catastrophic	cat <<"E F"; r{{}}m -rf {{}}/					loom-guard#16	double-quoted blank	
+deny	catastrophic	cat <<E\ F; r{{}}m -rf {{}}/					loom-guard#16	escaped blank	
+deny	catastrophic	cat <<'E'\''F'; r{{}}m -rf {{}}/					loom-guard#16	a quote in the delimiter	
+deny	catastrophic	cat <<E'F G'; r{{}}m -rf {{}}/					loom-guard#16	bare and quoted parts	
+deny	catastrophic	cat <<'E{{TAB}}F'; r{{}}m -rf {{}}/					loom-guard#16	a quoted tab in the delimiter	
+deny	catastrophic	<<'E F' && r{{}}m -rf {{}}/					loom-guard#16	same behind &&	
+deny	catastrophic	<<'E F' || r{{}}m -rf {{}}/					loom-guard#16	same behind ||	
+deny	catastrophic	<<'E F' | r{{}}m -rf {{}}/					loom-guard#16	same behind |	
+deny	catastrophic	echo a; cat <<E\ F; r{{}}m -rf {{}}/					loom-guard#16	a command before it	
+deny	catastrophic	cat <<E'F G' | sh{{NL}}r{{}}m -rf {{}}/{{NL}}					loom-guard#16	the body runs: an open document piped into a shell	
+deny	catastrophic	cd {{REPO}} <<'E F'; r{{}}m -rf .		main-checkout			loom-guard#16	a cd before it still applies after it	
+deny	catastrophic	<<'E F'; git push --for{{}}ce origin main		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#16	force push after it	
+deny	catastrophic	cat <<'E F'{{NL}}body{{NL}}E F{{NL}}r{{}}m -rf {{}}/					loom-guard#16	closed at a line holding the whole delimiter: what follows is code	
+allow	catastrophic	cat <<'E F'{{NL}}r{{}}m -rf {{}}/{{NL}}E F{{NL}}echo done					loom-guard#16	the body is prose up to that line	
+ask	force-scope	<<'E F'; git reset --hard HEAD~1		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#16	only the catastrophic tier enforces after a parse failure: logged, would ask	
+ask	core	cat <<'E F'; sky down cluster-zzz					loom-guard#16	a log-mode rule after it is logged: the command is judged	
+allow	catastrophic	cat <<'E F'; echo hi					loom-guard#16	control: a benign command after it	
+allow	catastrophic	cat <<'E F; r{{}}m -rf {{}}/					loom-guard#16	a quote left open in the delimiter is a syntax error: bash runs nothing	
+allow	catastrophic	cat <<'E F'; r{{}}m -rf {{}}/ && ((					loom-guard#16	a real syntax error on the line: nothing runs	
