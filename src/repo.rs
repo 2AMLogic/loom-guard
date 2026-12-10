@@ -49,6 +49,15 @@ pub trait RepoProbe {
     fn exists(&self, path: &str) -> bool {
         Path::new(path).exists()
     }
+
+    /// Whether `path` is a directory the process can enter: a `cd` to it
+    /// would succeed. Asking for `path/.` lets the kernel answer for this
+    /// process's own credentials: the lookup needs search permission on
+    /// every directory in the path, as `chdir` does, and fails on anything
+    /// that is not a directory (`/dev/null`) or cannot be searched.
+    fn enterable(&self, path: &str) -> bool {
+        fs::metadata(Path::new(path).join(".")).is_ok()
+    }
 }
 
 /// The real probe: reads the filesystem.
@@ -158,6 +167,7 @@ pub fn is_within(path: &str, dir: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn default_branch_comes_from_origin_head() {
@@ -175,6 +185,31 @@ mod tests {
         let info = FsProbe.repo_of(&top).unwrap();
         assert_eq!(info.default_branch.as_deref(), Some("trunk"));
         assert!(info.is_default("trunk") && !info.is_default("main"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn enterable_is_a_directory_the_process_can_search() {
+        let dir = std::env::temp_dir().join(format!("loom-guard-enter-{}", std::process::id()));
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().into_owned();
+
+        assert!(FsProbe.enterable(&p("d")));
+        assert!(FsProbe.enterable("/"));
+        // Exists, but not a directory.
+        assert!(FsProbe.exists("/dev/null") && !FsProbe.enterable("/dev/null"));
+        assert!(!FsProbe.enterable(&p("f")));
+        assert!(!FsProbe.enterable(&p("missing")));
+        // A directory without search permission: root enters it, the
+        // session's user does not. Ask the kernel which one this process is.
+        let locked = p("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(FsProbe.exists(&locked));
+        assert_eq!(FsProbe.enterable(&locked), fs::read_dir(&locked).is_ok());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(FsProbe.enterable(&locked));
         fs::remove_dir_all(&dir).unwrap();
     }
 

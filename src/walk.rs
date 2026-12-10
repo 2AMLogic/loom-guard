@@ -11,6 +11,9 @@
 //! - a `cd` to a directory that does not exist (and was not created earlier in
 //!   the same command) fails and leaves the cwd alone, as does a `cd` whose
 //!   redirect fails;
+//! - a `cd` to a path that exists but is not a directory the process can
+//!   enter (`/dev/null`, a file, a directory it may not search) fails too:
+//!   the cwd stays, and in an `&&`/`||` chain the operator decides what runs;
 //! - a function body is judged where it is called, with the caller's cwd.
 //!
 //! String payloads that the shell would run (`bash -c '…'`, `eval …`, a
@@ -25,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::parse::{self, Node, Part, Redirect, RedirectOp, Simple, Word};
+use crate::parse::{self, Join, Node, Part, Redirect, RedirectOp, Simple, Word};
 use crate::repo;
 
 /// Deepest nesting of re-parsed payloads and function calls.
@@ -243,12 +246,15 @@ impl Scope {
 }
 
 /// Walk a parsed program from `cwd` (absolute) with `home`. `exists` tells
-/// whether a path exists (a `cd` to a missing directory fails).
+/// whether a path exists (a `cd` to a missing directory fails), and
+/// `enterable` whether it is a directory the process can enter (a `cd` to
+/// any other path that exists fails too).
 pub fn walk(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
+    enterable: &dyn Fn(&str) -> bool,
 ) -> Walk {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
@@ -261,8 +267,10 @@ pub fn walk(
         out: Walk::default(),
         depth: 0,
         exists,
+        enterable,
         created: HashSet::new(),
         cd_chained: false,
+        failed_cd: None,
     };
     w.node(root, &mut scope, None);
     w.out
@@ -272,12 +280,18 @@ struct Walker<'a> {
     out: Walk,
     depth: usize,
     exists: &'a dyn Fn(&str) -> bool,
+    enterable: &'a dyn Fn(&str) -> bool,
     /// Directories this command creates before using them (`mkdir -p x &&
     /// cd x`).
     created: HashSet<String>,
-    /// Walking a `cd` that an `&&`/`||` chain continues after: the rest runs
-    /// only if it worked, so its target is assumed to exist.
+    /// Walking a `cd` that an `&&`/`||` chain continues after. A target that
+    /// is missing is assumed to be there, since what follows runs only if
+    /// the cd worked.
     cd_chained: bool,
+    /// Set by a `cd` that cannot enter its target, and by `eval` and `source`
+    /// for a payload that ends with one. `simple` reads it as soon as the
+    /// command is walked, so it is never set between commands.
+    failed_cd: Option<String>,
 }
 
 /// Shells whose `-c` string or stdin is shell code the guard can read.
@@ -313,36 +327,69 @@ pub fn is_interpreter(name: &str) -> bool {
 type Feed = Option<(Stdin, String)>;
 
 impl Walker<'_> {
-    fn dir_exists(&self, p: &str) -> bool {
-        (self.exists)(p) || self.created.iter().any(|c| repo::is_within(c, p))
+    /// A directory this command made before using it.
+    fn made(&self, p: &str) -> bool {
+        self.created.iter().any(|c| repo::is_within(c, p))
     }
 
-    fn node(&mut self, n: &Node, sc: &mut Scope, stdin: Option<Stdin>) {
+    fn dir_exists(&self, p: &str) -> bool {
+        (self.exists)(p) || self.made(p)
+    }
+
+    /// A `cd` to `p` would work.
+    fn can_enter(&self, p: &str) -> bool {
+        (self.enterable)(p) || self.made(p)
+    }
+
+    /// The scope as if a `cd` that cannot succeed had worked: for the
+    /// commands joined to it by `&&` in a chain, which never run.
+    fn as_if(sc: &Scope, failed: Option<String>) -> Option<Scope> {
+        let mut s = sc.clone();
+        s.cwd = Some(failed?);
+        Some(s)
+    }
+
+    /// Walk a node. Returns the target of a `cd` that cannot be entered when
+    /// the status of what was walked is that failure: the `cd` is the last
+    /// command that ran in this shell.
+    fn node(&mut self, n: &Node, sc: &mut Scope, stdin: Option<Stdin>) -> Option<String> {
         match n {
-            Node::Simple(s) => {
-                self.simple(s, sc, stdin, None);
-            }
+            Node::Simple(s) => self.simple(s, sc, stdin, None).1,
             Node::Seq(v) => {
                 // Every command in a group reads the group's stdin.
+                let mut last = None;
                 for c in v {
-                    self.node(c, sc, stdin.clone());
+                    last = self.node(c, sc, stdin.clone());
                 }
+                last
             }
-            Node::AndOr(v) => {
-                let Some((first, rest)) = v.split_first() else {
-                    return;
-                };
-                // The chain goes on past a `cd` only if the `cd` worked.
-                self.cd_chained = matches!(first, Node::Simple(_));
-                self.node(first, sc, None);
+            Node::AndOr(first, rest) => {
+                // A missing target is assumed to be there: the rest of an
+                // `&&` chain runs only if the cd worked.
+                self.cd_chained = matches!(first.as_ref(), Node::Simple(_));
+                let mut last = self.node(first, sc, None);
                 self.cd_chained = false;
                 let mut path = sc.clone();
-                for (i, c) in rest.iter().enumerate() {
+                let mut as_if = Self::as_if(&path, last.clone());
+                for (i, (join, c)) in rest.iter().enumerate() {
                     self.cd_chained = i + 1 < rest.len() && matches!(c, Node::Simple(_));
-                    self.node(c, &mut path, None);
+                    if let Some(mut s) = as_if.take() {
+                        if *join == Join::And {
+                            // Joined by `&&` to a cd that cannot succeed, it
+                            // never runs: judged as if the cd had worked.
+                            self.node(c, &mut s, None);
+                            self.cd_chained = false;
+                            as_if = Some(s);
+                            continue;
+                        }
+                        // Joined by `||`, it runs: the chain has failed.
+                    }
+                    last = self.node(c, &mut path, None);
                     self.cd_chained = false;
+                    as_if = Self::as_if(&path, last.clone());
                 }
                 sc.merge(vec![path]);
+                last
             }
             Node::Cond(arms) => {
                 let mut outcomes = Vec::new();
@@ -352,12 +399,22 @@ impl Walker<'_> {
                     outcomes.push(inner);
                 }
                 sc.merge(outcomes);
+                None
             }
-            Node::Async(c) | Node::Child(c) => {
+            Node::Async(c) => {
                 let mut inner = sc.clone();
                 self.node(c, &mut inner, stdin);
+                None
             }
-            Node::For { var, words, body } => self.for_loop(var, words.as_deref(), body, sc),
+            // A subshell's status is its last command's; its cwd is not kept.
+            Node::Child(c) => {
+                let mut inner = sc.clone();
+                self.node(c, &mut inner, stdin)
+            }
+            Node::For { var, words, body } => {
+                self.for_loop(var, words.as_deref(), body, sc);
+                None
+            }
             Node::Pipeline(stages) => {
                 let mut feed: Feed = None;
                 for (i, st) in stages.iter().enumerate() {
@@ -368,18 +425,19 @@ impl Walker<'_> {
                         None => (None, None),
                     };
                     feed = match st {
-                        Node::Simple(s) => self.simple(s, &mut inner, stdin, from),
+                        Node::Simple(s) => self.simple(s, &mut inner, stdin, from).0,
                         other => {
                             self.node(other, &mut inner, stdin);
                             None
                         }
                     };
                 }
+                None
             }
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc);
                 let start = self.out.invocations.len();
-                self.node(body, sc, r.stdin);
+                let last = self.node(body, sc, r.stdin);
                 for p in r.out_procsubs {
                     let mut inner = sc.clone();
                     self.node(&p, &mut inner, Some(Stdin::Unknown));
@@ -393,10 +451,12 @@ impl Walker<'_> {
                     inv.writes = r.writes;
                     self.out.invocations.push(inv);
                 }
+                last
             }
             Node::Function(name, body) => {
                 sc.funcs
                     .insert(name.clone(), vec![Rc::new((**body).clone())]);
+                None
             }
             Node::Opaque {
                 construct: _,
@@ -405,6 +465,7 @@ impl Walker<'_> {
                 for w in words {
                     self.word_subs(w, sc);
                 }
+                None
             }
         }
     }
@@ -450,24 +511,37 @@ impl Walker<'_> {
     }
 
     /// Parse and walk a payload the shell would run. `same_shell`: `eval`,
-    /// `source` (cwd changes stick) vs. a child shell.
-    fn payload(&mut self, src: &str, sc: &mut Scope, same_shell: bool, class: &'static str) {
+    /// `source` (cwd changes stick) vs. a child shell. Returns what
+    /// [`Walker::node`] does for a payload run in this shell, `None` for a
+    /// child shell's.
+    fn payload(
+        &mut self,
+        src: &str,
+        sc: &mut Scope,
+        same_shell: bool,
+        class: &'static str,
+    ) -> Option<String> {
         if self.depth >= MAX_DEPTH {
             self.out.note("nesting-depth");
-            return;
+            return None;
         }
         match parse::parse_program(src) {
             Ok(n) => {
                 self.depth += 1;
-                if same_shell {
-                    self.node(&n, sc, None);
+                let last = if same_shell {
+                    self.node(&n, sc, None)
                 } else {
                     let mut inner = sc.clone();
                     self.node(&n, &mut inner, None);
-                }
+                    None
+                };
                 self.depth -= 1;
+                last
             }
-            Err(_) => self.out.note(class),
+            Err(_) => {
+                self.out.note(class);
+                None
+            }
         }
     }
 
@@ -654,14 +728,15 @@ impl Walker<'_> {
 
     /// Walk one simple command. Returns what it feeds a following pipeline
     /// stage (its literal output if it is an `echo`/`printf`/`cat <<EOF`,
-    /// else unknown) and its command name.
+    /// else unknown) with its command name, and the target of a `cd` that
+    /// cannot be entered when the command's status is its failure.
     fn simple(
         &mut self,
         s: &Simple,
         sc: &mut Scope,
         piped: Option<Stdin>,
         from: Option<String>,
-    ) -> Feed {
+    ) -> (Feed, Option<String>) {
         // Substitutions run first, in the current cwd.
         for a in &s.assigns {
             if let Some(v) = &a.value {
@@ -712,7 +787,7 @@ impl Walker<'_> {
                 inv.writes = r.writes;
                 self.out.invocations.push(inv);
             }
-            return None;
+            return (None, None);
         }
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
@@ -733,17 +808,23 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.funcs.get(n).cloned());
+        let failed_cd;
         let feed = if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
             // A redirect that cannot be opened stops the command, if the
             // filesystem is as it looks now: the cwd is uncertain.
             self.out.note("cd-target");
             sc.cwd = None;
+            failed_cd = None;
             None
         } else if let Some(bodies) = func {
-            self.call(&bodies, sc);
+            failed_cd = self.call(&bodies, sc);
             None
         } else {
-            self.semantics(&inv, sc)
+            let feed = self.semantics(&inv, sc);
+            // A `cd` that cannot enter its target reports it through the
+            // walker, as does `eval` or `source` for a payload ending in one.
+            failed_cd = self.failed_cd.take();
+            feed
         };
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
@@ -769,18 +850,19 @@ impl Walker<'_> {
             let mut inner = sc.clone();
             self.node(&p, &mut inner, Some(piped_out.clone()));
         }
-        name.map(|n| (feed.unwrap_or(Stdin::Unknown), n))
+        (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), failed_cd)
     }
 
-    /// Run a shell function's body in the caller's shell.
-    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope) {
+    /// Run a shell function's body in the caller's shell. Returns what
+    /// [`Walker::node`] does for the body.
+    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope) -> Option<String> {
         if self.depth >= MAX_DEPTH {
             self.out.note("function-recursion");
-            return;
+            return None;
         }
         self.depth += 1;
-        if let [body] = bodies {
-            self.node(body, sc, None);
+        let last = if let [body] = bodies {
+            self.node(body, sc, None)
         } else {
             let mut outcomes = Vec::new();
             for b in bodies {
@@ -789,8 +871,10 @@ impl Walker<'_> {
                 outcomes.push(inner);
             }
             sc.merge(outcomes);
-        }
+            None
+        };
         self.depth -= 1;
+        last
     }
 
     /// Apply what the shell itself does with this command: `cd`, variable
@@ -849,7 +933,8 @@ impl Walker<'_> {
             "source" | "." if in_shell => {
                 let script = args.first().and_then(|a| inv.path(a));
                 match script.and_then(|p| sc.files.get(&p).cloned()) {
-                    Some(src) => self.payload(&src, sc, true, "shell-payload"),
+                    // The payload runs in this shell: its last command decides the status.
+                    Some(src) => self.failed_cd = self.payload(&src, sc, true, "shell-payload"),
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
@@ -864,7 +949,7 @@ impl Walker<'_> {
             "eval" => {
                 if args.iter().all(|a| a.text.is_some()) {
                     let src: Vec<&str> = args.iter().filter_map(Arg::as_str).collect();
-                    self.payload(&src.join(" "), sc, true, "eval-payload");
+                    self.failed_cd = self.payload(&src.join(" "), sc, true, "eval-payload");
                 } else {
                     self.out.note("eval-computed");
                 }
@@ -921,7 +1006,9 @@ impl Walker<'_> {
                 while let Some(a) = it.next() {
                     if a.is("-c") || a.is("--command") {
                         match it.next().and_then(Arg::as_str) {
-                            Some(src) => self.payload(src, sc, false, "shell-payload"),
+                            Some(src) => {
+                                self.payload(src, sc, false, "shell-payload");
+                            }
                             None => self.out.note("shell-payload-computed"),
                         }
                         return None;
@@ -1038,11 +1125,20 @@ impl Walker<'_> {
             sc.cwd = None;
             return;
         };
-        if !self.dir_exists(&target) && !self.cd_chained {
-            // It may fail, or something this walk cannot see may create it.
-            self.out.note("cd-target");
-            sc.cwd = None;
-            return;
+        if !self.can_enter(&target) {
+            if self.dir_exists(&target) {
+                // Not a directory, or one this process cannot enter: bash's
+                // cd fails and keeps the cwd.
+                self.failed_cd = Some(target);
+                return;
+            }
+            if !self.cd_chained {
+                // It may fail, or something this walk cannot see may create it.
+                self.out.note("cd-target");
+                sc.cwd = None;
+                return;
+            }
+            // In a chain, what follows runs only if the cd worked.
         }
         if name == "pushd" {
             if no_cd {
@@ -1166,7 +1262,9 @@ impl Walker<'_> {
         if c_flag {
             if let Some(a) = args.get(i) {
                 match (a.as_str(), &inv.xargs_input) {
-                    (Some(src), _) => self.payload(src, sc, false, "shell-payload"),
+                    (Some(src), _) => {
+                        self.payload(src, sc, false, "shell-payload");
+                    }
                     (None, Some(input)) if a.raw == "{xargs-input}" => {
                         for line in input.lines().filter(|l| !l.trim().is_empty()) {
                             self.payload(line, sc, false, "shell-payload");
@@ -1181,7 +1279,9 @@ impl Walker<'_> {
             // `bash script.sh`: runs a file; readable only if this command
             // wrote it.
             match inv.path(script).and_then(|p| sc.files.get(&p).cloned()) {
-                Some(src) => self.payload(&src, sc, false, "shell-payload"),
+                Some(src) => {
+                    self.payload(&src, sc, false, "shell-payload");
+                }
                 None if (script.text.is_none() || script.glob) && !sc.files.is_empty() => {
                     self.out.note("script-computed");
                 }
@@ -1231,7 +1331,9 @@ impl Walker<'_> {
         }
         let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
         match words {
-            Some(w) => self.payload(&w.join(" "), &mut remote, true, "shell-payload"),
+            Some(w) => {
+                self.payload(&w.join(" "), &mut remote, true, "shell-payload");
+            }
             None => self.out.note("shell-payload-computed"),
         }
     }
@@ -1721,7 +1823,14 @@ mod tests {
 
     fn run(src: &str, cwd: &str) -> Walk {
         let exists = |p: &str| !p.contains("missing");
-        walk(&parse::parse_program(src).unwrap(), Some(cwd), Some("/home/u"), &exists)
+        let enterable = |p: &str| exists(p) && !p.contains("unenterable");
+        walk(
+            &parse::parse_program(src).unwrap(),
+            Some(cwd),
+            Some("/home/u"),
+            &exists,
+            &enterable,
+        )
     }
 
     fn names(w: &Walk) -> Vec<String> {
@@ -1768,6 +1877,59 @@ mod tests {
         assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/missing/d"));
         let w = run("cd /a /b; touch x", "/s");
         assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+    }
+
+    #[test]
+    fn cd_to_a_path_that_cannot_be_entered_keeps_the_cwd() {
+        // bash fails it: not a directory, or one this process cannot enter.
+        for src in ["cd /unenterable; touch x", "pushd /unenterable; touch x"] {
+            let w = run(src, "/s");
+            assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"), "{src}");
+            assert!(w.unresolved.is_empty(), "{src}: {:?}", w.unresolved);
+        }
+        // In a chain, what is joined by && never runs: judged as if the cd
+        // had worked, and it leaves the cwd alone after the chain.
+        let w = run("cd /unenterable && touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/unenterable"));
+        let w = run("cd /unenterable && touch x; touch y", "/s");
+        assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/s"));
+        let w = run("X=1; cd /unenterable && X=2; touch \"$X\"; touch y", "/s");
+        assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/s"));
+        assert!(names(&w).contains(&"touch 1".to_string()), "{:?}", names(&w));
+        // What is joined by || runs, where the cd left the cwd.
+        let w = run("cd /unenterable || touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        let w = run("cd /unenterable && touch x || touch y", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/unenterable"));
+        assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/s"));
+        let w = run("cd /unenterable && touch x || cd /tmp && touch y", "/s");
+        assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/tmp"));
+        // Not the first in the chain either.
+        let w = run("cd /tmp && cd /unenterable; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/tmp"));
+        // Whatever it is the last command of has failed.
+        for src in [
+            "( cd /unenterable )",
+            "{ cd /unenterable && true; }",
+            "f() { cd /unenterable; }; f",
+            "eval 'cd /unenterable'",
+        ] {
+            let w = run(&format!("{src} && touch x"), "/s");
+            assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/unenterable"), "{src}");
+            let w = run(&format!("{src}; touch x"), "/s");
+            assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"), "{src}");
+            let w = run(&format!("{src} || touch x; touch y"), "/s");
+            assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"), "{src}");
+            assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/s"), "{src}");
+        }
+        // Unless something ran after it there: that decides the status.
+        let w = run("f() { cd /unenterable; echo a; }; f && touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        let w = run("eval 'cd /unenterable; echo a' && touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        // A directory this command made is enterable.
+        let w = run("mkdir -p /unenterable/d && cd /unenterable/d && touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/unenterable/d"));
     }
 
     #[test]

@@ -11,13 +11,19 @@ fn run_hook(command: &str) -> (i32, String) {
 }
 
 fn run_mode(command: &str, args: &[&str]) -> (i32, String) {
+    run_as("/", &[], command, args)
+}
+
+/// The binary as Claude Code runs it: from `cwd`, with `env` added.
+fn run_as(cwd: &str, env: &[(&str, &str)], command: &str, args: &[&str]) -> (i32, String) {
     let input = serde_json::json!({
         "tool_input": {"command": command},
-        "cwd": "/",
+        "cwd": cwd,
     })
     .to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_loom-guard"))
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -185,6 +191,75 @@ fn quoted_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
     assert_eq!(v["decision"], "deny", "{stdout}");
     assert_eq!(v["parse"], "understood", "{stdout}");
+}
+
+/// loom-guard#23: bash fails a `cd` to a path that is not a directory the
+/// process can enter, and keeps the cwd, so a write after `;` lands where the
+/// session started. The binary adopted the operand as the cwd whenever it
+/// existed and judged the write from `/dev/null`: allowed, in a primary
+/// checkout with `worktree-write-confinement` at deny.
+#[test]
+fn cd_to_a_path_that_cannot_be_entered_keeps_the_cwd() {
+    let fx = std::env::temp_dir().join(format!("loom-guard-cd-{}", std::process::id()));
+    let repo = fx.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".loom/worktrees/issue-1")).unwrap();
+    std::fs::write(repo.join("file"), "x").unwrap();
+    let cwd = repo.to_string_lossy().into_owned();
+    let env = [
+        ("LOOM_SWEEP_ID", "step-builder-1-1"),
+        ("LOOM_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT", "deny"),
+    ];
+    let verdict = |command: &str| {
+        let (code, stdout) = run_as(&cwd, &env, command, &["--verdict"]);
+        assert_eq!(code, 0, "{command}");
+        serde_json::from_str::<serde_json::Value>(&stdout).expect("verdict json")
+    };
+    // The cwd is the primary checkout: the write lands there.
+    for command in [
+        "cd /dev/null; echo hi > out.log",
+        "( cd /dev/null; echo hi > out.log )",
+        "{ cd /dev/null && true; }; echo x > out.txt",
+        "cd /dev/null && true; echo x > out.txt",
+        "cd /dev/null || echo x > out.txt",
+        "cd /dev/null && true || echo x > out.txt",
+        "{ cd /dev/null && true; } || echo x > out.txt",
+        "( cd /dev/null ) || echo x > out.txt",
+        "true && cd /dev/null; echo x > out.txt",
+        "pushd /dev/null; echo x > out.txt",
+        "f() { cd /dev/null; }; f || echo x > out.txt",
+        "eval 'cd /dev/null' || echo x > out.txt",
+        "cd file; echo x > out.txt",
+        format!("cd {cwd}/file; echo x > out.txt").as_str(),
+        format!("cd {cwd}; echo x > out.txt").as_str(),
+    ] {
+        let v = verdict(command);
+        assert_eq!(v["decision"], "deny", "{command}: {v}");
+        assert_eq!(v["rule"], "worktree-write-confinement", "{command}: {v}");
+        assert_eq!(v["parse"], "understood", "{command}: {v}");
+        let (code, stdout) = run_as(&cwd, &env, command, &[]);
+        assert_eq!(code, 0, "{command}");
+        assert!(stdout.contains("\"deny\""), "{command}: {stdout}");
+    }
+    // Nothing runs after a failed cd, whatever it is the last command of.
+    for command in [
+        "cd /dev/null && echo x > out.txt",
+        "( cd /dev/null && echo x > out.txt )",
+        "( cd /dev/null ) && echo x > out.txt",
+        "{ cd /dev/null && true; } && echo x > out.txt",
+        "f() { cd /dev/null; }; f && echo x > out.txt",
+        "eval 'cd /dev/null' && echo x > out.txt",
+    ] {
+        let v = verdict(command);
+        assert_eq!(v["decision"], "allow", "{command}: {v}");
+        assert!(v["matches"].as_array().is_none_or(Vec::is_empty), "{command}: {v}");
+        assert_eq!(v["parse"], "understood", "{command}: {v}");
+    }
+    // An operand that is missing is still unresolved.
+    let v = verdict("cd /nonexistent-xyz; echo hi > out.log");
+    assert_eq!(v["decision"], "allow", "{v}");
+    assert_eq!(v["parse"], "unresolved", "{v}");
+    std::fs::remove_dir_all(&fx).unwrap();
 }
 
 #[test]

@@ -29,12 +29,15 @@ every decoded command is unchanged.
   item.
 - 4,104 data rows from Loom, then this repo's own at the end: 28 with source
   `loom-guard#13` ([loom-guard#13](https://github.com/2AMLogic/loom-guard/issues/13)),
-  a here-document left open, which bash runs with a warning; and 20 with
+  a here-document left open, which bash runs with a warning; 20 with
   source `loom-guard#16`
   ([loom-guard#16](https://github.com/2AMLogic/loom-guard/issues/16)), a
   delimiter holding quoted whitespace or a quote, which bash reads as the
-  word after quote removal. They are not in Loom's file. The columns, the
-  `{{…}}` encoding and the status values are described in
+  word after quote removal; and 25 with source `loom-guard#23`
+  ([loom-guard#23](https://github.com/2AMLogic/loom-guard/issues/23)), a
+  `cd` to a path that exists but cannot be entered (`/dev/null`, a file),
+  which bash fails, keeping the cwd. They are not in Loom's file. The
+  columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a

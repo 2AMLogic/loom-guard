@@ -9,6 +9,24 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A `cd` to a path that exists but cannot be entered is no longer tracked as
+  a successful directory change
+  ([#23](https://github.com/2AMLogic/loom-guard/issues/23)). Bash fails such
+  a `cd` (`/dev/null`, a regular file, a directory the process may not
+  search) and keeps the cwd, so a relative write after it lands where the
+  session started. The guard adopted the operand as the cwd whenever it
+  existed and judged the write from there: `cd /dev/null; echo hi > out.log`
+  in a primary checkout was allowed, with `parse=understood`, while bash
+  wrote into the checkout. A `cd` operand is now adopted only if it is a
+  directory the process can enter, which the kernel is asked for the guard's
+  own credentials (the hook runs as the session's user). Any other path that
+  exists leaves the cwd unchanged; a missing one is still unresolved. In an
+  `&&`/`||` chain the operator is now kept, which the parser used to drop, and
+  whatever such a `cd` is the last command of has failed: the `cd` itself, a
+  brace group, a subshell, a function or an `eval`. What is joined to it by
+  `&&` never runs and is judged as if the `cd` had worked. What is joined by
+  `||` runs in the directory the session is still in, and so does what
+  follows the chain. 25 corpus rows.
 - A here-document delimiter holding quoted whitespace or a quote no longer
   hides the commands after it from judgment
   ([#16](https://github.com/2AMLogic/loom-guard/issues/16)). Bash takes the

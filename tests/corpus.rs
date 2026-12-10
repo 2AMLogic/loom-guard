@@ -53,6 +53,8 @@ fn outside() -> String {
 /// The fixture tree of `gc_build_fixture`, as a probe.
 struct Fixture {
     exists: HashSet<String>,
+    /// Paths that exist but are not directories.
+    files: HashSet<String>,
 }
 
 impl Fixture {
@@ -77,7 +79,12 @@ impl Fixture {
         ] {
             exists.insert(p);
         }
-        Fixture { exists }
+        let files = HashSet::from([
+            "/dev/null".to_owned(),
+            "/etc/hostname".to_owned(),
+            format!("{}/.loom/scripts/worktree.sh", repo()),
+        ]);
+        Fixture { exists, files }
     }
 }
 
@@ -150,6 +157,12 @@ impl RepoProbe for Fixture {
                     | "/var/log"
             )
             || path == HOME
+    }
+
+    /// What `exists` counts, minus the files: `/dev/null` on every host,
+    /// `/etc/hostname` on Linux, and the script.
+    fn enterable(&self, path: &str) -> bool {
+        self.exists(path) && !self.files.contains(path)
     }
 }
 
