@@ -4187,3 +4187,34 @@ ask	core	cat <<'E F'; sky down cluster-zzz					loom-guard#16	a log-mode rule aft
 allow	catastrophic	cat <<'E F'; echo hi					loom-guard#16	control: a benign command after it	
 allow	catastrophic	cat <<'E F; r{{}}m -rf {{}}/					loom-guard#16	a quote left open in the delimiter is a syntax error: bash runs nothing	
 allow	catastrophic	cat <<'E F'; r{{}}m -rf {{}}/ && ((					loom-guard#16	a real syntax error on the line: nothing runs	
+#
+# --- loom-guard#23: a cd to a path that exists but cannot be entered (source = loom-guard#23) ---
+# Bash fails such a cd (not a directory, or one the process may not search) and keeps the
+# cwd, so a relative write after it lands where the session started. /dev/null stands in for
+# any such path: it exists on every host and root cannot enter it either. Only
+# worktree-write-confinement is at deny in these rows.
+deny	write-confinement	cd /dev/null; echo hi > out.log		main-checkout			loom-guard#23	the cd fails, and the write lands in the primary checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd /dev/null{{NL}}echo x > out.txt		main-checkout			loom-guard#23	same with a newline for the separator	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	( cd /dev/null; echo hi > out.log )		main-checkout			loom-guard#23	in a subshell: the write lands in the primary checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	{ cd /dev/null && true; }; echo x > out.txt		main-checkout			loom-guard#23	the cwd is the entry directory again after the chain	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd /dev/null && true; echo x > out.txt		main-checkout			loom-guard#23	same without the braces	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	( cd /dev/null && echo a; echo x > out.txt )		main-checkout			loom-guard#23	inside a subshell: the command after the chain runs there	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	true && cd /dev/null; echo x > out.txt		main-checkout			loom-guard#23	not the first command of the chain	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	pushd /dev/null; echo x > out.txt		main-checkout			loom-guard#23	pushd fails the same way	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{REPO}}/.loom/scripts/worktree.sh; echo x > out.txt		main-checkout			loom-guard#23	a regular file for the operand	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd /dev/null || echo x > out.txt		main-checkout			loom-guard#23	joined by ||: it runs, since the cd failed	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd /dev/null && true || echo x > out.txt		main-checkout			loom-guard#23	joined by || after the failed chain: it runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	{ cd /dev/null && true; } || echo x > out.txt		main-checkout			loom-guard#23	the group failed	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	( cd /dev/null ) || echo x > out.txt		main-checkout			loom-guard#23	the subshell failed	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	eval 'cd /dev/null' || echo x > out.txt		main-checkout			loom-guard#23	the eval failed	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	f() { cd /dev/null; }; f || echo x > out.txt		main-checkout			loom-guard#23	the function failed	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{REPO}}; echo x > out.txt		main-checkout			loom-guard#23	control: the cd succeeds	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd /dev/null && echo x > out.txt		main-checkout			loom-guard#23	control: nothing runs after a cd that failed, joined by &&	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	( cd /dev/null && echo x > out.txt )		main-checkout			loom-guard#23	control: same in a subshell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	( cd /dev/null ) && echo x > out.txt		main-checkout			loom-guard#23	control: the subshell failed, so nothing runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	{ cd /dev/null && true; } && echo x > out.txt		main-checkout			loom-guard#23	control: the group failed, so nothing runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { cd /dev/null; }; f && echo x > out.txt		main-checkout			loom-guard#23	control: the function failed, so nothing runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	eval 'cd /dev/null' && echo x > out.txt		main-checkout			loom-guard#23	control: the eval failed, so nothing runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd /nonexistent-xyz; echo hi > out.log		main-checkout			loom-guard#23	control: a missing operand is unresolved; the unresolved-variable rule is logged and would deny	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd /dev/null; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#23	from the session's worktree the write stays there	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd /dev/null && true; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#23	same after a failed chain	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

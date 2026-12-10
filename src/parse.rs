@@ -24,9 +24,10 @@ pub enum Node {
     /// Runs in order in the current shell (lists, brace groups): a `cd` here
     /// changes the cwd of what follows.
     Seq(Vec<Node>),
-    /// `a && b || c`: the first runs; each later one may or may not. A `cd`
-    /// in a later one holds for the rest of the chain, and is uncertain after.
-    AndOr(Vec<Node>),
+    /// `a && b || c`: the first runs; each later one may or may not, and is
+    /// joined to what precedes it ([`Join`]). A `cd` in a later one holds
+    /// for the rest of the chain, and is uncertain after.
+    AndOr(Box<Node>, Vec<(Join, Node)>),
     /// Alternatives that may or may not run (`if`/`case` arms, loop bodies).
     /// What they change is uncertain afterwards.
     Cond(Vec<Node>),
@@ -55,6 +56,15 @@ pub enum Node {
         construct: &'static str,
         words: Vec<Word>,
     },
+}
+
+/// How a later command of an `&&`/`||` chain is joined to what precedes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Join {
+    /// `&&`: runs only if the chain has succeeded so far.
+    And,
+    /// `||`: runs only if the chain has failed so far.
+    Or,
 }
 
 /// One simple command.
@@ -197,13 +207,15 @@ fn and_or(a: &ast::AndOrList) -> Node {
     if a.additional.is_empty() {
         return pipeline(&a.first);
     }
-    let mut v = vec![pipeline(&a.first)];
-    for x in &a.additional {
-        match x {
-            ast::AndOr::And(p) | ast::AndOr::Or(p) => v.push(pipeline(p)),
-        }
-    }
-    Node::AndOr(v)
+    let v: Vec<(Join, Node)> = a
+        .additional
+        .iter()
+        .map(|x| match x {
+            ast::AndOr::And(p) => (Join::And, pipeline(p)),
+            ast::AndOr::Or(p) => (Join::Or, pipeline(p)),
+        })
+        .collect();
+    Node::AndOr(Box::new(pipeline(&a.first)), v)
 }
 
 fn pipeline(p: &ast::Pipeline) -> Node {

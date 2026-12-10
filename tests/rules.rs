@@ -46,6 +46,11 @@ impl RepoProbe for Probe {
         }
         !path.contains("missing")
     }
+
+    /// Every path that exists can be entered, but the ones named so.
+    fn enterable(&self, path: &str) -> bool {
+        self.exists(path) && !path.contains("unenterable")
+    }
 }
 
 /// Join fragments: `cat(&["rm -r", "f /"])`.
@@ -217,6 +222,63 @@ fn interpreter_heredoc_is_unresolved_not_denied() {
     assert_eq!(v.parse, ParseStatus::Unresolved);
     assert!(v.unresolved.contains(&"interpreter-payload"));
     assert!(v.matches.is_empty(), "cwd is ~/x, not the repo: {v:?}");
+}
+
+/// loom-guard#23: bash fails a `cd` to a path that is not a directory the
+/// process can enter, and keeps the cwd, so a relative write after it lands
+/// in the primary checkout.
+#[test]
+fn cd_to_a_path_that_cannot_be_entered_keeps_the_cwd() {
+    let cfg = Config::resolve(
+        |k| (k == "LOOM_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT").then(|| "deny".into()),
+        None,
+    );
+    let eval = |cmd: &str| {
+        let req = Request {
+            command: cmd.to_owned(),
+            cwd: Some(REPO.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        evaluate_with(&req, &cfg, &Probe)
+    };
+    // The cwd is the primary checkout: the write lands there.
+    for cmd in [
+        "cd /unenterable; echo x > out.txt",
+        "( cd /unenterable; echo x > out.txt )",
+        "{ cd /unenterable && true; }; echo x > out.txt",
+        "cd /unenterable && true; echo x > out.txt",
+        "cd /unenterable || echo x > out.txt",
+        "cd /unenterable && true || echo x > out.txt",
+        "{ cd /unenterable && true; } || echo x > out.txt",
+        "( cd /unenterable ) || echo x > out.txt",
+        "true && cd /unenterable; echo x > out.txt",
+        "pushd /unenterable; echo x > out.txt",
+        "f() { cd /unenterable; }; f || echo x > out.txt",
+        "eval 'cd /unenterable' || echo x > out.txt",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // Nothing runs after a failed cd, whatever it is the last command of.
+    for cmd in [
+        "cd /unenterable && echo x > out.txt",
+        "( cd /unenterable && echo x > out.txt )",
+        "( cd /unenterable ) && echo x > out.txt",
+        "f() { cd /unenterable; }; f && echo x > out.txt",
+        "eval 'cd /unenterable' && echo x > out.txt",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // An operand that is missing is still unresolved.
+    let v = eval("cd /missing; echo x > out.txt");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement-unresolved-var"));
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
 }
 
 #[test]
