@@ -221,6 +221,11 @@ impl Scope {
         }
     }
 
+    /// What bash's `$PWD` holds: the spelled cwd while it still holds.
+    fn pwd(&self) -> Option<String> {
+        self.cd_base().map(str::to_owned)
+    }
+
     fn set(&mut self, name: &str, value: Option<String>) {
         if self.readonly.contains(name) {
             return; // the assignment fails
@@ -1095,7 +1100,7 @@ impl Walker<'_> {
                 }
                 _ => {
                     if let Some(d) = sc.dirstack.pop() {
-                        sc.cwd = d;
+                        self.restore(sc, d);
                     }
                     // An empty stack is an error: the cwd stays.
                 }
@@ -1111,9 +1116,9 @@ impl Walker<'_> {
                 // `pushd` alone swaps the top two entries.
                 let top = sc.dirstack.pop();
                 if let Some(t) = top {
-                    let cur = sc.cwd.take();
+                    let cur = sc.pwd();
                     sc.dirstack.push(cur);
-                    sc.cwd = t;
+                    self.restore(sc, t);
                 }
                 return;
             }
@@ -1166,15 +1171,33 @@ impl Walker<'_> {
                 sc.dirstack.push(Some(target));
                 return;
             }
-            sc.dirstack.push(sc.cwd.clone());
+            sc.dirstack.push(sc.pwd());
         }
-        if let Some(c) = sc.cwd.clone() {
+        if let Some(c) = sc.pwd() {
             sc.vars.insert("OLDPWD".to_owned(), c);
         } else {
             sc.vars.remove("OLDPWD");
         }
-        // A directory that exists is entered by its physical path; one this
-        // walk only assumes (made earlier in the command) stays as spelled.
+        self.enter(sc, target);
+    }
+
+    /// Return to a remembered `$PWD` (`popd`, a bare `pushd` swap); `None` is
+    /// a directory the walk lost track of.
+    fn restore(&self, sc: &mut Scope, pwd: Option<String>) {
+        match pwd {
+            Some(t) => self.enter(sc, t),
+            None => {
+                sc.cwd = None;
+                sc.spelled = None;
+            }
+        }
+    }
+
+    /// Enter `target` as spelled: a directory that exists is entered by its
+    /// physical path (what the kernel resolves relative operands against),
+    /// while the spelling is kept for the `cd` builtin's own `..`. One this
+    /// walk only assumes (made earlier in the command) stays as spelled.
+    fn enter(&self, sc: &mut Scope, target: String) {
         if (self.enterable)(&target) {
             let phys = (self.physical)(&target);
             sc.spelled = (phys != target).then(|| (target, phys.clone()));

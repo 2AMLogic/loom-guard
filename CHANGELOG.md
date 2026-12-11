@@ -15,7 +15,8 @@ its GitHub Release notes, so a tag cannot be released without one.
   `FsProbe::repo_of` resolves the deepest existing ancestor of the target
   before looking for `.git`, and a `cd` into such a link tracks the physical
   directory for relative paths, while `cd ..` still pops the spelled path, as
-  bash's builtin does. A link to a path outside every
+  bash's builtin does; `OLDPWD`, `pushd` and `popd` remember that spelled
+  path too, so `cd -` / `popd` / a bare `pushd` restore it. A link to a path outside every
   checkout still allows. `rm-scope-outside-repo` and
   `cargo-clean-scope-outside-repo` compare an operand's spelling and where it
   lands against the (now physical) `RepoInfo::primary`, so an in-repo path no
