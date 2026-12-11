@@ -394,7 +394,6 @@ impl Walker<'_> {
                 }
                 if std::mem::replace(&mut self.missing_cd, outer_missing) {
                     // Whether the cd worked is not known after the chain.
-                    self.out.note("cd-target");
                     path.cwd = None;
                 }
                 sc.merge(vec![path]);
