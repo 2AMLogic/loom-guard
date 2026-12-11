@@ -427,7 +427,16 @@ impl Walker<'_> {
                     // Whether the cd worked is not known after the chain: the
                     // cwd stays the entry directory, and what follows is also
                     // judged from the target (see `Scope::maybe_cwd`).
-                    path.maybe_cwd = path.cwd.clone().zip(self.last_missing.take());
+                    // Only one such pair is carried: a second failed-cd chain
+                    // (nested, or after an earlier one) leaves the cwd unknown.
+                    let target = self.last_missing.take();
+                    match (path.maybe_cwd.is_some(), path.cwd.clone(), target) {
+                        (false, Some(entry), Some(t)) => path.maybe_cwd = Some((entry, t)),
+                        _ => {
+                            path.cwd = None;
+                            path.maybe_cwd = None;
+                        }
+                    }
                     // A function the chain defines directly after the cd is
                     // there to be called afterwards, if the cd did work.
                     for (join, c) in rest {
@@ -441,9 +450,9 @@ impl Walker<'_> {
                 }
                 let maybe = path.maybe_cwd.clone();
                 sc.merge(vec![path]);
-                if maybe.is_some() {
-                    sc.maybe_cwd = maybe;
-                }
+                // Not part of `Scope::merge`'s agreement: the chain's own
+                // outcome (a later `cd` inside it may have cleared it).
+                sc.maybe_cwd = maybe;
                 last
             }
             Node::Cond(arms) => {
@@ -1261,6 +1270,7 @@ impl Walker<'_> {
             None => {
                 sc.cwd = None;
                 sc.spelled = None;
+                sc.maybe_cwd = None;
             }
         }
     }
@@ -1270,6 +1280,8 @@ impl Walker<'_> {
     /// while the spelling is kept for the `cd` builtin's own `..`. One this
     /// walk only assumes (made earlier in the command) stays as spelled.
     fn enter(&self, sc: &mut Scope, target: String) {
+        // A definite cwd settles what a failed-cd chain left open.
+        sc.maybe_cwd = None;
         if (self.enterable)(&target) {
             let phys = (self.physical)(&target);
             sc.spelled = (phys != target).then(|| (target, phys.clone()));
