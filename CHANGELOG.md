@@ -16,7 +16,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   before looking for `.git`, and a `cd` into such a link tracks the physical
   directory for relative paths, while `cd ..` still pops the spelled path, as
   bash's builtin does. A link to a path outside every
-  checkout still allows.
+  checkout still allows. `rm-scope-outside-repo` and
+  `cargo-clean-scope-outside-repo` compare an operand's spelling and where it
+  lands against the (now physical) `RepoInfo::primary`, so an in-repo path no
+  longer fires when the session cwd is spelled through a link to the checkout.
 - A `cd` to a path that exists but cannot be entered is no longer tracked as
   a successful directory change
   ([#23](https://github.com/2AMLogic/loom-guard/issues/23)). Bash fails such

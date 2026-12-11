@@ -13,9 +13,11 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoInfo {
     /// Toplevel of the checkout containing the path (a worktree's own root
-    /// for a linked worktree).
+    /// for a linked worktree). A physical path (symlinks resolved), unlike
+    /// the operands a command spells: compare through `RepoProbe::physical`.
     pub toplevel: String,
-    /// Toplevel of the primary checkout (equal to `toplevel` there).
+    /// Toplevel of the primary checkout (equal to `toplevel` there). Physical,
+    /// like `toplevel`.
     pub primary: String,
     /// Whether `toplevel` is the primary checkout.
     pub is_primary: bool,
@@ -41,7 +43,9 @@ impl RepoInfo {
 
 /// Answers "which checkout is this path in?".
 pub trait RepoProbe {
-    /// `path` is absolute and lexically normalized; it need not exist.
+    /// `path` is absolute and lexically normalized; it need not exist. The
+    /// returned `toplevel` and `primary` are physical paths, whatever way
+    /// `path` is spelled.
     fn repo_of(&self, path: &str) -> Option<RepoInfo>;
 
     /// Whether `path` exists (used to tell `git checkout <path>` from

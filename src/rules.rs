@@ -712,11 +712,18 @@ fn rm(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 .as_ref()
                 .map(|s| s.primary.as_str())
                 .unwrap_or("/");
-            if !repo::is_within(&dir, s) {
+            if !within_root(&dir, s, ctx) {
                 h.add("rm-scope-outside-repo");
             }
         }
     }
+}
+
+/// Whether `path` lies in `root`, a `RepoInfo` path (physical). An operand is
+/// spelled however the command spells it, so it is in scope if either its
+/// spelling or where it lands is within `root`.
+fn within_root(path: &str, root: &str, ctx: &Ctx) -> bool {
+    repo::is_within(path, root) || repo::is_within(&ctx.probe.physical(path), root)
 }
 
 /// `dir` (or its contents when `glob`) is the session repo's primary
@@ -1419,7 +1426,7 @@ fn cargo_clean(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     let (Some(dir), Some(s)) = (dir, &ctx.session) else {
         return;
     };
-    if !repo::is_within(&dir, &s.primary) {
+    if !within_root(&dir, &s.primary, ctx) {
         h.add("cargo-clean-scope-outside-repo");
     }
 }

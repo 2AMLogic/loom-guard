@@ -369,6 +369,8 @@ fn run(row: &Row, command: String, probe: &Fixture) -> Verdict {
         "worktree" => wt(),
         "peer-worktree" => peer(),
         "outside" => outside(),
+        // The session cwd spelled through a link to the primary checkout.
+        "link-to-repo" => format!("{}/link-to-repo", outside()),
         _ => plain(),
     };
     let home = env.get("HOME").cloned().unwrap_or_else(|| HOME.to_owned());
