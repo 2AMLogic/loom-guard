@@ -296,7 +296,24 @@ pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
         hits.add("catastrophic:fork-bomb");
     }
     for inv in &walk.invocations {
-        check(inv, ctx, &mut hits);
+        if inv.speculative {
+            // Judged from a cwd the walk only suspects: it may log, but an
+            // enforced (catastrophic) verdict needs a cwd the walk knows.
+            let mut spec = Hits::default();
+            check(inv, ctx, &mut spec);
+            for h in spec.list {
+                if rule(h.rule).is_some_and(|r| r.tier == Tier::Catastrophic) {
+                    hits.unresolved("cwd-ambiguous");
+                } else {
+                    hits.add(h.rule);
+                }
+            }
+            for c in spec.classes {
+                hits.unresolved(c);
+            }
+        } else {
+            check(inv, ctx, &mut hits);
+        }
     }
     for c in hits.classes.drain(..) {
         walk.note(c);

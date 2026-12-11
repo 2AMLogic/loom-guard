@@ -123,6 +123,9 @@ pub struct Invocation {
     pub runtime_args: bool,
     /// Text `xargs` reads its arguments from, when known.
     pub xargs_input: Option<String>,
+    /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
+    /// a directory the walk only suspects, so it may log but never enforce.
+    pub speculative: bool,
 }
 
 impl Invocation {
@@ -137,6 +140,7 @@ impl Invocation {
             piped_from: None,
             runtime_args: false,
             xargs_input: None,
+            speculative: false,
         }
     }
 
@@ -231,6 +235,15 @@ impl Scope {
         self.cd_base().map(str::to_owned)
     }
 
+    /// `pwd`, unless the cwd is one of two candidates after a failed-cd chain:
+    /// what `cd -` / `popd` would return to is then unknown too.
+    fn definite_pwd(&self) -> Option<String> {
+        match (&self.maybe_cwd, &self.cwd) {
+            (Some((entry, _)), Some(c)) if entry == c => None,
+            _ => self.pwd(),
+        }
+    }
+
     fn set(&mut self, name: &str, value: Option<String>) {
         if self.readonly.contains(name) {
             return; // the assignment fails
@@ -245,8 +258,13 @@ impl Scope {
     /// agrees on, forget the rest.
     fn merge(&mut self, outcomes: Vec<Scope>) {
         for o in outcomes {
-            if o.cwd != self.cwd {
+            if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
+                // A cwd that is one of two candidates in some outcome and
+                // definite in another is unknown.
                 self.cwd = None;
+            }
+            if o.maybe_cwd != self.maybe_cwd || self.cwd.is_none() {
+                self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
             if o.dirstack != self.dirstack {
@@ -448,11 +466,10 @@ impl Walker<'_> {
                         }
                     }
                 }
-                let maybe = path.maybe_cwd.clone();
+                // The chain's own outcome stands (a later `cd` inside it may
+                // have cleared it): let `merge` see it as agreed.
+                sc.maybe_cwd = path.maybe_cwd.clone();
                 sc.merge(vec![path]);
-                // Not part of `Scope::merge`'s agreement: the chain's own
-                // outcome (a later `cd` inside it may have cleared it).
-                sc.maybe_cwd = maybe;
                 last
             }
             Node::Cond(arms) => {
@@ -813,7 +830,11 @@ impl Walker<'_> {
             other.maybe_cwd = None;
             other.cwd = Some(target);
             other.spelled = None;
+            let start = self.out.invocations.len();
             self.simple_at(s, &mut other, piped.clone(), from.clone());
+            for inv in &mut self.out.invocations[start..] {
+                inv.speculative = true;
+            }
         }
         self.simple_at(s, sc, piped, from)
     }
@@ -1189,7 +1210,7 @@ impl Walker<'_> {
                 // `pushd` alone swaps the top two entries.
                 let top = sc.dirstack.pop();
                 if let Some(t) = top {
-                    let cur = sc.pwd();
+                    let cur = sc.definite_pwd();
                     sc.dirstack.push(cur);
                     self.restore(sc, t);
                 }
@@ -1252,9 +1273,9 @@ impl Walker<'_> {
                 sc.dirstack.push(Some(target));
                 return;
             }
-            sc.dirstack.push(sc.pwd());
+            sc.dirstack.push(sc.definite_pwd());
         }
-        if let Some(c) = sc.pwd() {
+        if let Some(c) = sc.definite_pwd() {
             sc.vars.insert("OLDPWD".to_owned(), c);
         } else {
             sc.vars.remove("OLDPWD");
