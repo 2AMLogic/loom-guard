@@ -9,6 +9,23 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- An ANSI-C (`$'…'`) or locale (`$"…"`) quoted here-document delimiter no
+  longer hides commands after a closed document from judgment, nor closes the
+  body at a `$`-prefixed line bash treats as prose
+  ([#18](https://github.com/2AMLogic/loom-guard/issues/18)). Bash applies
+  ANSI-C quoting to `$'…'` (and drops `$` on `$"…"`) in a here-document
+  delimiter, so `cat <<$'E F'` wants `E F`, not `$E F`. `brush-parser` 0.5.0
+  `unquote_str` leaves the leading `$` and does not decode ANSI-C escapes, so
+  a closed document hid every command after `E F` as body prose with
+  `parse=failed`, while a body line `$E F` closed the document prematurely.
+  The scanner now reads `$'…'` (with bash's ANSI-C escapes) and `$"…"` in
+  here-document delimiters (as well as `$'…'` and `${…}` in surrounding code),
+  and `parse::parse_program` normalizes those delimiter pieces to single-quoted
+  equivalents that `brush-parser` unquotes to bash's delimiter (with a
+  synthetic unmatchable marker when the decoded delimiter holds a newline or
+  non-UTF-8 bytes). Closed documents parse with `parse=understood`, mirror
+  `$E F` lines stay body prose, open documents stay judged, and unterminated
+  ANSI-C quotes remain syntax errors. 20 corpus rows.
 - A write through a symlink to a directory below the primary checkout's root
   is now judged by where it lands
   ([#24](https://github.com/2AMLogic/loom-guard/issues/24)).

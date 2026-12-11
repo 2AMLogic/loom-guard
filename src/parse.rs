@@ -164,6 +164,7 @@ fn options() -> ParserOptions {
 
 /// Parse a whole program. `Err` carries the parser's message.
 pub fn parse_program(src: &str) -> Result<Node, String> {
+    let src = crate::normalize_heredoc_delimiters(src);
     let opts = options();
     let mut p = brush_parser::Parser::new(std::io::Cursor::new(src.as_bytes()), &opts);
     let prog = p.parse_program().map_err(|e| e.to_string())?;
