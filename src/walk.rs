@@ -123,6 +123,9 @@ pub struct Invocation {
     pub runtime_args: bool,
     /// Text `xargs` reads its arguments from, when known.
     pub xargs_input: Option<String>,
+    /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
+    /// a directory the walk only suspects, so it may log but never enforce.
+    pub speculative: bool,
 }
 
 impl Invocation {
@@ -137,6 +140,7 @@ impl Invocation {
             piped_from: None,
             runtime_args: false,
             xargs_input: None,
+            speculative: false,
         }
     }
 
@@ -210,6 +214,11 @@ struct Scope {
     funcs: HashMap<String, Vec<Rc<Node>>>,
     /// Files this command wrote with known content (`cat > x.sh <<EOF`).
     files: HashMap<String, String>,
+    /// After a chain whose `cd` has a missing target: `(entry, target)`. The
+    /// cwd is still `entry`, but if something the walk cannot see created
+    /// `target` the chain moved there, so later commands are judged from both.
+    /// Counts only while `cwd` still equals `entry`.
+    maybe_cwd: Option<(String, String)>,
 }
 
 impl Scope {
@@ -226,6 +235,15 @@ impl Scope {
         self.cd_base().map(str::to_owned)
     }
 
+    /// `pwd`, unless the cwd is one of two candidates after a failed-cd chain:
+    /// what `cd -` / `popd` would return to is then unknown too.
+    fn definite_pwd(&self) -> Option<String> {
+        match (&self.maybe_cwd, &self.cwd) {
+            (Some((entry, _)), Some(c)) if entry == c => None,
+            _ => self.pwd(),
+        }
+    }
+
     fn set(&mut self, name: &str, value: Option<String>) {
         if self.readonly.contains(name) {
             return; // the assignment fails
@@ -240,8 +258,13 @@ impl Scope {
     /// agrees on, forget the rest.
     fn merge(&mut self, outcomes: Vec<Scope>) {
         for o in outcomes {
-            if o.cwd != self.cwd {
+            if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
+                // A cwd that is one of two candidates in some outcome and
+                // definite in another is unknown.
                 self.cwd = None;
+            }
+            if o.maybe_cwd != self.maybe_cwd || self.cwd.is_none() {
+                self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
             if o.dirstack != self.dirstack {
@@ -294,6 +317,7 @@ pub fn walk(
         cd_chained: false,
         failed_cd: None,
         missing_cd: false,
+        last_missing: None,
     };
     w.node(root, &mut scope, None);
     w.out
@@ -318,6 +342,8 @@ struct Walker<'a> {
     failed_cd: Option<String>,
     /// A `cd` in the chain being walked has a target that does not exist.
     missing_cd: bool,
+    /// The target of the most recent such `cd`.
+    last_missing: Option<String>,
 }
 
 /// Shells whose `-c` string or stdin is shell code the guard can read.
@@ -416,9 +442,33 @@ impl Walker<'_> {
                     as_if = Self::as_if(&path, last.clone());
                 }
                 if std::mem::replace(&mut self.missing_cd, outer_missing) {
-                    // Whether the cd worked is not known after the chain.
-                    path.cwd = None;
+                    // Whether the cd worked is not known after the chain: the
+                    // cwd stays the entry directory, and what follows is also
+                    // judged from the target (see `Scope::maybe_cwd`).
+                    // Only one such pair is carried: a second failed-cd chain
+                    // (nested, or after an earlier one) leaves the cwd unknown.
+                    let target = self.last_missing.take();
+                    match (path.maybe_cwd.is_some(), path.cwd.clone(), target) {
+                        (false, Some(entry), Some(t)) => path.maybe_cwd = Some((entry, t)),
+                        _ => {
+                            path.cwd = None;
+                            path.maybe_cwd = None;
+                        }
+                    }
+                    // A function the chain defines directly after the cd is
+                    // there to be called afterwards, if the cd did work.
+                    for (join, c) in rest {
+                        if let (Join::And, Node::Function(name, body)) = (join, c) {
+                            path.funcs
+                                .entry(name.clone())
+                                .or_default()
+                                .push(Rc::new((**body).clone()));
+                        }
+                    }
                 }
+                // The chain's own outcome stands (a later `cd` inside it may
+                // have cleared it): let `merge` see it as agreed.
+                sc.maybe_cwd = path.maybe_cwd.clone();
                 sc.merge(vec![path]);
                 last
             }
@@ -762,6 +812,34 @@ impl Walker<'_> {
     /// else unknown) with its command name, and the target of a `cd` that
     /// cannot be entered when the command's status is its failure.
     fn simple(
+        &mut self,
+        s: &Simple,
+        sc: &mut Scope,
+        piped: Option<Stdin>,
+        from: Option<String>,
+    ) -> (Feed, Option<String>) {
+        // After a failed-cd chain the cwd may be either of two directories:
+        // judge the command from the other one too, on a scope that is
+        // dropped afterwards.
+        let alt = match (&sc.maybe_cwd, &sc.cwd) {
+            (Some((entry, target)), Some(c)) if entry == c => Some(target.clone()),
+            _ => None,
+        };
+        if let Some(target) = alt {
+            let mut other = sc.clone();
+            other.maybe_cwd = None;
+            other.cwd = Some(target);
+            other.spelled = None;
+            let start = self.out.invocations.len();
+            self.simple_at(s, &mut other, piped.clone(), from.clone());
+            for inv in &mut self.out.invocations[start..] {
+                inv.speculative = true;
+            }
+        }
+        self.simple_at(s, sc, piped, from)
+    }
+
+    fn simple_at(
         &mut self,
         s: &Simple,
         sc: &mut Scope,
@@ -1132,7 +1210,7 @@ impl Walker<'_> {
                 // `pushd` alone swaps the top two entries.
                 let top = sc.dirstack.pop();
                 if let Some(t) = top {
-                    let cur = sc.pwd();
+                    let cur = sc.definite_pwd();
                     sc.dirstack.push(cur);
                     self.restore(sc, t);
                 }
@@ -1185,6 +1263,7 @@ impl Walker<'_> {
             // session still is, and so does what follows the chain, unless
             // something this walk cannot see created the target: the chain
             // leaves the cwd unknown.
+            self.last_missing = Some(target.clone());
             self.failed_cd = Some(target);
             self.missing_cd = true;
             return;
@@ -1194,9 +1273,9 @@ impl Walker<'_> {
                 sc.dirstack.push(Some(target));
                 return;
             }
-            sc.dirstack.push(sc.pwd());
+            sc.dirstack.push(sc.definite_pwd());
         }
-        if let Some(c) = sc.pwd() {
+        if let Some(c) = sc.definite_pwd() {
             sc.vars.insert("OLDPWD".to_owned(), c);
         } else {
             sc.vars.remove("OLDPWD");
@@ -1212,6 +1291,7 @@ impl Walker<'_> {
             None => {
                 sc.cwd = None;
                 sc.spelled = None;
+                sc.maybe_cwd = None;
             }
         }
     }
@@ -1221,6 +1301,8 @@ impl Walker<'_> {
     /// while the spelling is kept for the `cd` builtin's own `..`. One this
     /// walk only assumes (made earlier in the command) stays as spelled.
     fn enter(&self, sc: &mut Scope, target: String) {
+        // A definite cwd settles what a failed-cd chain left open.
+        sc.maybe_cwd = None;
         if (self.enterable)(&target) {
             let phys = (self.physical)(&target);
             sc.spelled = (phys != target).then(|| (target, phys.clone()));
@@ -2019,13 +2101,21 @@ mod tests {
         let w = run("cd /missing && touch x || touch y", "/s");
         assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/missing"));
         assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/s"));
-        // After the chain, whether the cd worked is not known.
+        // After the chain, whether the cd worked is not known: the command is
+        // judged from the entry directory and from the target.
         for src in [
             "cd /missing && true; touch x",
             "{ cd /missing && true; }; touch x",
         ] {
             let w = run(src, "/s");
-            assert_eq!(cwd_of(&w, "touch x"), None, "{src}");
+            let mut cwds: Vec<_> = w
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("touch"))
+                .map(|i| i.cwd.clone())
+                .collect();
+            cwds.sort();
+            assert_eq!(cwds, [Some("/missing".to_owned()), Some("/s".to_owned())], "{src}");
         }
         // A chain with no missing target is unchanged.
         let w = run("cd /a && true; touch x", "/s");
