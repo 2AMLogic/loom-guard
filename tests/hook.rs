@@ -266,10 +266,12 @@ fn non_ascii_unicode_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
         assert_eq!(code, 0, "{cmd:?}");
         let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
         assert_eq!(v["decision"], "deny", "{cmd:?}: {stdout}");
+        assert_eq!(v["parse"], "unresolved", "{cmd:?}: {stdout}");
         assert!(
             v["unresolved"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|x| x == "heredoc-locale-delim")),
+                .is_some_and(|a| a.iter().any(|x| x == "heredoc-locale-delim")
+                    && !a.iter().any(|x| x == "parse-error")),
             "{cmd:?}: {stdout}"
         );
     }
@@ -282,6 +284,13 @@ fn non_ascii_unicode_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
     assert_eq!(v["decision"], "allow", "{stdout}");
     assert_eq!(v["parse"], "failed", "{stdout}");
+    assert!(
+        v["unresolved"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == "heredoc-locale-delim")
+                && a.iter().any(|x| x == "parse-error")),
+        "{stdout}"
+    );
 }
 
 /// loom-guard#23: bash fails a `cd` to a path that is not a directory the

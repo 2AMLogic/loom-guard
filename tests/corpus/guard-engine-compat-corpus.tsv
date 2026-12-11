@@ -4303,9 +4303,9 @@ allow	catastrophic	cat <<$'a\'b; r{{}}m -rf {{}}/					loom-guard#18	unterminated
 #
 # --- loom-guard#34: locale-dependent non-ASCII \u/\U here-document delimiters (source = loom-guard#34) ---
 # Bash decodes non-ASCII \u/\U inside $'...' to UTF-8 in a UTF-8 locale and to literal uppercased
-# \uXXXX/\UXXXXXXXX in C/POSIX locales. Both candidate terminators are judged, with parse=failed
-# and heredoc-locale-delim recorded so catastrophic commands cannot hide in either locale while
-# non-catastrophic rules log and allow.
+# \uXXXX/\UXXXXXXXX in C/POSIX locales. Both candidate terminators are judged, with parse=unresolved
+# and heredoc-locale-delim recorded (parse=failed when no candidate parses cleanly) so catastrophic
+# commands cannot hide in either locale while non-catastrophic rules log and allow.
 deny	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}r{{}}m -rf {{}}/					loom-guard#34	C-locale terminator closes doc and catastrophic command is denied	
 deny	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}é{{NL}}r{{}}m -rf {{}}/					loom-guard#34	UTF-8 terminator closes doc and catastrophic command is denied	
 ask	core	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}sky down cluster-zzz					loom-guard#34	C-locale terminator with log-mode rule	
