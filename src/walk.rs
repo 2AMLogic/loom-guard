@@ -196,6 +196,11 @@ impl Walk {
 #[derive(Debug, Clone, Default)]
 struct Scope {
     cwd: Option<String>,
+    /// How the last `cd` spelled the cwd, with the physical path it resolved
+    /// to: bash pops `cd ..` from the spelled path, while `cwd` (what the
+    /// kernel resolves a relative path against) is physical. Counts only
+    /// while `cwd` still equals that physical path.
+    spelled: Option<(String, String)>,
     /// Variables with known values. Absent means unset or unknown.
     vars: HashMap<String, String>,
     readonly: HashSet<String>,
@@ -208,6 +213,19 @@ struct Scope {
 }
 
 impl Scope {
+    /// Where a `cd` operand is joined: the spelled cwd while it still holds.
+    fn cd_base(&self) -> Option<&str> {
+        match (&self.spelled, &self.cwd) {
+            (Some((spelled, phys)), Some(c)) if phys == c => Some(spelled),
+            _ => self.cwd.as_deref(),
+        }
+    }
+
+    /// What bash's `$PWD` holds: the spelled cwd while it still holds.
+    fn pwd(&self) -> Option<String> {
+        self.cd_base().map(str::to_owned)
+    }
+
     fn set(&mut self, name: &str, value: Option<String>) {
         if self.readonly.contains(name) {
             return; // the assignment fails
@@ -248,13 +266,16 @@ impl Scope {
 /// Walk a parsed program from `cwd` (absolute) with `home`. `exists` tells
 /// whether a path exists (a `cd` to a missing directory fails), and
 /// `enterable` whether it is a directory the process can enter (a `cd` to
-/// any other path that exists fails too).
+/// any other path that exists fails too). `physical` resolves the symlinks
+/// in a directory a `cd` enters, for resolving relative paths as the kernel
+/// does. The `cd` builtin itself is logical: `cd ..` pops the spelled path.
 pub fn walk(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
+    physical: &dyn Fn(&str) -> String,
 ) -> Walk {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
@@ -268,6 +289,7 @@ pub fn walk(
         depth: 0,
         exists,
         enterable,
+        physical,
         created: HashSet::new(),
         cd_chained: false,
         failed_cd: None,
@@ -282,6 +304,7 @@ struct Walker<'a> {
     depth: usize,
     exists: &'a dyn Fn(&str) -> bool,
     enterable: &'a dyn Fn(&str) -> bool,
+    physical: &'a dyn Fn(&str) -> String,
     /// Directories this command creates before using them (`mkdir -p x &&
     /// cd x`).
     created: HashSet<String>,
@@ -1093,7 +1116,7 @@ impl Walker<'_> {
                 }
                 _ => {
                     if let Some(d) = sc.dirstack.pop() {
-                        sc.cwd = d;
+                        self.restore(sc, d);
                     }
                     // An empty stack is an error: the cwd stays.
                 }
@@ -1109,9 +1132,9 @@ impl Walker<'_> {
                 // `pushd` alone swaps the top two entries.
                 let top = sc.dirstack.pop();
                 if let Some(t) = top {
-                    let cur = sc.cwd.take();
+                    let cur = sc.pwd();
                     sc.dirstack.push(cur);
-                    sc.cwd = t;
+                    self.restore(sc, t);
                 }
                 return;
             }
@@ -1127,7 +1150,10 @@ impl Walker<'_> {
                 return;
             }
             Some(a) => {
-                let p = self.abs(a, sc);
+                let p = match a.as_str() {
+                    Some(t) if !t.starts_with('/') => sc.cd_base().map(|c| repo::join(c, t)),
+                    _ => self.abs(a, sc),
+                };
                 if p.is_none() {
                     self.out.note("cd-target");
                     sc.cwd = None;
@@ -1168,14 +1194,41 @@ impl Walker<'_> {
                 sc.dirstack.push(Some(target));
                 return;
             }
-            sc.dirstack.push(sc.cwd.clone());
+            sc.dirstack.push(sc.pwd());
         }
-        if let Some(c) = sc.cwd.clone() {
+        if let Some(c) = sc.pwd() {
             sc.vars.insert("OLDPWD".to_owned(), c);
         } else {
             sc.vars.remove("OLDPWD");
         }
-        sc.cwd = Some(target);
+        self.enter(sc, target);
+    }
+
+    /// Return to a remembered `$PWD` (`popd`, a bare `pushd` swap); `None` is
+    /// a directory the walk lost track of.
+    fn restore(&self, sc: &mut Scope, pwd: Option<String>) {
+        match pwd {
+            Some(t) => self.enter(sc, t),
+            None => {
+                sc.cwd = None;
+                sc.spelled = None;
+            }
+        }
+    }
+
+    /// Enter `target` as spelled: a directory that exists is entered by its
+    /// physical path (what the kernel resolves relative operands against),
+    /// while the spelling is kept for the `cd` builtin's own `..`. One this
+    /// walk only assumes (made earlier in the command) stays as spelled.
+    fn enter(&self, sc: &mut Scope, target: String) {
+        if (self.enterable)(&target) {
+            let phys = (self.physical)(&target);
+            sc.spelled = (phys != target).then(|| (target, phys.clone()));
+            sc.cwd = Some(phys);
+        } else {
+            sc.spelled = None;
+            sc.cwd = Some(target);
+        }
     }
 
     /// `read`, `mapfile`, `getopts`, `printf -v`: they assign variables from
@@ -1853,6 +1906,7 @@ mod tests {
             Some("/home/u"),
             &exists,
             &enterable,
+            &|p: &str| p.to_owned(),
         )
     }
 

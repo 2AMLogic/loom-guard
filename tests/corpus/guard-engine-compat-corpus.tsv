@@ -4219,6 +4219,36 @@ allow	write-confinement	cd /nonexistent-xyz; echo hi > out.log		main-checkout			
 allow	write-confinement	cd /dev/null; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#23	from the session's worktree the write stays there	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	cd /dev/null && true; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#23	same after a failed chain	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 #
+# --- loom-guard#24: a write through a symlink to a directory below the primary checkout (source = loom-guard#24) ---
+# $OUT/link-to-sub is a symlink to $REPO/sub. The write lands in the primary checkout, so it
+# gets the verdict the physical spelling gets. Only worktree-write-confinement is at deny here.
+deny	write-confinement	echo x > {{OUT}}/link-to-sub/out.txt		main-checkout			loom-guard#24	redirect through a link to a directory below the root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cp /etc/hostname {{OUT}}/link-to-sub/out.txt		main-checkout			loom-guard#24	cp through the same link	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{OUT}}/link-to-sub && echo x > ../out.txt		main-checkout			loom-guard#24	bash resolves .. from where the link points: the primary root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{OUT}}/link-to-sub && echo x > out.txt		main-checkout			loom-guard#24	relative write after the cd	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	echo x > {{REPO}}/sub/out.txt		main-checkout			loom-guard#24	control: the physical spelling	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	echo x > {{OUT}}/link-to-repo/out.txt		main-checkout			loom-guard#24	control: a link to the root itself	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{OUT}}/link-to-repo && echo x > out.txt		main-checkout			loom-guard#24	control: cd into a link to the root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	echo x > {{OUT}}/link-to-out/out.txt		main-checkout			loom-guard#24	control: a link to a path outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd {{OUT}}/link-to-out && echo x > ../out.txt		main-checkout			loom-guard#24	control: a cd into a link to a path outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo/		main-checkout			loom-guard#24	control: the trailing slash empties the real root through a link
+deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo/.git		main-checkout			loom-guard#24	a link to the root: its .git is the primary checkout's
+deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo		main-checkout			loom-guard#24	a link to the root, bare: kept as on main (denied)
+deny	catastrophic	r{{}}m -rf {{REPO}}/.git		main-checkout			loom-guard#24	control: the physical spelling of the .git
+deny	catastrophic	cd {{OUT}}/link-to-sub && r{{}}m -rf ../.git		main-checkout			loom-guard#24	the kernel resolves a .. inside an operand from the physical cwd: the primary root's .git
+allow	catastrophic	cd {{OUT}}/link-to-sub && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	the cd builtin is logical: .. pops the spelled link, so this is $OUT/.git, not the primary's
+allow	write-confinement	cd {{OUT}}/link-to-sub && cd .. && echo x > out.txt		main-checkout			loom-guard#24	same for a write: out.txt lands beside the link, outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	cargo-clean-scope	cargo clean --target-dir {{OUT}}/link-to-repo/target		link-to-repo			loom-guard#24	a cwd spelled through a link to the primary: an in-repo target-dir is in scope	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
+allow	cargo-clean-scope	cargo clean --target-dir {{REPO}}/target		link-to-repo			loom-guard#24	the physical spelling of the same target-dir from a link cwd	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
+allow	cargo-clean-scope	cargo clean --target-dir target		link-to-repo			loom-guard#24	a relative target-dir resolves under the link cwd, inside the repo	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
+deny	cargo-clean-scope	cargo clean --target-dir {{OUT}}/d/target		link-to-repo			loom-guard#24	control: a target-dir outside the repo still fires from a link cwd	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
+deny	cargo-clean-scope	cargo clean --target-dir {{OUT}}/link-to-out/target		link-to-repo			loom-guard#24	control: a link to a directory outside every checkout is out of scope	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
+allow	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	cd - restores the spelled $PWD: .. pops the link again, so this is $OUT/.git
+allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && popd && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	popd restores the spelled $PWD
+allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && pushd && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	a bare pushd swap restores the spelled $PWD
+deny	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && r{{}}m -rf ../.git		main-checkout			loom-guard#24	control: an operand's .. is still resolved physically after cd -
+allow	write-confinement	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && echo x > out.txt		main-checkout			loom-guard#24	the write mirror of cd -: out.txt lands beside the link, outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+#
 # --- loom-guard#25: a relative write after a cd that fails in a chain, or with HOME=/OLDPWD= on it (source = loom-guard#25) ---
 # A missing cd operand fails in bash: what is joined by || runs in the entry directory, and so does
 # what follows the chain. A NAME=value before cd applies to that cd. Only worktree-write-confinement is at deny.

@@ -13,9 +13,11 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoInfo {
     /// Toplevel of the checkout containing the path (a worktree's own root
-    /// for a linked worktree).
+    /// for a linked worktree). A physical path (symlinks resolved), unlike
+    /// the operands a command spells: compare through `RepoProbe::physical`.
     pub toplevel: String,
-    /// Toplevel of the primary checkout (equal to `toplevel` there).
+    /// Toplevel of the primary checkout (equal to `toplevel` there). Physical,
+    /// like `toplevel`.
     pub primary: String,
     /// Whether `toplevel` is the primary checkout.
     pub is_primary: bool,
@@ -41,13 +43,23 @@ impl RepoInfo {
 
 /// Answers "which checkout is this path in?".
 pub trait RepoProbe {
-    /// `path` is absolute and lexically normalized; it need not exist.
+    /// `path` is absolute and lexically normalized; it need not exist. The
+    /// returned `toplevel` and `primary` are physical paths, whatever way
+    /// `path` is spelled.
     fn repo_of(&self, path: &str) -> Option<RepoInfo>;
 
     /// Whether `path` exists (used to tell `git checkout <path>` from
     /// `git checkout <branch>`).
     fn exists(&self, path: &str) -> bool {
         Path::new(path).exists()
+    }
+
+    /// `path` with the symlinks in its deepest existing ancestor resolved, as
+    /// the kernel would resolve it when the command runs. Whatever follows
+    /// that ancestor (a file about to be created) is kept as spelled. A path
+    /// nothing of which can be resolved comes back unchanged: never a guess.
+    fn physical(&self, path: &str) -> String {
+        path.to_owned()
     }
 
     /// Whether `path` is a directory the process can enter: a `cd` to it
@@ -65,8 +77,35 @@ pub trait RepoProbe {
 pub struct FsProbe;
 
 impl RepoProbe for FsProbe {
+    fn physical(&self, path: &str) -> String {
+        // One `realpath` for an existing path; a write target that does not
+        // exist yet costs one more per missing component.
+        let mut tail: Vec<&str> = Vec::new();
+        let mut cur = path;
+        loop {
+            if let Ok(real) = fs::canonicalize(cur) {
+                let mut out = real.to_string_lossy().into_owned();
+                for seg in tail.iter().rev() {
+                    if !out.ends_with('/') {
+                        out.push('/');
+                    }
+                    out.push_str(seg);
+                }
+                return out;
+            }
+            match cur.rsplit_once('/') {
+                Some((head, seg)) if !seg.is_empty() => {
+                    tail.push(seg);
+                    cur = if head.is_empty() { "/" } else { head };
+                }
+                _ => return path.to_owned(),
+            }
+        }
+    }
+
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {
-        let mut cur = Path::new(path);
+        let physical = self.physical(path);
+        let mut cur = Path::new(&physical);
         loop {
             let dotgit = cur.join(".git");
             if let Ok(meta) = fs::symlink_metadata(&dotgit) {
