@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2026-12-10
+
+- **Issue #23** (closed): A ;-joined cd to a path that exists but cannot be entered is tracked as a successful directory change (cd /dev/null; echo hi > out.log is allowed; bash writes the session's directory)
+- **PR #26**: fix: keep the cwd when a cd cannot enter its target
+
 ### 2026-12-08
 
 - **PR #21**: docs(readme): add 2AM Logic Rig sibling table
