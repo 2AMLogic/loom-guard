@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-11
 
+- **PR #36**: fix: judge both locales for non-ASCII \u/\U heredoc delimiters
+- **Issue #34** (closed): Locale-dependent $'\uXXXX' here-document delimiter: bash keeps the literal escape in a non-UTF-8 locale, so a closed document still hides commands
 - **PR #33**: fix: decode ANSI-C and locale quotes in here-document delimiters
 - **Issue #18** (closed): ANSI-C quoted here-document delimiter ($'E F') hides the commands after a closed document
 - **Issue #30** (closed): A relative write after a failed-cd chain is unjudged: track corpus row 3089's lost fire
