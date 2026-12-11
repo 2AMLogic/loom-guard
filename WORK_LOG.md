@@ -12,6 +12,10 @@ _None yet._
 
 ### 2026-12-11
 
+- **Issue #38** (closed): Nested ambiguous here-document candidates multiply per nesting level: a crafted 8-level command costs 8.5 ms, over the 5 ms p99 budget
+- **Issue #37** (closed): Either here-document candidate is gated on a locale variable appearing in the text, not on a locale change between the documents, so the catastrophic tier can deny a reading no locale produces
+- **Issue #39** (closed): Locale-dependent heredoc delimiter reports parse=failed at the top level but parse=unresolved in a nested payload
+- **PR #41**: fix: report parse=unresolved for top-level ambiguous heredocs
 - **PR #36**: fix: judge both locales for non-ASCII \u/\U heredoc delimiters
 - **Issue #34** (closed): Locale-dependent $'\uXXXX' here-document delimiter: bash keeps the literal escape in a non-UTF-8 locale, so a closed document still hides commands
 - **PR #33**: fix: decode ANSI-C and locale quotes in here-document delimiters
