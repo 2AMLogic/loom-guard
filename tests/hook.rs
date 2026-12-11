@@ -236,6 +236,54 @@ fn ansi_c_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
     assert_eq!(v["parse"], "failed", "{stdout}");
 }
 
+#[test]
+fn non_ascii_unicode_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
+    let rf = ["rm -r", "f /"].concat();
+    let u_e9 = ["\\", "u00e9"].concat();
+    let u_e9_upper = ["\\", "u00E9"].concat();
+    let u_grin = ["\\", "U0001f600"].concat();
+    let u_grin_upper = ["\\", "U0001F600"].concat();
+    for cmd in [
+        ["cat <<$'", &u_e9, "'\nbody\n", &u_e9_upper, "\n", &rf].concat(),
+        ["cat <<$'", &u_e9, "'\nbody\né\n", &rf].concat(),
+        ["cat <<$'", &u_grin, "'\nbody\n", &u_grin_upper, "\n", &rf].concat(),
+        ["cat <<$'", &u_grin, "'\nbody\n😀\n", &rf].concat(),
+        [
+            "bash -c \"cat <<\\$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            "\"",
+        ]
+        .concat(),
+    ] {
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0, "{cmd:?}");
+        assert!(stdout.contains("\"deny\""), "{cmd:?}: {stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0, "{cmd:?}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{cmd:?}: {stdout}");
+        assert!(
+            v["unresolved"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == "heredoc-locale-delim")),
+            "{cmd:?}: {stdout}"
+        );
+    }
+    let cmd = ["cat <<$'", &u_e9, "'\nbody\n", &u_e9, "\n", &rf].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+    let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "allow", "{stdout}");
+    assert_eq!(v["parse"], "failed", "{stdout}");
+}
+
 /// loom-guard#23: bash fails a `cd` to a path that is not a directory the
 /// process can enter, and keeps the cwd, so a write after `;` lands where the
 /// session started. The binary adopted the operand as the cwd whenever it

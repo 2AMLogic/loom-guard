@@ -9,6 +9,20 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A non-ASCII `\u`/`\U` escape in an ANSI-C (`$'…'`) here-document delimiter no
+  longer hides commands in a non-UTF-8 locale or silently picks a single
+  terminator ([#34](https://github.com/2AMLogic/loom-guard/issues/34)). Bash
+  decodes non-ASCII `\u`/`\U` codepoints (`0x80..=0x7fffffff`) to UTF-8 in a
+  UTF-8 locale and to literal uppercased `\uXXXX`/`\UXXXXXXXX` in `C`/`POSIX`
+  locales (and emits nothing for values above `0x7fffffff` in both). When a
+  here-document delimiter carries a matchable non-ASCII `\u`/`\U` escape, the
+  guard now judges both candidate terminators (plus a per-document match pass
+  for mixed-locale multi-heredoc scripts), records `heredoc-locale-delim` with
+  `parse=failed` at the top level, enforces the catastrophic tier on commands
+  after either terminator, and logs-and-allows non-catastrophic rules; nested
+  payloads (`bash -c`, `eval`, backticks) judge both candidates too. ASCII
+  `\u`/`\U`, `\x`, and octal escapes remain locale-independent and
+  `parse=understood`. 19 corpus rows.
 - An ANSI-C (`$'…'`) or locale (`$"…"`) quoted here-document delimiter no
   longer hides commands after a closed document from judgment, nor closes the
   body at a `$`-prefixed line bash treats as prose

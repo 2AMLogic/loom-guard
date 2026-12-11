@@ -194,6 +194,13 @@ impl Walk {
             self.unresolved.push(class);
         }
     }
+
+    pub(crate) fn extend(&mut self, other: Walk) {
+        self.invocations.extend(other.invocations);
+        for c in other.unresolved {
+            self.note(c);
+        }
+    }
 }
 
 /// What the shell knows at a point in the program.
@@ -606,21 +613,55 @@ impl Walker<'_> {
             self.out.note("nesting-depth");
             return None;
         }
-        match parse::parse_program(src) {
-            Ok(n) => {
-                self.depth += 1;
-                let last = if same_shell {
-                    self.node(&n, sc, None)
-                } else {
-                    let mut inner = sc.clone();
-                    self.node(&n, &mut inner, None);
+        match crate::normalize_heredoc_delimiters_all(src) {
+            crate::NormalizedHeredocs::Single(norm) => match parse::parse_program_raw(&norm) {
+                Ok(n) => {
+                    self.depth += 1;
+                    let last = if same_shell {
+                        self.node(&n, sc, None)
+                    } else {
+                        let mut inner = sc.clone();
+                        self.node(&n, &mut inner, None);
+                        None
+                    };
+                    self.depth -= 1;
+                    last
+                }
+                Err(_) => {
+                    self.out.note(class);
                     None
-                };
+                }
+            },
+            crate::NormalizedHeredocs::Ambiguous(candidates) => {
+                self.out.note("heredoc-locale-delim");
+                self.depth += 1;
+                let mut any_parsed = false;
+                let mut outcomes = Vec::new();
+                for cand in &candidates {
+                    let parsed = parse::parse_program_raw(cand).or_else(|_| {
+                        crate::close_heredocs_raw(cand)
+                            .ok_or_else(String::new)
+                            .and_then(|closed| parse::parse_program_raw(&closed))
+                    });
+                    if let Ok(n) = parsed {
+                        any_parsed = true;
+                        let mut inner = sc.clone();
+                        self.node(&n, &mut inner, None);
+                        if same_shell {
+                            outcomes.push(inner);
+                        }
+                    }
+                }
                 self.depth -= 1;
-                last
-            }
-            Err(_) => {
-                self.out.note(class);
+                if !any_parsed {
+                    self.out.note(class);
+                } else if same_shell {
+                    let mut it = outcomes.into_iter();
+                    if let Some(first) = it.next() {
+                        *sc = first;
+                        sc.merge(it.collect());
+                    }
+                }
                 None
             }
         }

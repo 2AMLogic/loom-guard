@@ -1150,3 +1150,284 @@ fn ansi_c_heredoc_delimiter_does_not_hide_commands_after_closed_document() {
     assert_eq!(v.decision, Decision::Deny, "{v:?}");
     assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
 }
+
+#[test]
+fn same_line_heredocs_never_mix_locale_spellings() {
+    let rf = cat(&["rm -r", "f /"]);
+    let u_e9 = cat(&["\\", "u00e9"]);
+    let u_e9_upper = cat(&["\\", "u00E9"]);
+    let u_f1 = cat(&["\\", "u00f1"]);
+    let u_f1_upper = cat(&["\\", "u00F1"]);
+    for (t1, t2) in [("é", u_f1_upper.as_str()), (u_e9_upper.as_str(), "ñ")] {
+        let cmd = cat(&[
+            "cat <<$'", &u_e9, "' <<$'", &u_f1, "'\nb1\n", t1, "\nb2\n", t2, "\n", &rf,
+        ]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{t1:?} / {t2:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{t1:?} / {t2:?}: {v:?}");
+    }
+}
+
+#[test]
+fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
+    let rf = cat(&["rm -r", "f /"]);
+    let u_e9 = cat(&["\\", "u00e9"]);
+    let u_e9_upper = cat(&["\\", "u00E9"]);
+    let big_u_e9 = cat(&["\\", "U000000e9"]);
+    let u_e9_short = cat(&["\\", "ue9"]);
+    let u_f1 = cat(&["\\", "u00f1"]);
+    let u_f1_upper = cat(&["\\", "u00F1"]);
+    let u_grin = cat(&["\\", "U0001f600"]);
+    let u_grin_upper = cat(&["\\", "U0001F600"]);
+    let u_surr = cat(&["\\", "ud800"]);
+    let u_surr_upper = cat(&["\\", "uD800"]);
+    let u_high = cat(&["\\", "U00110000"]);
+    let u_overflow = cat(&["\\", "U80000000"]);
+    let u_ascii = cat(&["\\", "u0041"]);
+    let u_7f = cat(&["\\", "u007f"]);
+    let u_80 = cat(&["\\", "u0080"]);
+
+    let ambig_failed = |v: &Verdict| {
+        assert_eq!(v.parse, ParseStatus::Failed, "{v:?}");
+        assert_eq!(v.unresolved.first(), Some(&"parse-error"), "{v:?}");
+        assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{v:?}");
+    };
+
+    for (delim, term) in [
+        (cat(&["<<$'", &u_e9, "'"]), "é".to_owned()),
+        (cat(&["<<$'", &u_e9, "'"]), u_e9_upper.clone()),
+        (cat(&["<<$'", &big_u_e9, "'"]), "é".to_owned()),
+        (cat(&["<<$'", &big_u_e9, "'"]), u_e9_upper.clone()),
+        (cat(&["<<$'", &u_e9_short, "'"]), "é".to_owned()),
+        (cat(&["<<$'", &u_e9_short, "'"]), u_e9_upper.clone()),
+        (cat(&["<<$'", &u_grin, "'"]), "😀".to_owned()),
+        (cat(&["<<$'", &u_grin, "'"]), u_grin_upper.clone()),
+        (cat(&["<<$'", &u_80, "'"]), "\u{0080}".to_owned()),
+        (cat(&["<<$'", &u_80, "'"]), u_80.clone()),
+        (cat(&["<<$'", &u_surr, "'"]), u_surr_upper.clone()),
+        (cat(&["<<$'", &u_high, "'"]), u_high.clone()),
+        (cat(&["<<A$'", &u_e9, "'B"]), cat(&["A", &u_e9_upper, "B"])),
+        (cat(&["<<A$'", &u_e9, "'B"]), "AéB".to_owned()),
+        (cat(&["<<$$$'", &u_e9, "'"]), cat(&["$$", &u_e9_upper])),
+        (cat(&["<<$$$'", &u_e9, "'"]), "$$é".to_owned()),
+        (cat(&["<<-$'", &u_e9, "'"]), cat(&["\t", &u_e9_upper])),
+        (cat(&["<<-$'", &u_e9, "'"]), "\té".to_owned()),
+    ] {
+        let cmd = cat(&["cat ", &delim, "\nbody\n", &term, "\n", &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{delim:?} / {term:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{delim:?} / {term:?}");
+        ambig_failed(&v);
+
+        let body_cmd = cat(&["cat ", &delim, "\n", &rf, "\n", &term, "\necho done"]);
+        let v = eval(&body_cmd);
+        assert_eq!(v.decision, Decision::Allow, "{delim:?} body prose: {v:?}");
+        assert!(v.matches.is_empty(), "{delim:?} body prose: {v:?}");
+        ambig_failed(&v);
+    }
+
+    for term in ["é", u_e9_upper.as_str()] {
+        let cmd = cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            term,
+            "\nsky down cluster-zzz",
+        ]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{term:?}: {v:?}");
+        assert_eq!(v.rule, Some("ask:sky-down"), "{term:?}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Ask), "{term:?}: {v:?}");
+        ambig_failed(&v);
+    }
+
+    let cfg = Config::resolve(
+        |_| None,
+        Some(&serde_json::json!({
+            "guards": { "modes": { "worktree-write-confinement": "deny" } }
+        })),
+    );
+    for term in ["é", u_e9_upper.as_str()] {
+        let req = Request {
+            command: cat(&["cat <<$'", &u_e9, "'\nbody\n", term, "\necho hi > out.txt"]),
+            cwd: Some(REPO.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        let v = evaluate_with(&req, &cfg, &Probe);
+        assert_eq!(v.decision, Decision::Allow, "{term:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{term:?}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Deny), "{term:?}: {v:?}");
+        ambig_failed(&v);
+    }
+
+    for bad_term in [u_e9.as_str(), "$é", "e9"] {
+        let cmd = cat(&["cat <<$'", &u_e9, "'\nbody\n", bad_term, "\n", &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{bad_term:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{bad_term:?}: {v:?}");
+        ambig_failed(&v);
+    }
+
+    let open = cat(&["cat <<$'", &u_e9, "'; ", &rf]);
+    let v = eval(&open);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-root"));
+    ambig_failed(&v);
+
+    for cmd in [
+        cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            "\né\necho done",
+        ]),
+        cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody\né\n",
+            &rf,
+            "\n",
+            &u_e9_upper,
+            "\necho done",
+        ]),
+        cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\nit's\né\n",
+            &rf,
+        ]),
+        cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody\né\nit's\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+        ]),
+        cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody1\né\nLC_ALL=C\ncat <<$'",
+            &u_f1,
+            "'\nbody2\n",
+            &u_f1_upper,
+            "\n",
+            &rf,
+        ]),
+        cat(&[
+            "LC_ALL=C\ncat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+        ]),
+        cat(&[
+            "echo $(cat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            ")",
+        ]),
+        cat(&[
+            "echo \"$(cat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            ")\"",
+        ]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
+        ambig_failed(&v);
+    }
+
+    for cmd in [
+        cat(&[
+            "bash -c \"cat <<\\$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            "\"",
+        ]),
+        cat(&["bash -c \"cat <<\\$'", &u_e9, "'\nbody\né\n", &rf, "\""]),
+        cat(&[
+            "eval \"cat <<\\$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            "\"",
+        ]),
+        cat(&[
+            "echo `cat <<$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\n",
+            &rf,
+            "`",
+        ]),
+        cat(&[
+            "cat <<$'",
+            &u_e9,
+            "' | sh\n",
+            &rf,
+            "\n",
+            &u_e9_upper,
+            "\necho done",
+        ]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
+        assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{cmd:?}: {v:?}");
+    }
+
+    let req = Request {
+        command: cat(&[
+            "bash -c \"cat <<\\$'",
+            &u_e9,
+            "'\nbody\n",
+            &u_e9_upper,
+            "\necho hi > out.txt\"",
+        ]),
+        cwd: Some(REPO.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    assert_eq!(v.would, Some(Decision::Deny), "{v:?}");
+    assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{v:?}");
+
+    for (delim, term) in [
+        (cat(&["<<$'", &u_ascii, "B'"]), "AB".to_owned()),
+        (cat(&["<<$'", &u_7f, "B'"]), "\x7fB".to_owned()),
+        (cat(&["<<$'\\xc3\\xa9'"]), "é".to_owned()),
+        (cat(&["<<$'\\303\\251'"]), "é".to_owned()),
+        (cat(&["<<$'A\\0", &u_e9, "'"]), "A".to_owned()),
+        (cat(&["<<$'A", &u_overflow, "B'"]), "AB".to_owned()),
+    ] {
+        let cmd = cat(&["cat ", &delim, "\nbody\n", &term, "\n", &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{delim:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{delim:?}: {v:?}");
+        assert!(v.unresolved.is_empty(), "{delim:?}: {v:?}");
+    }
+}

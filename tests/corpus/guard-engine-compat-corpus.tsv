@@ -4300,3 +4300,32 @@ deny	catastrophic	bash -c "cat <<\$'E F'{{NL}}body{{NL}}E F{{NL}}r{{}}m -rf {{}}
 deny	write-confinement	cat <<$'E F'{{NL}}body{{NL}}E F{{NL}}echo hi > out.txt		main-checkout	LOOM_SWEEP_ID=step-1		loom-guard#18	closed ANSI-C document parses understood, so non-catastrophic rules enforce	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	catastrophic	cat <<$'E F'{{NL}}$(r{{}}m -rf {{}}/){{NL}}E F{{NL}}echo done					loom-guard#18	body of an ANSI-C delimited heredoc is not expanded	
 allow	catastrophic	cat <<$'a\'b; r{{}}m -rf {{}}/					loom-guard#18	unterminated ANSI-C delimiter is a syntax error: bash runs nothing	
+#
+# --- loom-guard#34: locale-dependent non-ASCII \u/\U here-document delimiters (source = loom-guard#34) ---
+# Bash decodes non-ASCII \u/\U inside $'...' to UTF-8 in a UTF-8 locale and to literal uppercased
+# \uXXXX/\UXXXXXXXX in C/POSIX locales. Both candidate terminators are judged, with parse=failed
+# and heredoc-locale-delim recorded so catastrophic commands cannot hide in either locale while
+# non-catastrophic rules log and allow.
+deny	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}r{{}}m -rf {{}}/					loom-guard#34	C-locale terminator closes doc and catastrophic command is denied	
+deny	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}é{{NL}}r{{}}m -rf {{}}/					loom-guard#34	UTF-8 terminator closes doc and catastrophic command is denied	
+ask	core	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}sky down cluster-zzz					loom-guard#34	C-locale terminator with log-mode rule	
+ask	core	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}é{{NL}}sky down cluster-zzz					loom-guard#34	UTF-8 terminator with log-mode rule	
+deny	write-confinement	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}echo hi > out.txt		main-checkout	LOOM_SWEEP_ID=step-1		loom-guard#34	ambiguous C-locale terminator downgrades non-catastrophic rule to log (would=deny)	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}é{{NL}}echo hi > out.txt		main-checkout	LOOM_SWEEP_ID=step-1		loom-guard#34	ambiguous UTF-8 terminator downgrades non-catastrophic rule to log (would=deny)	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	catastrophic	cat <<$'\{{}}U000000e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}r{{}}m -rf {{}}/					loom-guard#34	\U000000e9 normalizes to 4-digit \u00E9 in C locale	
+deny	catastrophic	cat <<$'\{{}}U0001f600'{{NL}}body{{NL}}\{{}}U0001F600{{NL}}r{{}}m -rf {{}}/					loom-guard#34	astral \U0001f600 closes on \U0001F600 in C locale	
+deny	catastrophic	cat <<$'\{{}}U0001f600'{{NL}}body{{NL}}😀{{NL}}r{{}}m -rf {{}}/					loom-guard#34	astral \U0001f600 closes on UTF-8 glyph in UTF-8 locale	
+deny	catastrophic	cat <<$'\{{}}ud800'{{NL}}body{{NL}}\{{}}uD800{{NL}}r{{}}m -rf {{}}/					loom-guard#34	surrogate \ud800 closes on \uD800 in C locale	
+deny	catastrophic	cat <<$'\{{}}u00e9'; r{{}}m -rf {{}}/					loom-guard#34	open ambiguous heredoc still judges opener line	
+allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00e9{{NL}}r{{}}m -rf {{}}/					loom-guard#34	lowercase \u00e9 closes neither locale and stays prose	
+allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body{{NL}}$é{{NL}}r{{}}m -rf {{}}/					loom-guard#34	$é closes neither locale and stays prose	
+allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}r{{}}m -rf {{}}/{{NL}}é{{NL}}echo done					loom-guard#34	catastrophic text inside body before terminator stays prose in both locales	
+deny	catastrophic	cat <<-$'\{{}}u00e9'{{NL}}{{TAB}}body{{NL}}{{TAB}}\{{}}u00E9{{NL}}r{{}}m -rf {{}}/					loom-guard#34	tab-stripping <<- with C-locale terminator	
+deny	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body1{{NL}}é{{NL}}LC_ALL=C{{NL}}cat <<$'\{{}}u00f1'{{NL}}body2{{NL}}\{{}}u00F1{{NL}}r{{}}m -rf {{}}/					loom-guard#34	mixed-locale multi-heredoc script switching LC_ALL between documents	
+deny	catastrophic	bash -c "cat <<\$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}r{{}}m -rf {{}}/"					loom-guard#34	C-locale terminator inside bash -c payload	
+deny	catastrophic	cat <<$'\{{}}u0041B'{{NL}}body{{NL}}AB{{NL}}r{{}}m -rf {{}}/					loom-guard#34	ASCII \u0041 is locale-independent and stays understood	
+deny	catastrophic	cat <<$'\{{}}xc3\{{}}xa9'{{NL}}body{{NL}}é{{NL}}r{{}}m -rf {{}}/					loom-guard#34	\x raw bytes are locale-independent and stay understood	
+allow	catastrophic	cat <<$'\{{}}u00e9' <<$'\{{}}u00f1'{{NL}}b1{{NL}}é{{NL}}b2{{NL}}\{{}}u00F1{{NL}}r{{}}m -rf {{}}/					loom-guard#34	two same-line heredocs mixing UTF-8 and POSIX terminators is no real locale and stays prose	
+allow	catastrophic	cat <<$'\{{}}u00e9' <<$'\{{}}u00f1'{{NL}}b1{{NL}}\{{}}u00E9{{NL}}b2{{NL}}ñ{{NL}}r{{}}m -rf {{}}/					loom-guard#34	two same-line heredocs mixing POSIX then UTF-8 terminators is no real locale and stays prose	
+allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body1{{NL}}é{{NL}}cat <<$'\{{}}u00f1'{{NL}}body2{{NL}}\{{}}u00F1{{NL}}r{{}}m -rf {{}}/					loom-guard#34	UTF-8 then POSIX terminators across lines with no locale assignment is no real locale and stays prose	
+allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body1{{NL}}\{{}}u00E9{{NL}}cat <<$'\{{}}u00f1'{{NL}}body2{{NL}}ñ{{NL}}r{{}}m -rf {{}}/					loom-guard#34	POSIX then UTF-8 terminators across lines with no locale assignment is no real locale and stays prose	

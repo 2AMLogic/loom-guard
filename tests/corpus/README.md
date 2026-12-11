@@ -36,7 +36,11 @@ every decoded command is unchanged.
   word after quote removal; 20 with source `loom-guard#18`
   ([loom-guard#18](https://github.com/2AMLogic/loom-guard/issues/18)), an
   ANSI-C (`$'…'`) or locale (`$"…"`) quoted delimiter in closed, mirror and
-  open here-documents; and 25 with source `loom-guard#23`
+  open here-documents; 23 with source `loom-guard#34`
+  ([loom-guard#34](https://github.com/2AMLogic/loom-guard/issues/34)), a
+  non-ASCII `\u`/`\U` escape in an ANSI-C here-document delimiter, which bash
+  decodes to UTF-8 in a UTF-8 locale and literal uppercased `\uXXXX`/`\UXXXXXXXX`
+  in C/POSIX locales; and 25 with source `loom-guard#23`
   ([loom-guard#23](https://github.com/2AMLogic/loom-guard/issues/23)), a
   `cd` to a path that exists but cannot be entered (`/dev/null`, a file),
   which bash fails, keeping the cwd, and 9 with source `loom-guard#25`
