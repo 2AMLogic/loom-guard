@@ -43,13 +43,12 @@ every decoded command is unchanged.
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
-Known trade-off of `loom-guard#25`: after a chain whose `cd` has a missing
-target, the cwd is unknown, so a relative write that runs later cannot be
-judged. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`, from Loom)
-used to carry a log-mode `would=deny` fire from `worktree-write-confinement`;
-it now has none and is reported as `gap: missed`. The verdict is `allow` on
-both sides. It is left unmarked rather than edited, because the row is a copy
-of Loom's.
+After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
+either the entry directory or the target, because something the walk cannot see
+may create it. A command that runs later is judged from both (`loom-guard#30`):
+a relative write fires if either directory is denied, and is allowed only when
+both are permitted. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`,
+from Loom) carries its log-mode `would=deny` again.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
 newline, `{{REPO}}` the fixture's primary checkout, and so on); `tests/corpus.rs`
