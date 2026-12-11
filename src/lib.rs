@@ -990,13 +990,27 @@ pub(crate) fn normalize_heredoc_delimiters_all(src: &str) -> NormalizedHeredocs<
     if posix == utf8 {
         return NormalizedHeredocs::Single(Cow::Owned(utf8));
     }
-    let either_scan = scan_heredocs(src, UnicodeDelimMode::Either);
-    let either = apply_rewrites(src, &either_scan.rewrites);
     let mut candidates = vec![utf8, posix];
-    if !candidates.contains(&either) {
-        candidates.push(either);
+    // A mix of spellings across documents is a real bash reading only if the
+    // locale can change between them, so the text must assign one. Without
+    // that, no locale produces the mix and judging it would deny on a guess.
+    if mentions_locale_assignment(src) {
+        let either_scan = scan_heredocs(src, UnicodeDelimMode::Either);
+        let either = apply_rewrites(src, &either_scan.rewrites);
+        if !candidates.contains(&either) {
+            candidates.push(either);
+        }
     }
     NormalizedHeredocs::Ambiguous(candidates)
+}
+
+/// Whether the command text names a variable that selects the locale
+/// (`LC_ALL`, `LC_CTYPE`, `LANG`). Deliberately loose: a false positive only
+/// adds a candidate to judge, a false negative would drop a real reading.
+fn mentions_locale_assignment(src: &str) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|v| src.contains(v))
 }
 
 pub(crate) fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {

@@ -36,7 +36,7 @@ every decoded command is unchanged.
   word after quote removal; 20 with source `loom-guard#18`
   ([loom-guard#18](https://github.com/2AMLogic/loom-guard/issues/18)), an
   ANSI-C (`$'…'`) or locale (`$"…"`) quoted delimiter in closed, mirror and
-  open here-documents; 21 with source `loom-guard#34`
+  open here-documents; 23 with source `loom-guard#34`
   ([loom-guard#34](https://github.com/2AMLogic/loom-guard/issues/34)), a
   non-ASCII `\u`/`\U` escape in an ANSI-C here-document delimiter, which bash
   decodes to UTF-8 in a UTF-8 locale and literal uppercased `\uXXXX`/`\UXXXXXXXX`
