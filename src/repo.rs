@@ -50,6 +50,14 @@ pub trait RepoProbe {
         Path::new(path).exists()
     }
 
+    /// `path` with the symlinks in its deepest existing ancestor resolved, as
+    /// the kernel would resolve it when the command runs. Whatever follows
+    /// that ancestor (a file about to be created) is kept as spelled. A path
+    /// nothing of which can be resolved comes back unchanged: never a guess.
+    fn physical(&self, path: &str) -> String {
+        path.to_owned()
+    }
+
     /// Whether `path` is a directory the process can enter: a `cd` to it
     /// would succeed. Asking for `path/.` lets the kernel answer for this
     /// process's own credentials: the lookup needs search permission on
@@ -65,8 +73,35 @@ pub trait RepoProbe {
 pub struct FsProbe;
 
 impl RepoProbe for FsProbe {
+    fn physical(&self, path: &str) -> String {
+        // One `realpath` for an existing path; a write target that does not
+        // exist yet costs one more per missing component.
+        let mut tail: Vec<&str> = Vec::new();
+        let mut cur = path;
+        loop {
+            if let Ok(real) = fs::canonicalize(cur) {
+                let mut out = real.to_string_lossy().into_owned();
+                for seg in tail.iter().rev() {
+                    if !out.ends_with('/') {
+                        out.push('/');
+                    }
+                    out.push_str(seg);
+                }
+                return out;
+            }
+            match cur.rsplit_once('/') {
+                Some((head, seg)) if !seg.is_empty() => {
+                    tail.push(seg);
+                    cur = if head.is_empty() { "/" } else { head };
+                }
+                _ => return path.to_owned(),
+            }
+        }
+    }
+
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {
-        let mut cur = Path::new(path);
+        let physical = self.physical(path);
+        let mut cur = Path::new(&physical);
         loop {
             let dotgit = cur.join(".git");
             if let Ok(meta) = fs::symlink_metadata(&dotgit) {

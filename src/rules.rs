@@ -859,7 +859,8 @@ fn write_target(inv: &Invocation, path: Option<&str>, ctx: &Ctx, h: &mut Hits) {
         h.add("worktree-write-confinement");
     } else if !r.is_primary {
         if let Some(own) = ctx.env.get("LOOM_WORKTREE_PATH") {
-            if repo::normalize(own) != r.toplevel {
+            let own = repo::normalize(own);
+            if own != r.toplevel && ctx.probe.physical(&own) != r.toplevel {
                 h.add("worktree-write-confinement-peer");
             }
         }

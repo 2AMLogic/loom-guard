@@ -799,3 +799,74 @@ fn quoted_heredoc_delimiter_does_not_hide_the_commands_after_it() {
     assert_eq!(v.rule, Some("catastrophic:rm-root"), "{v:?}");
     assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
 }
+
+/// A write through a symlink to a directory below the primary checkout lands
+/// in the primary checkout, so it is judged by where it lands (loom-guard#24).
+/// Real directories and symlinks: the probe under test is the real one.
+#[test]
+fn write_through_a_symlink_below_the_primary_root_is_confined() {
+    use loom_guard::FsProbe;
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("loom-guard-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    // `base` itself may sit behind a symlink (`/tmp`): use its physical path.
+    std::fs::create_dir_all(&base).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    let primary = base.join("primary");
+    std::fs::create_dir_all(primary.join(".git")).unwrap();
+    std::fs::create_dir_all(primary.join(".loom/worktrees/issue-1")).unwrap();
+    std::fs::create_dir_all(primary.join("sub")).unwrap();
+    std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+    let root = base.join("root");
+    let sub = base.join("sub");
+    let out = base.join("out");
+    symlink(&primary, &root).unwrap();
+    symlink(primary.join("sub"), &sub).unwrap();
+    symlink(base.join("elsewhere"), &out).unwrap();
+    let (primary_s, root, sub, out) = (
+        primary.to_string_lossy().into_owned(),
+        root.to_string_lossy().into_owned(),
+        sub.to_string_lossy().into_owned(),
+        out.to_string_lossy().into_owned(),
+    );
+
+    let json = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let verdict = |cmd: &str| {
+        let req = Request {
+            command: cmd.to_owned(),
+            cwd: Some(primary_s.clone()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        evaluate_with(&req, &cfg, &FsProbe)
+    };
+    for cmd in [
+        format!("echo x > {sub}/out.txt"),
+        format!("cp /etc/hostname {sub}/out.txt"),
+        format!("echo x > {sub}/new/dir/out.txt"),
+        format!("cd {sub} && echo x > ../out.txt"),
+        format!("cd {sub} && echo x > out.txt"),
+        // Controls: the physical spelling and a link to the root itself.
+        format!("echo x > {primary_s}/sub/out.txt"),
+        format!("echo x > {root}/out.txt"),
+        format!("cd {root} && echo x > out.txt"),
+    ] {
+        let v = verdict(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}");
+    }
+    // A link to a path outside every checkout, and a target nothing of which
+    // exists, are not confined.
+    for cmd in [
+        format!("echo x > {out}/out.txt"),
+        format!("cd {out} && echo x > ../out.txt"),
+        format!("echo x > {}/missing/out.txt", base.display()),
+    ] {
+        let v = verdict(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

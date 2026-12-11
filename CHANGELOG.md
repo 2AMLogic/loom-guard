@@ -9,6 +9,13 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A write through a symlink to a directory below the primary checkout's root
+  is now judged by where it lands
+  ([#24](https://github.com/2AMLogic/loom-guard/issues/24)).
+  `FsProbe::repo_of` resolves the deepest existing ancestor of the target
+  before looking for `.git`, and a `cd` into such a link tracks the physical
+  directory, as bash resolves `..` from there. A link to a path outside every
+  checkout still allows.
 - A `cd` to a path that exists but cannot be entered is no longer tracked as
   a successful directory change
   ([#23](https://github.com/2AMLogic/loom-guard/issues/23)). Bash fails such

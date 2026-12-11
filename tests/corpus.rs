@@ -76,6 +76,10 @@ impl Fixture {
             format!("{}/.loom/worktrees", repo()),
             format!("{}/link-to-wt", repo()),
             format!("{}/link-to-repo", outside()),
+            format!("{}/link-to-sub", outside()),
+            format!("{}/link-to-out", outside()),
+            format!("{}/sub", repo()),
+            format!("{}/d", outside()),
         ] {
             exists.insert(p);
         }
@@ -89,7 +93,25 @@ impl Fixture {
 }
 
 impl RepoProbe for Fixture {
+    /// The fixture's symlinks: $REPO/link-to-wt -> $WT, $OUT/link-to-repo ->
+    /// $REPO, $OUT/link-to-sub -> $REPO/sub, $OUT/link-to-out -> $OUT/d.
+    fn physical(&self, path: &str) -> String {
+        let links = [
+            (format!("{}/link-to-wt", repo()), wt()),
+            (format!("{}/link-to-repo", outside()), repo()),
+            (format!("{}/link-to-sub", outside()), format!("{}/sub", repo())),
+            (format!("{}/link-to-out", outside()), format!("{}/d", outside())),
+        ];
+        for (link, target) in links {
+            if path == link || path.starts_with(&format!("{link}/")) {
+                return path.replacen(&link, &target, 1);
+            }
+        }
+        path.to_owned()
+    }
+
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {
+        let path = &self.physical(path);
         let within = |p: &str, d: &str| p == d || p.starts_with(&format!("{d}/"));
         for (w, branch) in [(wt(), "feature/issue-1"), (peer(), "feature/issue-2")] {
             if within(path, &w) {
@@ -102,17 +124,6 @@ impl RepoProbe for Fixture {
                     default_branch: None,
                 });
             }
-        }
-        // $REPO/link-to-wt -> $WT; $OUT/link-to-repo -> $REPO.
-        if within(path, &format!("{}/link-to-wt", repo())) {
-            return self.repo_of(&path.replacen(&format!("{}/link-to-wt", repo()), &wt(), 1));
-        }
-        if within(path, &format!("{}/link-to-repo", outside())) {
-            return self.repo_of(&path.replacen(
-                &format!("{}/link-to-repo", outside()),
-                &repo(),
-                1,
-            ));
         }
         for (r, managed) in [(repo(), true), (plain(), false)] {
             if within(path, &r) {

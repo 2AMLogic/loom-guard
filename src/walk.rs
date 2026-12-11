@@ -248,13 +248,16 @@ impl Scope {
 /// Walk a parsed program from `cwd` (absolute) with `home`. `exists` tells
 /// whether a path exists (a `cd` to a missing directory fails), and
 /// `enterable` whether it is a directory the process can enter (a `cd` to
-/// any other path that exists fails too).
+/// any other path that exists fails too). `physical` resolves the symlinks
+/// in a directory a `cd` enters: bash resolves `..` from where the link
+/// points, not from where it sits.
 pub fn walk(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
+    physical: &dyn Fn(&str) -> String,
 ) -> Walk {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
@@ -268,6 +271,7 @@ pub fn walk(
         depth: 0,
         exists,
         enterable,
+        physical,
         created: HashSet::new(),
         cd_chained: false,
         failed_cd: None,
@@ -281,6 +285,7 @@ struct Walker<'a> {
     depth: usize,
     exists: &'a dyn Fn(&str) -> bool,
     enterable: &'a dyn Fn(&str) -> bool,
+    physical: &'a dyn Fn(&str) -> String,
     /// Directories this command creates before using them (`mkdir -p x &&
     /// cd x`).
     created: HashSet<String>,
@@ -1152,6 +1157,13 @@ impl Walker<'_> {
         } else {
             sc.vars.remove("OLDPWD");
         }
+        // A directory that exists is entered by its physical path; one this
+        // walk only assumes (made earlier in the command) stays as spelled.
+        let target = if (self.enterable)(&target) {
+            (self.physical)(&target)
+        } else {
+            target
+        };
         sc.cwd = Some(target);
     }
 
@@ -1830,6 +1842,7 @@ mod tests {
             Some("/home/u"),
             &exists,
             &enterable,
+            &|p: &str| p.to_owned(),
         )
     }
 

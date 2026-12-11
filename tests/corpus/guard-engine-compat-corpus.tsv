@@ -4218,3 +4218,16 @@ allow	write-confinement	eval 'cd /dev/null' && echo x > out.txt		main-checkout		
 allow	write-confinement	cd /nonexistent-xyz; echo hi > out.log		main-checkout			loom-guard#23	control: a missing operand is unresolved; the unresolved-variable rule is logged and would deny	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	cd /dev/null; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#23	from the session's worktree the write stays there	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	cd /dev/null && true; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#23	same after a failed chain	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+#
+# --- loom-guard#24: a write through a symlink to a directory below the primary checkout (source = loom-guard#24) ---
+# $OUT/link-to-sub is a symlink to $REPO/sub. The write lands in the primary checkout, so it
+# gets the verdict the physical spelling gets. Only worktree-write-confinement is at deny here.
+deny	write-confinement	echo x > {{OUT}}/link-to-sub/out.txt		main-checkout			loom-guard#24	redirect through a link to a directory below the root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cp /etc/hostname {{OUT}}/link-to-sub/out.txt		main-checkout			loom-guard#24	cp through the same link	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{OUT}}/link-to-sub && echo x > ../out.txt		main-checkout			loom-guard#24	bash resolves .. from where the link points: the primary root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{OUT}}/link-to-sub && echo x > out.txt		main-checkout			loom-guard#24	relative write after the cd	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	echo x > {{REPO}}/sub/out.txt		main-checkout			loom-guard#24	control: the physical spelling	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	echo x > {{OUT}}/link-to-repo/out.txt		main-checkout			loom-guard#24	control: a link to the root itself	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd {{OUT}}/link-to-repo && echo x > out.txt		main-checkout			loom-guard#24	control: cd into a link to the root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	echo x > {{OUT}}/link-to-out/out.txt		main-checkout			loom-guard#24	control: a link to a path outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd {{OUT}}/link-to-out && echo x > ../out.txt		main-checkout			loom-guard#24	control: a cd into a link to a path outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

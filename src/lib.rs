@@ -152,6 +152,7 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let home = req.home.as_deref().filter(|h| h.starts_with('/'));
     let exists = |p: &str| probe.exists(p);
     let enterable = |p: &str| probe.enterable(p);
+    let physical = |p: &str| probe.physical(p);
     let (mut walked, failed) = match without_deep_segments(&req.command) {
         // Nesting past the bound would overflow the parser's stack (and so
         // could more openers than MAX_OPENERS, if the scan misreads the
@@ -168,15 +169,17 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
                 parse::parse_program(&bare)
             });
             let mut w = match parsed {
-                Ok(node) => walk::walk(&node, cwd, home, &exists, &enterable),
-                Err(_) => fallback_walk(&rest, cwd, home, &exists, &enterable),
+                Ok(node) => walk::walk(&node, cwd, home, &exists, &enterable, &physical),
+                Err(_) => fallback_walk(&rest, cwd, home, &exists, &enterable, &physical),
             };
             w.note("nesting-depth");
             (w, true)
         }
         None => match parse::parse_program(&req.command) {
-            Ok(node) => (walk::walk(&node, cwd, home, &exists, &enterable), false),
-            Err(_) => (fallback_walk(&req.command, cwd, home, &exists, &enterable), true),
+            Ok(node) => (walk::walk(&node, cwd, home, &exists, &enterable, &physical), false),
+            Err(_) => {
+                (fallback_walk(&req.command, cwd, home, &exists, &enterable, &physical), true)
+            }
         },
     };
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);
@@ -784,6 +787,7 @@ fn fallback_walk(
     home: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
+    physical: &dyn Fn(&str) -> String,
 ) -> walk::Walk {
     let lines: Vec<&str> = src.split_inclusive('\n').collect();
     if lines.len() > FALLBACK_MAX_LINES {
@@ -791,13 +795,13 @@ fn fallback_walk(
     }
     if let Some(closed) = close_heredocs(src) {
         if let Ok(node) = parse::parse_program(&closed) {
-            return walk::walk(&node, cwd, home, exists, enterable);
+            return walk::walk(&node, cwd, home, exists, enterable, physical);
         }
     }
     for k in (1..lines.len()).rev() {
         let prefix: String = lines[..k].concat();
         if let Ok(node) = parse::parse_program(&prefix) {
-            return walk::walk(&node, cwd, home, exists, enterable);
+            return walk::walk(&node, cwd, home, exists, enterable, physical);
         }
     }
     walk::Walk::default()
