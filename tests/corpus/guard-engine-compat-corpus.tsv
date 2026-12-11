@@ -4275,3 +4275,28 @@ allow	write-confinement	cd {{REPO}}/nonexistent-xyz && true; cd /tmp; cd -; echo
 allow	write-confinement	cd {{REPO}}/nonexistent-xyz && true; cd /tmp; cd "$OLDPWD"; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#30	same through $OLDPWD	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	cd {{REPO}}/nonexistent-xyz && true; pushd /tmp; popd; echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#30	same through the directory stack	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	catastrophic	cd {{REPO}}/nonexistent-xyz && true; r{{}}m -rf ..		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#30	the alternate cwd is only suspected: .. from it is the checkout, but a speculative cwd never enforces the catastrophic tier	
+#
+# --- loom-guard#18: ANSI-C ($'...') and locale ($"...") here-document delimiters (source = loom-guard#18) ---
+# Bash applies ANSI-C quoting to $'...' (and drops $ on $"...") in a here-document delimiter,
+# so <<$'E F' closes on E F, not $E F. brush-parser 0.5.0 unquote_str left the leading $, so
+# a closed document hid commands after E F as body prose (parse=failed) while $E F closed it.
+ask	core	cat <<$'E F'{{NL}}body{{NL}}E F{{NL}}sky down cluster-zzz					loom-guard#18	closed ANSI-C delimiter: marker after E F is judged with parse=understood	
+deny	catastrophic	cat <<$'E F'{{NL}}body{{NL}}E F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	closed ANSI-C delimiter: catastrophic command after E F is denied	
+ask	core	cat <<'E F'{{NL}}body{{NL}}E F{{NL}}sky down cluster-zzz					loom-guard#18	control: single-quoted delimiter matches the ANSI-C row	
+allow	core	cat <<$'E F'{{NL}}body{{NL}}$E F{{NL}}sky down cluster-zzz					loom-guard#18	mirror row: $E F is body prose, not a closing line	
+allow	catastrophic	cat <<$'E F'{{NL}}body{{NL}}$E F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	mirror row with catastrophic command: still body prose, not judged	
+allow	catastrophic	cat <<$'E F'{{NL}}body{{NL}}$E F{{NL}}r{{}}m -rf {{}}/{{NL}}E F{{NL}}echo done					loom-guard#18	$E F does not close the document; lines before E F stay prose	
+deny	catastrophic	cat <<$'E F'{{NL}}body{{NL}}$E F{{NL}}E F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	command after real closing line E F following $E F is judged	
+ask	core	cat <<$'E F'; sky down cluster-zzz					loom-guard#18	open ANSI-C delimiter: marker on opener line stays judged	
+deny	catastrophic	cat <<$'E F'; r{{}}m -rf {{}}/					loom-guard#18	open ANSI-C delimiter: catastrophic command on opener line stays denied	
+deny	catastrophic	cat <<$'E\'F'{{NL}}body{{NL}}E'F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	escaped single quote inside ANSI-C delimiter	
+deny	catastrophic	cat <<$'E\\F'{{NL}}body{{NL}}E\F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	escaped backslash inside ANSI-C delimiter	
+deny	catastrophic	cat <<$'E\tF'{{NL}}body{{NL}}E{{TAB}}F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	ANSI-C tab escape in delimiter	
+deny	catastrophic	cat <<$'E\x20F'{{NL}}body{{NL}}E F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	ANSI-C hex escape in delimiter	
+deny	catastrophic	cat <<-$'E F'{{NL}}{{TAB}}body{{NL}}{{TAB}}E F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	tab-stripping <<- with ANSI-C delimiter	
+deny	catastrophic	cat <<$''{{NL}}body{{NL}}{{NL}}r{{}}m -rf {{}}/					loom-guard#18	empty ANSI-C delimiter closes on an empty line	
+deny	catastrophic	cat <<$"E F"{{NL}}body{{NL}}E F{{NL}}r{{}}m -rf {{}}/					loom-guard#18	locale-quoted $"E F" delimiter drops the leading $	
+deny	catastrophic	bash -c "cat <<\$'E F'{{NL}}body{{NL}}E F{{NL}}r{{}}m -rf {{}}/"					loom-guard#18	closed ANSI-C delimiter inside bash -c payload	
+deny	write-confinement	cat <<$'E F'{{NL}}body{{NL}}E F{{NL}}echo hi > out.txt		main-checkout	LOOM_SWEEP_ID=step-1		loom-guard#18	closed ANSI-C document parses understood, so non-catastrophic rules enforce	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	catastrophic	cat <<$'E F'{{NL}}$(r{{}}m -rf {{}}/){{NL}}E F{{NL}}echo done					loom-guard#18	body of an ANSI-C delimited heredoc is not expanded	
+allow	catastrophic	cat <<$'a\'b; r{{}}m -rf {{}}/					loom-guard#18	unterminated ANSI-C delimiter is a syntax error: bash runs nothing	

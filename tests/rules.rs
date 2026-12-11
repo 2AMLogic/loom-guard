@@ -935,3 +935,218 @@ fn scope_rules_hold_when_the_cwd_is_spelled_through_a_symlink() {
     }
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// loom-guard#18: bash applies ANSI-C quoting to a `$'…'` here-document
+/// delimiter (and drops `$` on `$"…"`), so `cat <<$'E F'` wants `E F`, not
+/// `$E F`. `brush-parser` 0.5.0 left `$'E F'` as `$E F`, so a closed document
+/// hid every command after `E F` as body prose (`parse=failed`), while a body
+/// line `$E F` closed the document prematurely.
+#[test]
+fn ansi_c_heredoc_delimiter_does_not_hide_commands_after_closed_document() {
+    let rf = cat(&["rm -r", "f /"]);
+    let failed = |v: &Verdict| {
+        assert_eq!(v.parse, ParseStatus::Failed, "{v:?}");
+        assert_eq!(v.unresolved.first(), Some(&"parse-error"), "{v:?}");
+    };
+
+    // Issue #18 table: closed document with marker command matches the
+    // single-quoted control row (`ask:sky-down`, `would=ask`, `parse=understood`).
+    let control = eval("cat <<'E F'\nbody\nE F\nsky down cluster-zzz");
+    let closed_marker = eval("cat <<$'E F'\nbody\nE F\nsky down cluster-zzz");
+    assert_eq!(closed_marker.decision, Decision::Allow, "{closed_marker:?}");
+    assert_eq!(closed_marker.rule, Some("ask:sky-down"), "{closed_marker:?}");
+    assert_eq!(closed_marker.would, Some(Decision::Ask), "{closed_marker:?}");
+    assert_eq!(closed_marker.parse, ParseStatus::Understood, "{closed_marker:?}");
+    assert_eq!(closed_marker, control);
+
+    // Catastrophic commands after a closed `$'E F'` document are denied with
+    // `parse=understood`.
+    for (cmd, rule) in [
+        (cat(&["cat <<$'E F'\nbody\nE F\n", &rf]), "catastrophic:rm-root"),
+        (
+            cat(&["cat <<$'E F'\nbody\nE F\ngh repo del", "ete o/r --yes"]),
+            "catastrophic:gh-repo-delete",
+        ),
+        (
+            cat(&["cat <<$'E F'\nbody\nE F\ngit push --for", "ce origin main"]),
+            "catastrophic:force-push-default",
+        ),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some(rule), "{cmd:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    let v = eval_in(&cat(&["cd ", REPO, "\ncat <<$'E F'\nbody\nE F\nrm -r", "f ."]), "/tmp");
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+
+    // Enforced non-catastrophic rule after a closed `$'E F'` document enforces
+    // because the command parses cleanly (`parse=understood`).
+    let cfg = Config::resolve(
+        |_| None,
+        Some(&serde_json::json!({
+            "guards": { "modes": { "worktree-write-confinement": "deny" } }
+        })),
+    );
+    let req = Request {
+        command: "cat <<$'E F'\nbody\nE F\necho hi > out.txt".to_owned(),
+        cwd: Some(REPO.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+
+    // Mirror row: `$E F` is body prose, not a closing line.
+    for cmd in [
+        "cat <<$'E F'\nbody\n$E F\nsky down cluster-zzz".to_owned(),
+        cat(&["cat <<$'E F'\nbody\n$E F\n", &rf]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+    // `$E F` stays body prose when followed by a real `E F` closing line:
+    // lines between `$E F` and `E F` are prose; commands after `E F` are judged.
+    let v = eval(&cat(&["cat <<$'E F'\nbody\n$E F\n", &rf, "\nE F\necho done"]));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    let v = eval("cat <<$'E F'\nbody\n$E F\nE F\nsky down cluster-zzz");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.rule, Some("ask:sky-down"), "{v:?}");
+    assert_eq!(v.would, Some(Decision::Ask), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    let v = eval(&cat(&["cat <<$'E F'\nbody\n$E F\nE F\n", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-root"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    // A command on the opener line is still judged when the body holds `$E F`
+    // and never closes.
+    let v = eval(&cat(&["cat <<$'E F'; ", &rf, "\nbody\n$E F\n"]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-root"), "{v:?}");
+    failed(&v);
+
+    // Open document: stays judged behind every separator.
+    let v = eval("cat <<$'E F'; sky down cluster-zzz");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.rule, Some("ask:sky-down"), "{v:?}");
+    assert_eq!(v.would, Some(Decision::Ask), "{v:?}");
+    failed(&v);
+    for sep in ["; ", " && ", " || ", " | ", " & "] {
+        for end in ["", "\n"] {
+            let cmd = cat(&["cat <<$'E F'", sep, &rf, end]);
+            let v = eval(&cmd);
+            assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+            assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
+            failed(&v);
+        }
+    }
+
+    // ANSI-C escapes, tab-stripping `<<-`, compound words, empty `$''`,
+    // `$"…"` locale quoting, and `$`-prefix edge cases.
+    for (delim, close) in [
+        ("<<$'E\\'F'", "E'F"),
+        ("<<$'E\\\\F'", "E\\F"),
+        ("<<$'E\\tF'", "E\tF"),
+        ("<<$'E\\x20F'", "E F"),
+        ("<<$'E\\040F'", "E F"),
+        ("<<$'\\u0045\\u0020F'", "E F"),
+        ("<<$'\\U00000045\\U00000020F'", "E F"),
+        ("<<$''", ""),
+        ("<<A$'B C'D", "AB CD"),
+        ("<<$'A'$'B'", "AB"),
+        ("<<A$'B\\0C'D", "ABD"),
+        ("<<-$'E F'", "\tE F"),
+        ("<<$\"E F\"", "E F"),
+        ("<<$\"E\\\"F\"", "E\"F"),
+        ("<<$\"\"", ""),
+        ("<<$$$'E F'", "$$E F"),
+        ("<<$$'E F'", "$$E F"),
+        ("<<\\$'E F'", "$E F"),
+        ("<<\\$$'E F'", "$E F"),
+        ("<<'$'$'E F'", "$E F"),
+        ("<<$\\\n'E F'", "E F"),
+        ("<<\\\n$'E F'", "E F"),
+        ("<<-\\\n$'E F'", "\tE F"),
+    ] {
+        let cmd = cat(&["cat ", delim, "\nbody\n", close, "\n", &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{delim:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{delim:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{delim:?}: {v:?}");
+        // Body is prose and unexpanded (the delimiter is quoted).
+        let body_cmd = cat(&["cat ", delim, "\n$(", &rf, ")\n", close, "\necho done"]);
+        let v = eval(&body_cmd);
+        assert_eq!(v.decision, Decision::Allow, "{delim:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{delim:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{delim:?}: {v:?}");
+    }
+
+    // Body piped to a shell runs, both closed and open.
+    let v = eval(&cat(&["cat <<$'E F' | sh\n", &rf, "\nE F\n"]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    let v = eval(&cat(&["cat <<$'E F' | sh\n", &rf, "\n"]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    failed(&v);
+
+    // Nested contexts: `bash -c`, `eval`, `$(…)`, `"$(…)"`, backticks,
+    // compound commands, multiple heredocs, and after an escaped `$'…'`.
+    for cmd in [
+        cat(&["bash -c \"cat <<\\$'E F'\nbody\nE F\n", &rf, "\""]),
+        cat(&["eval \"cat <<\\$'E F'\nbody\nE F\n", &rf, "\""]),
+        cat(&["echo $(cat <<$'E F'\nbody\nE F\n", &rf, ")"]),
+        cat(&["echo \"$(cat <<$'E F'\nbody\nE F\n", &rf, ")\""]),
+        cat(&["echo `cat <<$'E F'\nbody\nE F\n", &rf, "`"]),
+        cat(&["if true; then cat <<$'E F'\nbody\nE F\n", &rf, "; fi"]),
+        cat(&["cat <<$'A B' <<$'C D'\n1\nA B\n2\nC D\n", &rf]),
+        cat(&["echo $'it\\'s'; cat <<$'E F'\nbody\nE F\n", &rf]),
+        cat(&["echo ${x:-<<$'E F'}\n", &rf]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+
+    // A delimiter holding `\n` (`<<$'E\nF'`) can never match any single line
+    // in bash: commands on the opener line run, while `E\nF` in the body does
+    // not close it.
+    let v = eval(&cat(&["cat <<$'E\\nF'; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    failed(&v);
+    let v = eval(&cat(&["cat <<$'E\\nF'\nbody\nE\nF\n", &rf]));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+    failed(&v);
+
+    // Unterminated ANSI-C quote in the delimiter is a syntax error: bash runs
+    // nothing (even when an escaped `\'` appears inside it).
+    for cmd in [
+        cat(&["cat <<$'E F; ", &rf]),
+        cat(&["cat <<$'a\\'b; ", &rf]),
+        cat(&["cat <<$'E F'\nbody\nE F\n", &rf, " && (("]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        failed(&v);
+    }
+
+    // Deep nesting after a closed `$'E F'` is cut and what follows is judged;
+    // deep nesting inside the body after `$E F` before `E F` is skipped as prose.
+    let deep = format!("{}echo hi{}", "{ ".repeat(300), "; }".repeat(300));
+    let v = eval(&cat(&["cat <<$'E F'\nbody\nE F\n", &deep, "; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert!(v.unresolved.contains(&"nesting-depth"), "{v:?}");
+    let v = eval(&cat(&["cat <<$'E F'\n$E F\n", &deep, "\nE F\n", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}

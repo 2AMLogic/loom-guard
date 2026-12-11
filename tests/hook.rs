@@ -193,6 +193,49 @@ fn quoted_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
     assert_eq!(v["parse"], "understood", "{stdout}");
 }
 
+/// loom-guard#18: an ANSI-C quoted delimiter (`<<$'E F'`) wants `E F` in bash,
+/// not `$E F`. A closed document used to hide every command after `E F` with
+/// `parse=failed`, while a body line `$E F` closed the body prematurely.
+#[test]
+fn ansi_c_heredoc_delimiter_does_not_hide_a_catastrophic_command() {
+    let rf = ["rm -r", "f /"].concat();
+    for cmd in [
+        ["cat <<$'E F'\nbody\nE F\n", rf.as_str()].concat(),
+        ["cat <<$'E\\'F'\nbody\nE'F\n", rf.as_str()].concat(),
+        ["cat <<$\"E F\"\nbody\nE F\n", rf.as_str()].concat(),
+        ["bash -c \"cat <<\\$'E F'\nbody\nE F\n", rf.as_str(), "\""].concat(),
+    ] {
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0, "{cmd:?}");
+        assert!(stdout.contains("\"deny\""), "{cmd:?}: {stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0, "{cmd:?}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{cmd:?}: {stdout}");
+        assert_eq!(v["parse"], "understood", "{cmd:?}: {stdout}");
+    }
+    // Mirror row: `$E F` does not close the document; what follows is prose.
+    let cmd = ["cat <<$'E F'\nbody\n$E F\n", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
+    let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "allow", "{stdout}");
+    assert_eq!(v["parse"], "failed", "{stdout}");
+    // Open document stays judged.
+    let cmd = ["cat <<$'E F'; ", rf.as_str()].concat();
+    let (code, stdout) = run_hook(&cmd);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("\"deny\""), "{stdout}");
+    let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+    assert_eq!(v["decision"], "deny", "{stdout}");
+    assert_eq!(v["parse"], "failed", "{stdout}");
+}
+
 /// loom-guard#23: bash fails a `cd` to a path that is not a directory the
 /// process can enter, and keeps the cwd, so a write after `;` lands where the
 /// session started. The binary adopted the operand as the cwd whenever it

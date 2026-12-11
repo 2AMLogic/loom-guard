@@ -13,6 +13,7 @@
 //! reads to learn which checkout a path is in and whether a directory can be
 //! entered. Configuration arrives resolved ([`config::Config`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -263,14 +264,16 @@ enum Frame {
     Double(usize),
     /// `'…'`: nothing in it is syntax.
     Single,
-    /// `${…}` opened inside a quote or arithmetic: as [`Frame::Double`], but
-    /// its `}` closes it.
-    Param(usize),
+    /// `$'…'`: ANSI-C quoting; `\` escapes the next byte, `'` closes it.
+    AnsiC,
+    /// `${…}`: its `}` closes it, and `<<` inside it is not a heredoc.
+    /// `quoted` is true when opened inside `"…"` (where `'` is literal).
+    Param { start: usize, quoted: bool },
     /// `$((…))`, opened at its `$`, with its own `(` still unclosed: `(` and
     /// `)` are arithmetic and `<<` a shift, so nothing in it nests.
     Arith { start: usize, parens: usize },
-    /// `$(…)` or `` `…` `` opened inside a quote or arithmetic: code, ended
-    /// by the `)` or `` ` `` that takes depth below `level`.
+    /// `$(…)` or `` `…` ``: code, ended by the `)` or `` ` `` that takes depth
+    /// below `level`.
     Sub { level: usize, backtick: bool },
 }
 
@@ -279,15 +282,34 @@ impl Frame {
     /// outermost.
     fn start(self) -> usize {
         match self {
-            Frame::Double(at) | Frame::Param(at) | Frame::Arith { start: at, .. } => at,
+            Frame::Double(at) | Frame::Param { start: at, .. } | Frame::Arith { start: at, .. } => {
+                at
+            }
             _ => 0,
         }
     }
 }
 
+/// Result of scanning a command once for nesting segments, open here-documents,
+/// and delimiter pieces that need rewriting for `brush-parser` (loom-guard#18).
+struct ScanResult {
+    segments: Vec<Segment>,
+    left_open: Vec<Vec<u8>>,
+    rewrites: Vec<(usize, usize, Vec<u8>)>,
+    unterminated_heredoc: bool,
+}
+
 /// Whether [`scan`] is reading code: unquoted, or inside a substitution.
 fn in_code(stack: &[Frame]) -> bool {
     matches!(stack.last(), None | Some(Frame::Sub { .. }))
+}
+
+/// Skips any consecutive `\<NL>` line continuations starting at `at`.
+fn skip_line_continuations(b: &[u8], mut at: usize) -> usize {
+    while b.get(at) == Some(&b'\\') && b.get(at + 1) == Some(&b'\n') {
+        at += 2;
+    }
+    at
 }
 
 /// Opens one nesting level inside a quote or arithmetic. The level belongs to
@@ -315,16 +337,24 @@ fn open(depth: &mut usize, start_at_zero: &mut usize, stack: &mut Vec<Frame>, fr
 /// every quote; the `&` of `>&`, `<&` and `&>` and the `|` of `>|` are
 /// redirections, not separators.
 fn scan(src: &str) -> Vec<Segment> {
-    scan_open_heredocs(src).0
+    scan_heredocs(src).segments
 }
 
 /// [`scan`], and the delimiters of the here-documents left open at the end
 /// of `src` (no line holds the delimiter), in the order bash reads their
 /// bodies.
+#[cfg(test)]
 fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
+    let r = scan_heredocs(src);
+    (r.segments, r.left_open)
+}
+
+fn scan_heredocs(src: &str) -> ScanResult {
     let b = src.as_bytes();
     let mut segments = Vec::new();
     let mut left_open: Vec<Vec<u8>> = Vec::new();
+    let mut rewrites: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut unterminated_heredoc = false;
     let mut seg = Segment {
         start: 0,
         end: 0,
@@ -368,7 +398,7 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
         if c == b'$'
             && next == Some(b'(')
             && b.get(i + 2) == Some(&b'(')
-            && !matches!(stack.last(), Some(Frame::Single))
+            && !matches!(stack.last(), Some(Frame::Single | Frame::AnsiC))
         {
             stack.push(Frame::Arith {
                 start: i,
@@ -386,9 +416,22 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
                     popped = true;
                 }
             }
-            Some(Frame::Double(_)) | Some(Frame::Param(_)) | Some(Frame::Arith { .. }) => {
+            Some(Frame::AnsiC) => {
+                if c == b'\\' {
+                    i += 2;
+                    word_start = false;
+                    continue;
+                }
+                if c == b'\'' {
+                    stack.pop();
+                    popped = true;
+                }
+            }
+            Some(Frame::Double(_)) | Some(Frame::Param { .. }) | Some(Frame::Arith { .. }) => {
                 let arith = matches!(stack.last(), Some(Frame::Arith { .. }));
-                let param = matches!(stack.last(), Some(Frame::Param(_)));
+                let param = matches!(stack.last(), Some(Frame::Param { .. }));
+                let unquoted_param =
+                    matches!(stack.last(), Some(Frame::Param { quoted: false, .. }));
                 match c {
                     b'\\' => i += 1,
                     b'(' if arith => {
@@ -418,7 +461,7 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
                         popped = true;
                     }
                     b'"' if arith || param => stack.push(Frame::Double(i)),
-                    b'\'' if arith => stack.push(Frame::Single),
+                    b'\'' if arith || unquoted_param => stack.push(Frame::Single),
                     b'"' => {
                         stack.pop();
                         popped = true;
@@ -452,31 +495,100 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
                         );
                     }
                     b'$' if next == Some(b'{') => {
-                        open(&mut depth, &mut start_at_zero, &mut stack, Frame::Param(i));
+                        open(
+                            &mut depth,
+                            &mut start_at_zero,
+                            &mut stack,
+                            Frame::Param {
+                                start: i,
+                                quoted: !arith && !unquoted_param,
+                            },
+                        );
+                    }
+                    b'$' if arith || unquoted_param => {
+                        let p = skip_line_continuations(b, i + 1);
+                        match b.get(p) {
+                            Some(b'$') => {
+                                i = p + 1;
+                                word_start = false;
+                                continue;
+                            }
+                            Some(b'\'') => {
+                                stack.push(Frame::AnsiC);
+                                i = p + 1;
+                                word_start = false;
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     _ => {}
                 }
             }
             None | Some(Frame::Sub { .. }) => match c {
-                // `<<<` is a here-string: no body follows.
-                b'<' if b[i..].starts_with(b"<<<") => {
-                    i += 3;
-                    word_start = false;
-                    continue;
-                }
-                b'<' if next == Some(b'<') => {
-                    let (delim, strip, end) = heredoc_word(b, i + 2);
-                    if let Some(delim) = delim {
-                        pending.push((delim, strip));
+                b'<' => {
+                    let p = skip_line_continuations(b, i + 1);
+                    if b.get(p) == Some(&b'<') {
+                        // `<<<` is a here-string: no body follows.
+                        let q = skip_line_continuations(b, p + 1);
+                        if b.get(q) == Some(&b'<') {
+                            i = q + 1;
+                            word_start = false;
+                            continue;
+                        }
+                        let in_backtick = stack
+                            .iter()
+                            .any(|f| matches!(f, Frame::Sub { backtick: true, .. }));
+                        let parsed = heredoc_word_full(b, p + 1);
+                        if let Some(delim) = parsed.delim {
+                            pending.push((delim, parsed.strip));
+                        }
+                        if parsed.unterminated {
+                            unterminated_heredoc = true;
+                        }
+                        if !in_backtick {
+                            rewrites.extend(parsed.rewrites);
+                        }
+                        i = parsed.end;
+                        word_start = false;
+                        continue;
                     }
-                    i = end;
-                    word_start = false;
-                    continue;
                 }
                 b'\\' => {
                     i += 2;
                     word_start = false;
                     continue;
+                }
+                b'$' => {
+                    let p = skip_line_continuations(b, i + 1);
+                    match b.get(p) {
+                        Some(b'$') => {
+                            i = p + 1;
+                            word_start = false;
+                            continue;
+                        }
+                        Some(b'\'') => {
+                            stack.push(Frame::AnsiC);
+                            i = p + 1;
+                            word_start = false;
+                            continue;
+                        }
+                        Some(b'{') => {
+                            if depth == 0 {
+                                start_at_zero = i;
+                            }
+                            depth += 1;
+                            stack.push(Frame::Param {
+                                start: i,
+                                quoted: false,
+                            });
+                            over(depth, start_at_zero, &mut seg);
+                            i = p + 1;
+                            word_start = false;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 b'\'' => stack.push(Frame::Single),
                 b'"' => stack.push(Frame::Double(i)),
@@ -494,6 +606,17 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
                 }
                 b'`' if matches!(stack.last(), Some(Frame::Sub { backtick: true, .. })) => {
                     depth = depth.saturating_sub(1)
+                }
+                b'`' => {
+                    if depth == 0 {
+                        start_at_zero = i;
+                    }
+                    let level = depth + 1;
+                    depth += 1;
+                    stack.push(Frame::Sub {
+                        level,
+                        backtick: true,
+                    });
                 }
                 b'}' | b')' => depth = depth.saturating_sub(1),
                 b'\n' | b';' | b'&' | b'|' if depth == 0 && stack.is_empty() => {
@@ -564,7 +687,208 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
     close(seg, b.len().max(seg.start), &mut segments);
     // Opened on the last line, with no newline after it to start the body.
     left_open.extend(pending.into_iter().map(|(d, _)| d));
-    (segments, left_open)
+    ScanResult {
+        segments,
+        left_open,
+        rewrites,
+        unterminated_heredoc,
+    }
+}
+
+struct HereDocWord {
+    delim: Option<Vec<u8>>,
+    strip: bool,
+    end: usize,
+    rewrites: Vec<(usize, usize, Vec<u8>)>,
+    unterminated: bool,
+}
+
+/// Decodes the escapes inside bash's `$'…'` ANSI-C string into `out`.
+/// A NUL byte produced by an escape terminates this `$'…'` piece, as in bash.
+fn decode_ansi_c(raw: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let Some(&esc) = raw.get(i + 1) else {
+            out.push(b'\\');
+            break;
+        };
+        i += 2;
+        match esc {
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'e' | b'E' => out.push(0x1b),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(0x0b),
+            b'\\' => out.push(b'\\'),
+            b'\'' => out.push(b'\''),
+            b'"' => out.push(b'"'),
+            b'?' => out.push(b'?'),
+            b'0'..=b'7' => {
+                let mut v = u32::from(esc - b'0');
+                for _ in 0..2 {
+                    match raw.get(i) {
+                        Some(&d @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                let byte = (v & 0xff) as u8;
+                if byte == 0 {
+                    break;
+                }
+                out.push(byte);
+            }
+            b'x' => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 2 {
+                    if let Some(d) = raw.get(i).and_then(|&b| hex_digit(b)) {
+                        v = v * 16 + d;
+                        i += 1;
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    out.extend_from_slice(b"\\x");
+                } else {
+                    let byte = (v & 0xff) as u8;
+                    if byte == 0 {
+                        break;
+                    }
+                    out.push(byte);
+                }
+            }
+            b'u' | b'U' => {
+                let max = if esc == b'u' { 4 } else { 8 };
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < max {
+                    if let Some(d) = raw.get(i).and_then(|&b| hex_digit(b)) {
+                        v = v * 16 + d;
+                        i += 1;
+                        n += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    out.push(b'\\');
+                    out.push(esc);
+                } else if v == 0 {
+                    break;
+                } else if let Some(ch) = char::from_u32(v) {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                } else {
+                    // Surrogate or out-of-range scalar: cannot match any UTF-8 line.
+                    out.push(0xff);
+                }
+            }
+            b'c' => {
+                let Some(&ch) = raw.get(i) else {
+                    out.extend_from_slice(b"\\c");
+                    break;
+                };
+                i += 1;
+                if ch == b'\\' && raw.get(i) == Some(&b'\\') {
+                    i += 1;
+                }
+                let byte = if ch == b'?' { 0x7f } else { ch & 0x1f };
+                if byte == 0 {
+                    break;
+                }
+                out.push(byte);
+            }
+            other => {
+                out.push(b'\\');
+                out.push(other);
+            }
+        }
+    }
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
+}
+
+/// Quotes a single-line UTF-8 string into a shell word whose quote-removed
+/// value in `brush-parser` is `s`, always carrying a quoting character so the
+/// here-document body is not expanded.
+fn quote_for_heredoc(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    let mut first = true;
+    for part in s.split('\'') {
+        if !first {
+            out.push_str("\\'");
+        }
+        first = false;
+        if !part.is_empty() {
+            out.push('\'');
+            out.push_str(part);
+            out.push('\'');
+        }
+    }
+    out
+}
+
+/// Rewrites ANSI-C (`$'…'`) and locale (`$"…"`) pieces inside here-document
+/// delimiter words into single-quoted / backslash-escaped equivalents that
+/// `brush-parser` 0.5.0 unquotes to bash's delimiter (loom-guard#18). Returns
+/// `Cow::Borrowed(src)` when nothing needs rewriting.
+pub(crate) fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
+    if !src.contains('<') || !src.contains('$') {
+        return Cow::Borrowed(src);
+    }
+    let rewrites = scan_heredocs(src).rewrites;
+    if rewrites.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    let mut nomatch_id = 0usize;
+    for (start, end, bytes) in rewrites {
+        out.push_str(&src[at..start]);
+        match std::str::from_utf8(&bytes) {
+            Ok(s) if !s.contains('\n') => out.push_str(&quote_for_heredoc(s)),
+            _ => {
+                // A delimiter holding a newline or non-UTF-8 bytes can never
+                // match any line of UTF-8 `src` in bash.
+                let marker = loop {
+                    let cand = format!("__loom_heredoc_nomatch_{nomatch_id}__");
+                    nomatch_id += 1;
+                    if !src.contains(&cand) {
+                        break cand;
+                    }
+                };
+                out.push('\'');
+                out.push_str(&marker);
+                out.push('\'');
+            }
+        }
+        at = end;
+    }
+    out.push_str(&src[at..]);
+    Cow::Owned(out)
 }
 
 /// The heredoc word after `<<` at `at`: its delimiter with quotes and
@@ -574,21 +898,34 @@ fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
 /// quotes are removed (`<<''`) is a delimiter: an empty line ends it.
 ///
 /// The delimiter is the word after quote removal, as bash reads it. A
-/// blank, an operator or a quote inside `'…'` or `"…"` is part of the word,
-/// so `<<'E F'` delimits with `E F`: read as `E`, the line that closes the
-/// body would not be the one bash wants, and the document would look
-/// unterminated to the parser too (loom-guard#16).
-fn heredoc_word(b: &[u8], mut at: usize) -> (Option<Vec<u8>>, bool, usize) {
+/// blank, an operator or a quote inside `'…'`, `"…"`, `$'…'` or `$"…"` is
+/// part of the word, so `<<'E F'` and `<<$'E F'` both delimit with `E F`
+/// (loom-guard#16, loom-guard#18).
+#[cfg(test)]
+fn heredoc_word(b: &[u8], at: usize) -> (Option<Vec<u8>>, bool, usize) {
+    let w = heredoc_word_full(b, at);
+    (w.delim, w.strip, w.end)
+}
+
+fn heredoc_word_full(b: &[u8], mut at: usize) -> HereDocWord {
+    at = skip_line_continuations(b, at);
     let strip = b.get(at) == Some(&b'-');
     if strip {
         at += 1;
     }
-    while matches!(b.get(at), Some(b' ' | b'\t')) {
-        at += 1;
+    loop {
+        at = skip_line_continuations(b, at);
+        if matches!(b.get(at), Some(b' ' | b'\t')) {
+            at += 1;
+        } else {
+            break;
+        }
     }
     let mut delim = Vec::new();
     let mut word = false;
-    // The quote being read, if any.
+    let mut rewrites = Vec::new();
+    let mut unterminated = false;
+    // The quote being read, if any (`'` or `"`).
     let mut quote: Option<u8> = None;
     while let Some(&c) = b.get(at) {
         if quote.is_none()
@@ -613,6 +950,83 @@ fn heredoc_word(b: &[u8], mut at: usize) -> (Option<Vec<u8>>, bool, usize) {
             word = true;
             continue;
         }
+        if quote.is_none() && c == b'$' {
+            let p = skip_line_continuations(b, at + 1);
+            match b.get(p) {
+                // `$$` is a parameter of its own; whatever follows it starts
+                // nothing (`$$'E F'` is `$$` + `'E F'`, `$$$'E F'` is `$$` + `$'E F'`).
+                Some(b'$') => {
+                    delim.extend_from_slice(b"$$");
+                    word = true;
+                    at = p + 1;
+                    continue;
+                }
+                Some(b'\'') => {
+                    let piece_start = at;
+                    let raw_start = p + 1;
+                    let mut j = raw_start;
+                    let mut closed = false;
+                    while j < b.len() {
+                        if b[j] == b'\\' && j + 1 < b.len() {
+                            j += 2;
+                        } else if b[j] == b'\'' {
+                            closed = true;
+                            break;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    let mut piece = Vec::new();
+                    decode_ansi_c(&b[raw_start..j], &mut piece);
+                    delim.extend_from_slice(&piece);
+                    word = true;
+                    if closed {
+                        let piece_end = j + 1;
+                        rewrites.push((piece_start, piece_end, piece));
+                        at = piece_end;
+                    } else {
+                        unterminated = true;
+                        at = b.len();
+                    }
+                    continue;
+                }
+                Some(b'"') => {
+                    let piece_start = at;
+                    let mut j = p + 1;
+                    let mut closed = false;
+                    let mut piece = Vec::new();
+                    while j < b.len() {
+                        if b[j] == b'\\'
+                            && b.get(j + 1)
+                                .is_some_and(|&n| matches!(n, b'$' | b'`' | b'"' | b'\\' | b'\n'))
+                        {
+                            if b[j + 1] != b'\n' {
+                                piece.push(b[j + 1]);
+                            }
+                            j += 2;
+                        } else if b[j] == b'"' {
+                            closed = true;
+                            break;
+                        } else {
+                            piece.push(b[j]);
+                            j += 1;
+                        }
+                    }
+                    delim.extend_from_slice(&piece);
+                    word = true;
+                    if closed {
+                        let piece_end = j + 1;
+                        rewrites.push((piece_start, piece_end, piece));
+                        at = piece_end;
+                    } else {
+                        unterminated = true;
+                        at = b.len();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match c {
             // A quote opens or closes one; the other kind is text inside it.
             b'\'' | b'"' if quote.is_none_or(|q| q == c) => {
@@ -623,7 +1037,19 @@ fn heredoc_word(b: &[u8], mut at: usize) -> (Option<Vec<u8>>, bool, usize) {
         word = true;
         at += 1;
     }
-    (word.then_some(delim), strip, at)
+    if quote.is_some() {
+        unterminated = true;
+    }
+    if unterminated {
+        rewrites.clear();
+    }
+    HereDocWord {
+        delim: word.then_some(delim),
+        strip,
+        end: at,
+        rewrites,
+        unterminated,
+    }
 }
 
 /// From the newline at `nl`, skips each pending heredoc body in turn and
@@ -753,14 +1179,16 @@ const FALLBACK_MAX_LINES: usize = 200;
 /// as an error: it warns, reads the body to the end of the input, and runs
 /// the commands around it. `None` when none is left open.
 fn close_heredocs(src: &str) -> Option<String> {
-    let open = scan_open_heredocs(src).1;
-    if open.is_empty() {
+    let norm = normalize_heredoc_delimiters(src);
+    let scan = scan_heredocs(&norm);
+    if scan.unterminated_heredoc || scan.left_open.is_empty() {
         return None;
     }
+    let open = scan.left_open;
     let mut out =
-        String::with_capacity(src.len() + open.iter().map(|d| d.len() + 2).sum::<usize>());
-    out.push_str(src);
-    if !src.ends_with('\n') {
+        String::with_capacity(norm.len() + open.iter().map(|d| d.len() + 2).sum::<usize>());
+    out.push_str(&norm);
+    if !norm.ends_with('\n') {
         out.push('\n');
     }
     for delim in open {
@@ -1077,6 +1505,63 @@ mod tests {
         assert_eq!(close_heredocs("cat <<; echo hi"), None);
         // A syntax error elsewhere is not mended.
         assert!(parse::parse_program(&close_heredocs("echo ); <<E").unwrap()).is_err());
+    }
+
+    /// loom-guard#18: ANSI-C (`$'…'`) and locale (`$"…"`) quoting in a
+    /// here-document delimiter decode to bash's delimiter, and closed documents
+    /// parse cleanly while `$E F` stays body prose.
+    #[test]
+    fn ansi_c_heredoc_delimiter_matches_bash() {
+        let word = |src: &str| heredoc_word(src.as_bytes(), src.find('<').unwrap() + 2);
+        let delim = |src: &str| String::from_utf8_lossy(&word(src).0.unwrap()).into_owned();
+        for (src, want) in [
+            ("<<$'E F'", "E F"),
+            ("<<$'E\\'F'", "E'F"),
+            ("<<$'E\\\\F'", "E\\F"),
+            ("<<$'E\\tF'", "E\tF"),
+            ("<<$'E\\x20F'", "E F"),
+            ("<<$'E\\040F'", "E F"),
+            ("<<$'\\u0041B'", "AB"),
+            ("<<$'\\U00000041B'", "AB"),
+            ("<<$'\\u00e9'", "é"),
+            ("<<$'\\xc3\\xa9'", "é"),
+            ("<<$'\\a\\b\\e\\E\\f\\r\\v\\?\\\"'", "\x07\x08\x1b\x1b\x0c\r\x0b?\""),
+            ("<<$'\\cB'", "\x02"),
+            ("<<$'\\c\\\\X'", "\x1cX"),
+            ("<<$'\\c\\n'", "\x1cn"),
+            ("<<$'A\\zB'", "A\\zB"),
+            ("<<$'a\\\nb'", "a\\\nb"),
+            ("<<A$'B\\0C'D", "ABD"),
+            ("<<$''", ""),
+            ("<<A$'B C'D", "AB CD"),
+            ("<<$'A'$'B'", "AB"),
+            ("<<$\"E F\"", "E F"),
+            ("<<$\"E\\\"F\"", "E\"F"),
+            ("<<$\"E\\ F\"", "E\\ F"),
+            ("<<$\"E\\\nF\"", "EF"),
+            ("<<$\"\"", ""),
+            ("<<$$'E F'", "$$E F"),
+            ("<<$$$'E F'", "$$E F"),
+            ("<<\\$'E F'", "$E F"),
+            ("<<\\$$'E F'", "$E F"),
+            ("<<'$'$'E F'", "$E F"),
+            ("<<\"$\"'E F'", "$E F"),
+            ("<<\"$'E F'\"", "$'E F'"),
+            ("<<$\\\n'E F'", "E F"),
+            ("<<\\\n$'E F'", "E F"),
+        ] {
+            assert_eq!(delim(src), want, "{src:?}");
+            assert_eq!(word(src).2, src.len(), "{src:?}");
+        }
+        assert!(left_open("cat <<$'E F'\nbody\nE F\necho hi").is_empty());
+        assert_eq!(left_open("cat <<$'E F'\nbody\n$E F\necho hi"), ["E F"]);
+        assert_eq!(left_open("cat <<$'E F'\nbody\n$E F\nE F\ncat <<G"), ["G"]);
+        assert_eq!(left_open("cat <<$'E F'; echo hi"), ["E F"]);
+        assert!(parse::parse_program("cat <<$'E F'\nbody\nE F\necho hi").is_ok());
+        assert!(parse::parse_program("cat <<$'E F'\nbody\n$E F\necho hi").is_err());
+        assert!(parse::parse_program(&close_heredocs("cat <<$'E F'; echo hi").unwrap()).is_ok());
+        assert!(parse::parse_program(&close_heredocs("cat <<$'E\\nF'; echo hi").unwrap()).is_ok());
+        assert_eq!(close_heredocs("cat <<$'a\\'b; echo hi"), None);
     }
 
     #[test]
