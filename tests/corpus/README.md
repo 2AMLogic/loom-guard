@@ -36,7 +36,10 @@ every decoded command is unchanged.
   word after quote removal; and 25 with source `loom-guard#23`
   ([loom-guard#23](https://github.com/2AMLogic/loom-guard/issues/23)), a
   `cd` to a path that exists but cannot be entered (`/dev/null`, a file),
-  which bash fails, keeping the cwd. They are not in Loom's file. The
+  which bash fails, keeping the cwd; and 9 with source `loom-guard#25`
+  ([loom-guard#25](https://github.com/2AMLogic/loom-guard/issues/25)), a
+  relative write after a `cd` that fails in a chain (a missing operand) or
+  with `HOME=`/`OLDPWD=` on it. They are not in Loom's file. The
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
