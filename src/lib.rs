@@ -154,37 +154,23 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let exists = |p: &str| probe.exists(p);
     let enterable = |p: &str| probe.enterable(p);
     let physical = |p: &str| probe.physical(p);
-    let (mut walked, failed) = match without_deep_segments(&req.command) {
-        // Nesting past the bound would overflow the parser's stack (and so
-        // could more openers than MAX_OPENERS, if the scan misreads the
-        // quoting). Each
-        // top-level segment under the bound is still judged; only the text
-        // from where a segment gets too deep to that segment's end is dropped
-        // (see `without_deep_segments`). As after a parse error, only the
-        // catastrophic tier may enforce.
-        Some(rest) => {
-            // A head that does not parse where it stands (`! ` before the
-            // block) is dropped too, before falling back to whole lines.
-            let parsed = parse::parse_program(&rest).or_else(|_| {
-                let bare = without_deep_segments_with(&req.command, false).unwrap_or_default();
-                parse::parse_program(&bare)
-            });
-            let mut w = match parsed {
-                Ok(node) => walk::walk(&node, cwd, home, &exists, &enterable, &physical),
-                Err(_) => fallback_walk(&rest, cwd, home, &exists, &enterable, &physical),
-            };
-            w.note("nesting-depth");
-            (w, true)
+    let (mut walked, failed) = match normalize_heredoc_delimiters_all(&req.command) {
+        NormalizedHeredocs::Single(norm) => {
+            walk_normalized(&norm, cwd, home, &exists, &enterable, &physical)
         }
-        None => match parse::parse_program(&req.command) {
-            Ok(node) => (walk::walk(&node, cwd, home, &exists, &enterable, &physical), false),
-            Err(_) => {
-                (fallback_walk(&req.command, cwd, home, &exists, &enterable, &physical), true)
+        NormalizedHeredocs::Ambiguous(candidates) => {
+            let mut merged = walk::Walk::default();
+            for cand in &candidates {
+                let (w, _) = walk_normalized(cand, cwd, home, &exists, &enterable, &physical);
+                merged.extend(w);
             }
-        },
+            merged.note("heredoc-locale-delim");
+            (merged, true)
+        }
     };
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);
     let hits = rules::check_all(&req.command, &mut walked, &ctx);
+    let ambiguous_heredoc = walked.unresolved.contains(&"heredoc-locale-delim");
 
     let mut matches: Vec<Match> = hits
         .iter()
@@ -195,10 +181,8 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
             mode: r.mode_in(cfg),
             action: r.action,
         })
-        // After a parse failure only the catastrophic tier may enforce, and
-        // only on the text the fallback judged; everything else is logged.
         .map(|mut m| {
-            if failed && m.tier != Tier::Catastrophic {
+            if (failed || ambiguous_heredoc) && m.tier != Tier::Catastrophic {
                 m.mode = Mode::Log;
             }
             m
@@ -290,13 +274,34 @@ impl Frame {
     }
 }
 
-/// Result of scanning a command once for nesting segments, open here-documents,
-/// and delimiter pieces that need rewriting for `brush-parser` (loom-guard#18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnicodeLocale {
+    Utf8,
+    Posix,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnicodeDelimMode {
+    Utf8,
+    Posix,
+    Either,
+}
+
+struct PendingHereDoc {
+    utf8_delim: Vec<u8>,
+    posix_delim: Option<Vec<u8>>,
+    strip: bool,
+    in_backtick: bool,
+    utf8_rewrites: Vec<(usize, usize, Vec<u8>)>,
+    posix_rewrites: Vec<(usize, usize, Vec<u8>)>,
+}
+
 struct ScanResult {
     segments: Vec<Segment>,
     left_open: Vec<Vec<u8>>,
     rewrites: Vec<(usize, usize, Vec<u8>)>,
     unterminated_heredoc: bool,
+    ambiguous_unicode_delim: bool,
 }
 
 /// Whether [`scan`] is reading code: unquoted, or inside a substitution.
@@ -337,7 +342,7 @@ fn open(depth: &mut usize, start_at_zero: &mut usize, stack: &mut Vec<Frame>, fr
 /// every quote; the `&` of `>&`, `<&` and `&>` and the `|` of `>|` are
 /// redirections, not separators.
 fn scan(src: &str) -> Vec<Segment> {
-    scan_heredocs(src).segments
+    scan_heredocs(src, UnicodeDelimMode::Utf8).segments
 }
 
 /// [`scan`], and the delimiters of the here-documents left open at the end
@@ -345,16 +350,17 @@ fn scan(src: &str) -> Vec<Segment> {
 /// bodies.
 #[cfg(test)]
 fn scan_open_heredocs(src: &str) -> (Vec<Segment>, Vec<Vec<u8>>) {
-    let r = scan_heredocs(src);
+    let r = scan_heredocs(src, UnicodeDelimMode::Utf8);
     (r.segments, r.left_open)
 }
 
-fn scan_heredocs(src: &str) -> ScanResult {
+fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
     let b = src.as_bytes();
     let mut segments = Vec::new();
     let mut left_open: Vec<Vec<u8>> = Vec::new();
     let mut rewrites: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     let mut unterminated_heredoc = false;
+    let mut ambiguous_unicode_delim = false;
     let mut seg = Segment {
         start: 0,
         end: 0,
@@ -364,8 +370,7 @@ fn scan_heredocs(src: &str) -> ScanResult {
     let mut start_at_zero = 0;
     let mut i = 0;
     let mut word_start = true;
-    // Heredocs opened on the current line: (delimiter, strip leading tabs).
-    let mut pending: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut pending: Vec<PendingHereDoc> = Vec::new();
     // The quotes and expansions being read, innermost last.
     let mut stack: Vec<Frame> = Vec::new();
     let over = |depth: usize, start_at_zero: usize, seg: &mut Segment| {
@@ -380,11 +385,30 @@ fn scan_heredocs(src: &str) -> ScanResult {
         if b[i] == b'\n' && !pending.is_empty() && in_code(&stack) {
             // The bodies belong to this segment; the newline that ends the
             // last delimiter line is the separator.
-            let (end, closed) = skip_heredoc_bodies(b, i, &pending);
+            let (end, closed, choices) = skip_heredoc_bodies(b, i, &pending, mode);
+            for (idx, p) in pending.iter().enumerate() {
+                if !p.in_backtick {
+                    let chosen = choices.get(idx).copied().unwrap_or(match mode {
+                        UnicodeDelimMode::Posix => UnicodeLocale::Posix,
+                        UnicodeDelimMode::Utf8 | UnicodeDelimMode::Either => UnicodeLocale::Utf8,
+                    });
+                    if chosen == UnicodeLocale::Posix && p.posix_delim.is_some() {
+                        rewrites.extend(p.posix_rewrites.iter().cloned());
+                    } else {
+                        rewrites.extend(p.utf8_rewrites.iter().cloned());
+                    }
+                }
+            }
             if end >= b.len() {
                 // A body that never ends runs to the end of the input, and
                 // so hides every delimiter opened after it.
-                left_open.extend(pending[closed..].iter().map(|(d, _)| d.clone()));
+                for p in &pending[closed..] {
+                    let delim = match mode {
+                        UnicodeDelimMode::Posix => p.posix_delim.as_ref().unwrap_or(&p.utf8_delim),
+                        UnicodeDelimMode::Utf8 | UnicodeDelimMode::Either => &p.utf8_delim,
+                    };
+                    left_open.push(delim.clone());
+                }
             }
             i = end;
             pending.clear();
@@ -540,14 +564,21 @@ fn scan_heredocs(src: &str) -> ScanResult {
                             .iter()
                             .any(|f| matches!(f, Frame::Sub { backtick: true, .. }));
                         let parsed = heredoc_word_full(b, p + 1);
-                        if let Some(delim) = parsed.delim {
-                            pending.push((delim, parsed.strip));
-                        }
                         if parsed.unterminated {
                             unterminated_heredoc = true;
                         }
-                        if !in_backtick {
-                            rewrites.extend(parsed.rewrites);
+                        if parsed.posix_delim.is_some() && !in_backtick {
+                            ambiguous_unicode_delim = true;
+                        }
+                        if let Some(utf8_delim) = parsed.delim {
+                            pending.push(PendingHereDoc {
+                                utf8_delim,
+                                posix_delim: parsed.posix_delim,
+                                strip: parsed.strip,
+                                in_backtick,
+                                utf8_rewrites: parsed.rewrites,
+                                posix_rewrites: parsed.posix_rewrites,
+                            });
                         }
                         i = parsed.end;
                         word_start = false;
@@ -685,27 +716,41 @@ fn scan_heredocs(src: &str) -> ScanResult {
         i += 1;
     }
     close(seg, b.len().max(seg.start), &mut segments);
-    // Opened on the last line, with no newline after it to start the body.
-    left_open.extend(pending.into_iter().map(|(d, _)| d));
+    for p in pending {
+        if !p.in_backtick {
+            if mode == UnicodeDelimMode::Posix && p.posix_delim.is_some() {
+                rewrites.extend(p.posix_rewrites);
+            } else {
+                rewrites.extend(p.utf8_rewrites);
+            }
+        }
+        let delim = match mode {
+            UnicodeDelimMode::Posix => p.posix_delim.unwrap_or(p.utf8_delim),
+            UnicodeDelimMode::Utf8 | UnicodeDelimMode::Either => p.utf8_delim,
+        };
+        left_open.push(delim);
+    }
     ScanResult {
         segments,
         left_open,
         rewrites,
         unterminated_heredoc,
+        ambiguous_unicode_delim,
     }
 }
 
 struct HereDocWord {
     delim: Option<Vec<u8>>,
+    posix_delim: Option<Vec<u8>>,
     strip: bool,
     end: usize,
     rewrites: Vec<(usize, usize, Vec<u8>)>,
+    posix_rewrites: Vec<(usize, usize, Vec<u8>)>,
     unterminated: bool,
 }
 
-/// Decodes the escapes inside bash's `$'…'` ANSI-C string into `out`.
-/// A NUL byte produced by an escape terminates this `$'…'` piece, as in bash.
-fn decode_ansi_c(raw: &[u8], out: &mut Vec<u8>) {
+fn decode_ansi_c(raw: &[u8], out: &mut Vec<u8>, locale: UnicodeLocale) -> bool {
+    let mut ambiguous = false;
     let mut i = 0;
     while i < raw.len() {
         if raw[i] != b'\\' {
@@ -788,12 +833,29 @@ fn decode_ansi_c(raw: &[u8], out: &mut Vec<u8>) {
                     out.push(esc);
                 } else if v == 0 {
                     break;
-                } else if let Some(ch) = char::from_u32(v) {
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                } else if v <= 0x7f {
+                    out.push(v as u8);
+                } else if v > 0x7fff_ffff {
                 } else {
-                    // Surrogate or out-of-range scalar: cannot match any UTF-8 line.
-                    out.push(0xff);
+                    ambiguous = true;
+                    match locale {
+                        UnicodeLocale::Utf8 => {
+                            if let Some(ch) = char::from_u32(v) {
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            } else {
+                                out.push(0xff);
+                            }
+                        }
+                        UnicodeLocale::Posix => {
+                            let s = if v <= 0xffff {
+                                format!("\\u{v:04X}")
+                            } else {
+                                format!("\\U{v:08X}")
+                            };
+                            out.extend_from_slice(s.as_bytes());
+                        }
+                    }
                 }
             }
             b'c' => {
@@ -817,6 +879,7 @@ fn decode_ansi_c(raw: &[u8], out: &mut Vec<u8>) {
             }
         }
     }
+    ambiguous
 }
 
 fn hex_digit(b: u8) -> Option<u32> {
@@ -851,28 +914,20 @@ fn quote_for_heredoc(s: &str) -> String {
     out
 }
 
-/// Rewrites ANSI-C (`$'…'`) and locale (`$"…"`) pieces inside here-document
-/// delimiter words into single-quoted / backslash-escaped equivalents that
-/// `brush-parser` 0.5.0 unquotes to bash's delimiter (loom-guard#18). Returns
-/// `Cow::Borrowed(src)` when nothing needs rewriting.
-pub(crate) fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
-    if !src.contains('<') || !src.contains('$') {
-        return Cow::Borrowed(src);
-    }
-    let rewrites = scan_heredocs(src).rewrites;
-    if rewrites.is_empty() {
-        return Cow::Borrowed(src);
-    }
+pub(crate) enum NormalizedHeredocs<'a> {
+    Single(Cow<'a, str>),
+    Ambiguous(Vec<String>),
+}
+
+fn apply_rewrites(src: &str, rewrites: &[(usize, usize, Vec<u8>)]) -> String {
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
     let mut nomatch_id = 0usize;
     for (start, end, bytes) in rewrites {
-        out.push_str(&src[at..start]);
-        match std::str::from_utf8(&bytes) {
+        out.push_str(&src[at..*start]);
+        match std::str::from_utf8(bytes) {
             Ok(s) if !s.contains('\n') => out.push_str(&quote_for_heredoc(s)),
             _ => {
-                // A delimiter holding a newline or non-UTF-8 bytes can never
-                // match any line of UTF-8 `src` in bash.
                 let marker = loop {
                     let cand = format!("__loom_heredoc_nomatch_{nomatch_id}__");
                     nomatch_id += 1;
@@ -885,10 +940,47 @@ pub(crate) fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
                 out.push('\'');
             }
         }
-        at = end;
+        at = *end;
     }
     out.push_str(&src[at..]);
-    Cow::Owned(out)
+    out
+}
+
+pub(crate) fn normalize_heredoc_delimiters_all(src: &str) -> NormalizedHeredocs<'_> {
+    if !src.contains('<') || !src.contains('$') {
+        return NormalizedHeredocs::Single(Cow::Borrowed(src));
+    }
+    let utf8_scan = scan_heredocs(src, UnicodeDelimMode::Utf8);
+    if !utf8_scan.ambiguous_unicode_delim {
+        if utf8_scan.rewrites.is_empty() {
+            return NormalizedHeredocs::Single(Cow::Borrowed(src));
+        }
+        return NormalizedHeredocs::Single(Cow::Owned(apply_rewrites(src, &utf8_scan.rewrites)));
+    }
+    let utf8 = apply_rewrites(src, &utf8_scan.rewrites);
+    let posix_scan = scan_heredocs(src, UnicodeDelimMode::Posix);
+    let posix = apply_rewrites(src, &posix_scan.rewrites);
+    if posix == utf8 {
+        return NormalizedHeredocs::Single(Cow::Owned(utf8));
+    }
+    let either_scan = scan_heredocs(src, UnicodeDelimMode::Either);
+    let either = apply_rewrites(src, &either_scan.rewrites);
+    let mut candidates = vec![utf8, posix];
+    if !candidates.contains(&either) {
+        candidates.push(either);
+    }
+    NormalizedHeredocs::Ambiguous(candidates)
+}
+
+pub(crate) fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
+    if !src.contains('<') || !src.contains('$') {
+        return Cow::Borrowed(src);
+    }
+    let rewrites = scan_heredocs(src, UnicodeDelimMode::Utf8).rewrites;
+    if rewrites.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    Cow::Owned(apply_rewrites(src, &rewrites))
 }
 
 /// The heredoc word after `<<` at `at`: its delimiter with quotes and
@@ -907,7 +999,26 @@ fn heredoc_word(b: &[u8], at: usize) -> (Option<Vec<u8>>, bool, usize) {
     (w.delim, w.strip, w.end)
 }
 
-fn heredoc_word_full(b: &[u8], mut at: usize) -> HereDocWord {
+fn is_matchable_delim(delim: &[u8]) -> bool {
+    std::str::from_utf8(delim).is_ok_and(|s| !s.contains('\n'))
+}
+
+fn heredoc_word_full(b: &[u8], at: usize) -> HereDocWord {
+    let (mut w, ambig) = heredoc_word_with_locale(b, at, UnicodeLocale::Utf8);
+    if ambig && !w.unterminated {
+        let (posix, _) = heredoc_word_with_locale(b, at, UnicodeLocale::Posix);
+        if let (Some(u_delim), Some(p_delim)) = (&w.delim, posix.delim) {
+            if u_delim != &p_delim && (is_matchable_delim(u_delim) || is_matchable_delim(&p_delim))
+            {
+                w.posix_delim = Some(p_delim);
+                w.posix_rewrites = posix.rewrites;
+            }
+        }
+    }
+    w
+}
+
+fn heredoc_word_with_locale(b: &[u8], mut at: usize, locale: UnicodeLocale) -> (HereDocWord, bool) {
     at = skip_line_continuations(b, at);
     let strip = b.get(at) == Some(&b'-');
     if strip {
@@ -925,6 +1036,7 @@ fn heredoc_word_full(b: &[u8], mut at: usize) -> HereDocWord {
     let mut word = false;
     let mut rewrites = Vec::new();
     let mut unterminated = false;
+    let mut ambiguous = false;
     // The quote being read, if any (`'` or `"`).
     let mut quote: Option<u8> = None;
     while let Some(&c) = b.get(at) {
@@ -977,7 +1089,7 @@ fn heredoc_word_full(b: &[u8], mut at: usize) -> HereDocWord {
                         }
                     }
                     let mut piece = Vec::new();
-                    decode_ansi_c(&b[raw_start..j], &mut piece);
+                    ambiguous |= decode_ansi_c(&b[raw_start..j], &mut piece, locale);
                     delim.extend_from_slice(&piece);
                     word = true;
                     if closed {
@@ -1043,27 +1155,32 @@ fn heredoc_word_full(b: &[u8], mut at: usize) -> HereDocWord {
     if unterminated {
         rewrites.clear();
     }
-    HereDocWord {
-        delim: word.then_some(delim),
-        strip,
-        end: at,
-        rewrites,
-        unterminated,
-    }
+    (
+        HereDocWord {
+            delim: word.then_some(delim),
+            posix_delim: None,
+            strip,
+            end: at,
+            rewrites,
+            posix_rewrites: Vec::new(),
+            unterminated,
+        },
+        ambiguous,
+    )
 }
 
-/// From the newline at `nl`, skips each pending heredoc body in turn and
-/// returns the offset of the newline that ends the last delimiter line (or
-/// the end of the input if a body is never closed), and how many bodies
-/// were closed before that.
-fn skip_heredoc_bodies(b: &[u8], nl: usize, pending: &[(Vec<u8>, bool)]) -> (usize, usize) {
+fn skip_heredoc_bodies(
+    b: &[u8],
+    nl: usize,
+    pending: &[PendingHereDoc],
+    mode: UnicodeDelimMode,
+) -> (usize, usize, Vec<UnicodeLocale>) {
     let mut end = nl;
-    for (n, (delim, strip)) in pending.iter().enumerate() {
+    let mut choices = Vec::with_capacity(pending.len());
+    for (n, p) in pending.iter().enumerate() {
         loop {
-            // Nothing follows the last newline: there is no line left that
-            // could hold the delimiter (not even an empty one).
             if end + 1 >= b.len() {
-                return (b.len(), n);
+                return (b.len(), n, choices);
             }
             let start = end + 1;
             let stop = b[start..]
@@ -1072,17 +1189,41 @@ fn skip_heredoc_bodies(b: &[u8], nl: usize, pending: &[(Vec<u8>, bool)]) -> (usi
                 .map_or(b.len(), |k| start + k);
             end = stop;
             let mut line = &b[start..stop];
-            if *strip {
+            if p.strip {
                 while let [b'\t', rest @ ..] = line {
                     line = rest;
                 }
             }
-            if line == delim.as_slice() {
-                break;
+            match mode {
+                UnicodeDelimMode::Utf8 => {
+                    if line == p.utf8_delim.as_slice() {
+                        choices.push(UnicodeLocale::Utf8);
+                        break;
+                    }
+                }
+                UnicodeDelimMode::Posix => {
+                    let target = p.posix_delim.as_deref().unwrap_or(&p.utf8_delim);
+                    if line == target {
+                        choices.push(UnicodeLocale::Posix);
+                        break;
+                    }
+                }
+                UnicodeDelimMode::Either => {
+                    if line == p.utf8_delim.as_slice() {
+                        choices.push(UnicodeLocale::Utf8);
+                        break;
+                    }
+                    if let Some(posix) = p.posix_delim.as_deref() {
+                        if line == posix {
+                            choices.push(UnicodeLocale::Posix);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
-    (end, pending.len())
+    (end, pending.len(), choices)
 }
 
 /// Openers in `b` with nothing skipped: `{`, `(`, and the words `if`,
@@ -1174,20 +1315,21 @@ fn without_deep_segments_with(src: &str, keep_head: bool) -> Option<String> {
 /// Longest input, in lines, the fallback tries prefixes of.
 const FALLBACK_MAX_LINES: usize = 200;
 
-/// `src` with a line holding its delimiter added after it for each
-/// here-document left open at the end of the input. Bash does not treat one
-/// as an error: it warns, reads the body to the end of the input, and runs
-/// the commands around it. `None` when none is left open.
+#[cfg(test)]
 fn close_heredocs(src: &str) -> Option<String> {
     let norm = normalize_heredoc_delimiters(src);
-    let scan = scan_heredocs(&norm);
+    close_heredocs_raw(&norm)
+}
+
+pub(crate) fn close_heredocs_raw(norm: &str) -> Option<String> {
+    let scan = scan_heredocs(norm, UnicodeDelimMode::Utf8);
     if scan.unterminated_heredoc || scan.left_open.is_empty() {
         return None;
     }
     let open = scan.left_open;
     let mut out =
         String::with_capacity(norm.len() + open.iter().map(|d| d.len() + 2).sum::<usize>());
-    out.push_str(&norm);
+    out.push_str(norm);
     if !norm.ends_with('\n') {
         out.push('\n');
     }
@@ -1198,18 +1340,35 @@ fn close_heredocs(src: &str) -> Option<String> {
     Some(out)
 }
 
-/// After a top-level parse error, judge what bash would run.
-///
-/// A here-document left open is not a syntax error: bash warns, reads the
-/// body to the end of the input and runs the commands around it. So the
-/// command is first judged as bash reads it, with each such body closed at
-/// the end ([`close_heredocs`]); every body line stays prose.
-///
-/// Otherwise, judge the longest prefix of whole lines that parses: bash runs
-/// the complete commands before a syntax error, then stops (loom ADR 0028
-/// §2). Lines are not judged one by one, since a line inside a heredoc body
-/// is prose, not a command.
-fn fallback_walk(
+fn walk_normalized(
+    norm: &str,
+    cwd: Option<&str>,
+    home: Option<&str>,
+    exists: &dyn Fn(&str) -> bool,
+    enterable: &dyn Fn(&str) -> bool,
+    physical: &dyn Fn(&str) -> String,
+) -> (walk::Walk, bool) {
+    match without_deep_segments(norm) {
+        Some(rest) => {
+            let parsed = parse::parse_program_raw(&rest).or_else(|_| {
+                let bare = without_deep_segments_with(norm, false).unwrap_or_default();
+                parse::parse_program_raw(&bare)
+            });
+            let mut w = match parsed {
+                Ok(node) => walk::walk(&node, cwd, home, exists, enterable, physical),
+                Err(_) => fallback_walk_raw(&rest, cwd, home, exists, enterable, physical),
+            };
+            w.note("nesting-depth");
+            (w, true)
+        }
+        None => match parse::parse_program_raw(norm) {
+            Ok(node) => (walk::walk(&node, cwd, home, exists, enterable, physical), false),
+            Err(_) => (fallback_walk_raw(norm, cwd, home, exists, enterable, physical), true),
+        },
+    }
+}
+
+fn fallback_walk_raw(
     src: &str,
     cwd: Option<&str>,
     home: Option<&str>,
@@ -1221,14 +1380,14 @@ fn fallback_walk(
     if lines.len() > FALLBACK_MAX_LINES {
         return walk::Walk::default();
     }
-    if let Some(closed) = close_heredocs(src) {
-        if let Ok(node) = parse::parse_program(&closed) {
+    if let Some(closed) = close_heredocs_raw(src) {
+        if let Ok(node) = parse::parse_program_raw(&closed) {
             return walk::walk(&node, cwd, home, exists, enterable, physical);
         }
     }
     for k in (1..lines.len()).rev() {
         let prefix: String = lines[..k].concat();
-        if let Ok(node) = parse::parse_program(&prefix) {
+        if let Ok(node) = parse::parse_program_raw(&prefix) {
             return walk::walk(&node, cwd, home, exists, enterable, physical);
         }
     }
@@ -1562,6 +1721,102 @@ mod tests {
         assert!(parse::parse_program(&close_heredocs("cat <<$'E F'; echo hi").unwrap()).is_ok());
         assert!(parse::parse_program(&close_heredocs("cat <<$'E\\nF'; echo hi").unwrap()).is_ok());
         assert_eq!(close_heredocs("cat <<$'a\\'b; echo hi"), None);
+    }
+
+    #[test]
+    fn non_ascii_unicode_heredoc_delimiters_produce_both_locale_candidates() {
+        let cat = |parts: &[&str]| parts.concat();
+        let u_e9 = cat(&["\\", "u00e9"]);
+        let u_e9_upper = cat(&["\\", "u00E9"]);
+        let big_u_e9 = cat(&["\\", "U000000e9"]);
+        let u_e9_short = cat(&["\\", "ue9"]);
+        let u_grin = cat(&["\\", "U0001f600"]);
+        let u_grin_upper = cat(&["\\", "U0001F600"]);
+        let u_surr = cat(&["\\", "ud800"]);
+        let u_surr_upper = cat(&["\\", "uD800"]);
+        let u_high = cat(&["\\", "U00110000"]);
+        let u_overflow = cat(&["\\", "U80000000"]);
+        let u_ascii = cat(&["\\", "u0041"]);
+        let u_7f = cat(&["\\", "u007f"]);
+        let u_80 = cat(&["\\", "u0080"]);
+
+        for (src, want_utf8, want_posix) in [
+            (
+                cat(&["<<$'", &u_e9, "'"]),
+                "é".as_bytes().to_vec(),
+                u_e9_upper.as_bytes().to_vec(),
+            ),
+            (
+                cat(&["<<$'", &big_u_e9, "'"]),
+                "é".as_bytes().to_vec(),
+                u_e9_upper.as_bytes().to_vec(),
+            ),
+            (
+                cat(&["<<$'", &u_e9_short, "'"]),
+                "é".as_bytes().to_vec(),
+                u_e9_upper.as_bytes().to_vec(),
+            ),
+            (
+                cat(&["<<$'", &u_80, "'"]),
+                "\u{0080}".as_bytes().to_vec(),
+                u_80.as_bytes().to_vec(),
+            ),
+            (
+                cat(&["<<$'", &u_grin, "'"]),
+                "😀".as_bytes().to_vec(),
+                u_grin_upper.as_bytes().to_vec(),
+            ),
+            (cat(&["<<$'", &u_surr, "'"]), vec![0xff], u_surr_upper.as_bytes().to_vec()),
+            (cat(&["<<$'", &u_high, "'"]), vec![0xff], u_high.as_bytes().to_vec()),
+        ] {
+            let w = heredoc_word_full(src.as_bytes(), 2);
+            assert_eq!(w.delim, Some(want_utf8), "{src:?}");
+            assert_eq!(w.posix_delim, Some(want_posix), "{src:?}");
+        }
+
+        for src in [
+            cat(&["<<$'", &u_ascii, "B'"]),
+            cat(&["<<$'", &u_7f, "B'"]),
+            "<<$'\\u0000'".to_owned(),
+            "<<$'\\u'".to_owned(),
+            "<<$'\\U'".to_owned(),
+            cat(&["<<$'A", &u_overflow, "B'"]),
+            "<<$'\\xc3\\xa9'".to_owned(),
+            "<<$'\\303\\251'".to_owned(),
+            cat(&["<<$'A\\0", &u_e9, "'"]),
+            cat(&["<<$'A\\n", &u_e9, "'"]),
+            cat(&["<<$'\\x80", &u_e9, "'"]),
+            cat(&["<<$'", &u_e9]),
+        ] {
+            let w = heredoc_word_full(src.as_bytes(), 2);
+            assert_eq!(w.posix_delim, None, "{src:?}");
+        }
+
+        let single = cat(&["cat <<$'", &u_e9, "'\nbody\n", &u_e9_upper, "\necho hi"]);
+        let NormalizedHeredocs::Ambiguous(cands) = normalize_heredoc_delimiters_all(&single) else {
+            panic!("expected ambiguous candidates");
+        };
+        assert_eq!(cands.len(), 2);
+        assert!(cands[0].starts_with("cat <<'é'"));
+        assert!(cands[1].starts_with(&cat(&["cat <<'", &u_e9_upper, "'"])));
+
+        let u_f1 = cat(&["\\", "u00f1"]);
+        let u_f1_upper = cat(&["\\", "u00F1"]);
+        let mixed = cat(&[
+            "cat <<$'",
+            &u_e9,
+            "'\nbody1\né\nLC_ALL=C\ncat <<$'",
+            &u_f1,
+            "'\nbody2\n",
+            &u_f1_upper,
+            "\necho hi",
+        ]);
+        let NormalizedHeredocs::Ambiguous(cands) = normalize_heredoc_delimiters_all(&mixed) else {
+            panic!("expected ambiguous candidates");
+        };
+        assert_eq!(cands.len(), 3);
+        assert!(cands[2].contains("cat <<'é'"));
+        assert!(cands[2].contains(&cat(&["cat <<'", &u_f1_upper, "'"])));
     }
 
     #[test]
