@@ -4231,3 +4231,7 @@ deny	write-confinement	echo x > {{OUT}}/link-to-repo/out.txt		main-checkout			lo
 deny	write-confinement	cd {{OUT}}/link-to-repo && echo x > out.txt		main-checkout			loom-guard#24	control: cd into a link to the root	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	echo x > {{OUT}}/link-to-out/out.txt		main-checkout			loom-guard#24	control: a link to a path outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	cd {{OUT}}/link-to-out && echo x > ../out.txt		main-checkout			loom-guard#24	control: a cd into a link to a path outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo/		main-checkout			loom-guard#24	control: the trailing slash empties the real root through a link
+deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo/.git		main-checkout			loom-guard#24	a link to the root: its .git is the primary checkout's
+deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo		main-checkout			loom-guard#24	a link to the root, bare: kept as on main (denied)
+deny	catastrophic	r{{}}m -rf {{REPO}}/.git		main-checkout			loom-guard#24	control: the physical spelling of the .git

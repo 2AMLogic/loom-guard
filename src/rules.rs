@@ -722,21 +722,30 @@ fn rm(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
 /// `dir` (or its contents when `glob`) is the session repo's primary
 /// checkout, an ancestor of it, its `.git`, or any Loom workspace's root.
 fn is_repo_destruction(dir: &str, glob: bool, ctx: &Ctx) -> bool {
+    // `repo_of` reports a physical `toplevel`, so a path spelled through a
+    // symlink is also compared by where it lands: `rm -rf <link>/` and
+    // `rm -rf <link>/.git` destroy the real checkout.
+    let phys = ctx.probe.physical(dir);
+    let spellings = [dir, phys.as_str()];
     if let Some(s) = &ctx.session {
-        if repo::is_within(&s.primary, dir) || dir == format!("{}/.git", s.primary) {
-            return true;
+        for d in spellings {
+            if repo::is_within(&s.primary, d) || d == format!("{}/.git", s.primary) {
+                return true;
+            }
         }
         let _ = glob;
     }
-    if let Some(top) = dir.strip_suffix("/.git") {
-        if let Some(r) = ctx.repo_of(top) {
-            if r.is_primary && r.toplevel == top {
-                return true;
+    for d in spellings {
+        if let Some(top) = d.strip_suffix("/.git") {
+            if let Some(r) = ctx.repo_of(top) {
+                if r.is_primary && r.toplevel == ctx.probe.physical(top) {
+                    return true;
+                }
             }
         }
     }
     match ctx.repo_of(dir) {
-        Some(r) => r.is_primary && r.toplevel == dir && r.managed_worktrees,
+        Some(r) => r.is_primary && r.toplevel == phys && r.managed_worktrees,
         None => false,
     }
 }
