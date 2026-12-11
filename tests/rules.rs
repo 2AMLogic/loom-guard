@@ -863,6 +863,8 @@ fn write_through_a_symlink_below_the_primary_root_is_confined() {
         format!("echo x > {out}/out.txt"),
         format!("cd {out} && echo x > ../out.txt"),
         format!("echo x > {}/missing/out.txt", base.display()),
+        // `cd ..` is logical: it pops the spelled link, landing beside it.
+        format!("cd {sub} && cd .. && echo x > out.txt"),
     ] {
         let v = verdict(&cmd);
         assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");

@@ -4235,3 +4235,6 @@ deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo/		main-checkout			loom-guard#2
 deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo/.git		main-checkout			loom-guard#24	a link to the root: its .git is the primary checkout's
 deny	catastrophic	r{{}}m -rf {{OUT}}/link-to-repo		main-checkout			loom-guard#24	a link to the root, bare: kept as on main (denied)
 deny	catastrophic	r{{}}m -rf {{REPO}}/.git		main-checkout			loom-guard#24	control: the physical spelling of the .git
+deny	catastrophic	cd {{OUT}}/link-to-sub && r{{}}m -rf ../.git		main-checkout			loom-guard#24	the kernel resolves a .. inside an operand from the physical cwd: the primary root's .git
+allow	catastrophic	cd {{OUT}}/link-to-sub && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	the cd builtin is logical: .. pops the spelled link, so this is $OUT/.git, not the primary's
+allow	write-confinement	cd {{OUT}}/link-to-sub && cd .. && echo x > out.txt		main-checkout			loom-guard#24	same for a write: out.txt lands beside the link, outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

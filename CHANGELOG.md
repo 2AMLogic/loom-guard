@@ -14,7 +14,8 @@ its GitHub Release notes, so a tag cannot be released without one.
   ([#24](https://github.com/2AMLogic/loom-guard/issues/24)).
   `FsProbe::repo_of` resolves the deepest existing ancestor of the target
   before looking for `.git`, and a `cd` into such a link tracks the physical
-  directory, as bash resolves `..` from there. A link to a path outside every
+  directory for relative paths, while `cd ..` still pops the spelled path, as
+  bash's builtin does. A link to a path outside every
   checkout still allows.
 - A `cd` to a path that exists but cannot be entered is no longer tracked as
   a successful directory change

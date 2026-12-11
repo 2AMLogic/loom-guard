@@ -196,6 +196,11 @@ impl Walk {
 #[derive(Debug, Clone, Default)]
 struct Scope {
     cwd: Option<String>,
+    /// How the last `cd` spelled the cwd, with the physical path it resolved
+    /// to: bash pops `cd ..` from the spelled path, while `cwd` (what the
+    /// kernel resolves a relative path against) is physical. Counts only
+    /// while `cwd` still equals that physical path.
+    spelled: Option<(String, String)>,
     /// Variables with known values. Absent means unset or unknown.
     vars: HashMap<String, String>,
     readonly: HashSet<String>,
@@ -208,6 +213,14 @@ struct Scope {
 }
 
 impl Scope {
+    /// Where a `cd` operand is joined: the spelled cwd while it still holds.
+    fn cd_base(&self) -> Option<&str> {
+        match (&self.spelled, &self.cwd) {
+            (Some((spelled, phys)), Some(c)) if phys == c => Some(spelled),
+            _ => self.cwd.as_deref(),
+        }
+    }
+
     fn set(&mut self, name: &str, value: Option<String>) {
         if self.readonly.contains(name) {
             return; // the assignment fails
@@ -249,8 +262,8 @@ impl Scope {
 /// whether a path exists (a `cd` to a missing directory fails), and
 /// `enterable` whether it is a directory the process can enter (a `cd` to
 /// any other path that exists fails too). `physical` resolves the symlinks
-/// in a directory a `cd` enters: bash resolves `..` from where the link
-/// points, not from where it sits.
+/// in a directory a `cd` enters, for resolving relative paths as the kernel
+/// does. The `cd` builtin itself is logical: `cd ..` pops the spelled path.
 pub fn walk(
     root: &Node,
     cwd: Option<&str>,
@@ -1116,7 +1129,10 @@ impl Walker<'_> {
                 return;
             }
             Some(a) => {
-                let p = self.abs(a, sc);
+                let p = match a.as_str() {
+                    Some(t) if !t.starts_with('/') => sc.cd_base().map(|c| repo::join(c, t)),
+                    _ => self.abs(a, sc),
+                };
                 if p.is_none() {
                     self.out.note("cd-target");
                     sc.cwd = None;
@@ -1159,12 +1175,14 @@ impl Walker<'_> {
         }
         // A directory that exists is entered by its physical path; one this
         // walk only assumes (made earlier in the command) stays as spelled.
-        let target = if (self.enterable)(&target) {
-            (self.physical)(&target)
+        if (self.enterable)(&target) {
+            let phys = (self.physical)(&target);
+            sc.spelled = (phys != target).then(|| (target, phys.clone()));
+            sc.cwd = Some(phys);
         } else {
-            target
-        };
-        sc.cwd = Some(target);
+            sc.spelled = None;
+            sc.cwd = Some(target);
+        }
     }
 
     /// `read`, `mapfile`, `getopts`, `printf -v`: they assign variables from
