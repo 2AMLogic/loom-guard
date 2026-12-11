@@ -10,6 +10,15 @@ _None yet._
 
 ## Entries
 
+### 2026-12-11
+
+- **Issue #30** (closed): A relative write after a failed-cd chain is unjudged: track corpus row 3089's lost fire
+- **PR #31**: fix: judge a relative write after a failed-cd chain from both directories
+- **Issue #24** (closed): worktree-write-confinement allows a write through a symlink to a directory below the primary checkout's root
+- **PR #27**: fix: judge a write through a symlink by where it lands
+- **Issue #25** (closed): A relative write after a failed cd into the primary checkout: a missing target in a chain, and HOME= on the cd
+- **PR #28**: fix: judge a relative write after a failed cd from where bash runs it
+
 ### 2026-12-10
 
 - **Issue #23** (closed): A ;-joined cd to a path that exists but cannot be entered is tracked as a successful directory change (cd /dev/null; echo hi > out.log is allowed; bash writes the session's directory)
