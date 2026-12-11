@@ -4325,3 +4325,5 @@ deny	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body1{{NL}}é{{NL}}LC_ALL=C{{NL}}cat 
 deny	catastrophic	bash -c "cat <<\$'\{{}}u00e9'{{NL}}body{{NL}}\{{}}u00E9{{NL}}r{{}}m -rf {{}}/"					loom-guard#34	C-locale terminator inside bash -c payload	
 deny	catastrophic	cat <<$'\{{}}u0041B'{{NL}}body{{NL}}AB{{NL}}r{{}}m -rf {{}}/					loom-guard#34	ASCII \u0041 is locale-independent and stays understood	
 deny	catastrophic	cat <<$'\{{}}xc3\{{}}xa9'{{NL}}body{{NL}}é{{NL}}r{{}}m -rf {{}}/					loom-guard#34	\x raw bytes are locale-independent and stay understood	
+allow	catastrophic	cat <<$'\{{}}u00e9' <<$'\{{}}u00f1'{{NL}}b1{{NL}}é{{NL}}b2{{NL}}\{{}}u00F1{{NL}}r{{}}m -rf {{}}/					loom-guard#34	two same-line heredocs mixing UTF-8 and POSIX terminators is no real locale and stays prose	
+allow	catastrophic	cat <<$'\{{}}u00e9' <<$'\{{}}u00f1'{{NL}}b1{{NL}}\{{}}u00E9{{NL}}b2{{NL}}ñ{{NL}}r{{}}m -rf {{}}/					loom-guard#34	two same-line heredocs mixing POSIX then UTF-8 terminators is no real locale and stays prose	

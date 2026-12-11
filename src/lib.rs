@@ -274,12 +274,26 @@ impl Frame {
     }
 }
 
+/// The locale a non-ASCII `\u`/`\U` escape in `$'…'` is decoded under. In a
+/// UTF-8 locale bash emits the scalar's UTF-8 bytes; in `C`/`POSIX` it leaves
+/// the escape as literal, uppercased `\uXXXX`/`\UXXXXXXXX` text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnicodeLocale {
     Utf8,
     Posix,
 }
 
+/// Which spelling of a locale-dependent here-document delimiter a scan closes
+/// documents on.
+///
+/// - `Utf8`: every document ends on the UTF-8 spelling, as in a UTF-8 locale.
+/// - `Posix`: every document ends on the `C`/`POSIX` spelling.
+/// - `Either`: models a script that changes `LC_ALL` between documents. Each
+///   batch of documents opened on one line is read under one locale, so the
+///   first locale-dependent document in a batch fixes the spelling for the
+///   rest of that batch; batches on later lines choose independently. Without
+///   the per-batch rule it would close one batch on a mix no locale produces
+///   and judge prose as commands (never deny on a guess).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnicodeDelimMode {
     Utf8,
@@ -287,6 +301,9 @@ enum UnicodeDelimMode {
     Either,
 }
 
+/// A here-document opened on the current line, awaiting its body: its
+/// delimiter under each locale and the rewrites that make `brush-parser` see
+/// that delimiter.
 struct PendingHereDoc {
     utf8_delim: Vec<u8>,
     posix_delim: Option<Vec<u8>>,
@@ -402,10 +419,11 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
             if end >= b.len() {
                 // A body that never ends runs to the end of the input, and
                 // so hides every delimiter opened after it.
-                for p in &pending[closed..] {
-                    let delim = match mode {
-                        UnicodeDelimMode::Posix => p.posix_delim.as_ref().unwrap_or(&p.utf8_delim),
-                        UnicodeDelimMode::Utf8 | UnicodeDelimMode::Either => &p.utf8_delim,
+                for (idx, p) in pending.iter().enumerate().skip(closed) {
+                    let delim = if choices.get(idx) == Some(&UnicodeLocale::Posix) {
+                        p.posix_delim.as_ref().unwrap_or(&p.utf8_delim)
+                    } else {
+                        &p.utf8_delim
                     };
                     left_open.push(delim.clone());
                 }
@@ -749,6 +767,10 @@ struct HereDocWord {
     unterminated: bool,
 }
 
+/// Decodes the escapes inside bash's `$'…'` ANSI-C string into `out`.
+/// A NUL byte produced by an escape terminates this `$'…'` piece, as in bash.
+/// Returns true when a non-ASCII `\u`/`\U` makes the result depend on
+/// `locale`.
 fn decode_ansi_c(raw: &[u8], out: &mut Vec<u8>, locale: UnicodeLocale) -> bool {
     let mut ambiguous = false;
     let mut i = 0;
@@ -914,11 +936,14 @@ fn quote_for_heredoc(s: &str) -> String {
     out
 }
 
+/// The candidate rewrites of a command whose here-document delimiters hold
+/// `$'…'`/`$"…"` pieces: one when unambiguous, several when locale-dependent.
 pub(crate) enum NormalizedHeredocs<'a> {
     Single(Cow<'a, str>),
     Ambiguous(Vec<String>),
 }
 
+/// `src` with each `(start, end, replacement)` byte range replaced.
 fn apply_rewrites(src: &str, rewrites: &[(usize, usize, Vec<u8>)]) -> String {
     let mut out = String::with_capacity(src.len());
     let mut at = 0;
@@ -946,6 +971,8 @@ fn apply_rewrites(src: &str, rewrites: &[(usize, usize, Vec<u8>)]) -> String {
     out
 }
 
+/// Every distinct rewrite of `src` that bash could read, one per locale mode
+/// ([`UnicodeDelimMode`]), for a command with locale-dependent delimiters.
 pub(crate) fn normalize_heredoc_delimiters_all(src: &str) -> NormalizedHeredocs<'_> {
     if !src.contains('<') || !src.contains('$') {
         return NormalizedHeredocs::Single(Cow::Borrowed(src));
@@ -999,6 +1026,9 @@ fn heredoc_word(b: &[u8], at: usize) -> (Option<Vec<u8>>, bool, usize) {
     (w.delim, w.strip, w.end)
 }
 
+/// Whether `delim` can equal a line of UTF-8 `src`: a single line of valid
+/// UTF-8. A delimiter holding a newline or non-UTF-8 bytes can never match any
+/// line in bash.
 fn is_matchable_delim(delim: &[u8]) -> bool {
     std::str::from_utf8(delim).is_ok_and(|s| !s.contains('\n'))
 }
@@ -1018,6 +1048,7 @@ fn heredoc_word_full(b: &[u8], at: usize) -> HereDocWord {
     w
 }
 
+/// [`heredoc_word_full`] decoding `$'…'` pieces under `locale`.
 fn heredoc_word_with_locale(b: &[u8], mut at: usize, locale: UnicodeLocale) -> (HereDocWord, bool) {
     at = skip_line_continuations(b, at);
     let strip = b.get(at) == Some(&b'-');
@@ -1169,6 +1200,10 @@ fn heredoc_word_with_locale(b: &[u8], mut at: usize, locale: UnicodeLocale) -> (
     )
 }
 
+/// From the newline at `nl`, skips each pending heredoc body in turn and
+/// returns the offset of the newline that ends the last delimiter line (or
+/// the end of the input if a body is never closed), how many bodies were
+/// closed before that, and the locale spelling each closed body ended on.
 fn skip_heredoc_bodies(
     b: &[u8],
     nl: usize,
@@ -1177,9 +1212,18 @@ fn skip_heredoc_bodies(
 ) -> (usize, usize, Vec<UnicodeLocale>) {
     let mut end = nl;
     let mut choices = Vec::with_capacity(pending.len());
+    let mut batch_choice: Option<UnicodeLocale> = None;
     for (n, p) in pending.iter().enumerate() {
         loop {
             if end + 1 >= b.len() {
+                // Documents left open read under the locale that closed
+                // the earlier ones in this batch.
+                let fill = match (mode, batch_choice) {
+                    (UnicodeDelimMode::Either, Some(l)) => l,
+                    (UnicodeDelimMode::Posix, _) => UnicodeLocale::Posix,
+                    _ => UnicodeLocale::Utf8,
+                };
+                choices.resize(pending.len(), fill);
                 return (b.len(), n, choices);
             }
             let start = end + 1;
@@ -1209,14 +1253,27 @@ fn skip_heredoc_bodies(
                     }
                 }
                 UnicodeDelimMode::Either => {
-                    if line == p.utf8_delim.as_slice() {
+                    // Documents opened on one line are read by one shell
+                    // under one locale: once a locale-dependent delimiter
+                    // has closed a document, later documents in the batch
+                    // are held to the same spelling.
+                    let ambiguous = p.posix_delim.is_some();
+                    if (!ambiguous || batch_choice != Some(UnicodeLocale::Posix))
+                        && line == p.utf8_delim.as_slice()
+                    {
+                        if ambiguous {
+                            batch_choice = Some(UnicodeLocale::Utf8);
+                        }
                         choices.push(UnicodeLocale::Utf8);
                         break;
                     }
-                    if let Some(posix) = p.posix_delim.as_deref() {
-                        if line == posix {
-                            choices.push(UnicodeLocale::Posix);
-                            break;
+                    if batch_choice != Some(UnicodeLocale::Utf8) {
+                        if let Some(posix) = p.posix_delim.as_deref() {
+                            if line == posix {
+                                batch_choice = Some(UnicodeLocale::Posix);
+                                choices.push(UnicodeLocale::Posix);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1321,6 +1378,11 @@ fn close_heredocs(src: &str) -> Option<String> {
     close_heredocs_raw(&norm)
 }
 
+/// `src` with a line holding its delimiter added after it for each
+/// here-document left open at the end of the input. Bash does not treat one
+/// as an error: it warns, reads the body to the end of the input, and runs
+/// the commands around it. `None` when none is left open. `norm` is already
+/// delimiter-normalized.
 pub(crate) fn close_heredocs_raw(norm: &str) -> Option<String> {
     let scan = scan_heredocs(norm, UnicodeDelimMode::Utf8);
     if scan.unterminated_heredoc || scan.left_open.is_empty() {
@@ -1340,6 +1402,8 @@ pub(crate) fn close_heredocs_raw(norm: &str) -> Option<String> {
     Some(out)
 }
 
+/// Parses and walks one already-normalized candidate, falling back as
+/// [`fallback_walk_raw`] does after a parse error.
 fn walk_normalized(
     norm: &str,
     cwd: Option<&str>,
@@ -1368,6 +1432,18 @@ fn walk_normalized(
     }
 }
 
+/// After a top-level parse error, judge what bash would run.
+///
+/// A here-document left open is not a syntax error: bash warns, reads the
+/// body to the end of the input and runs the commands around it. So the
+/// command is first judged as bash reads it, with each such body closed at
+/// the end ([`close_heredocs_raw`]); every body line stays prose.
+///
+/// Otherwise, judge the longest prefix of whole lines that parses: bash runs
+/// the complete commands before a syntax error, then stops (loom ADR 0028
+/// §2). Lines are not judged one by one, since a line inside a heredoc body
+/// is prose, not a command. After a parse failure only the catastrophic tier
+/// may enforce, and only on the text the fallback judged.
 fn fallback_walk_raw(
     src: &str,
     cwd: Option<&str>,

@@ -1152,6 +1152,23 @@ fn ansi_c_heredoc_delimiter_does_not_hide_commands_after_closed_document() {
 }
 
 #[test]
+fn same_line_heredocs_never_mix_locale_spellings() {
+    let rf = cat(&["rm -r", "f /"]);
+    let u_e9 = cat(&["\\", "u00e9"]);
+    let u_e9_upper = cat(&["\\", "u00E9"]);
+    let u_f1 = cat(&["\\", "u00f1"]);
+    let u_f1_upper = cat(&["\\", "u00F1"]);
+    for (t1, t2) in [("é", u_f1_upper.as_str()), (u_e9_upper.as_str(), "ñ")] {
+        let cmd = cat(&[
+            "cat <<$'", &u_e9, "' <<$'", &u_f1, "'\nb1\n", t1, "\nb2\n", t2, "\n", &rf,
+        ]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{t1:?} / {t2:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{t1:?} / {t2:?}: {v:?}");
+    }
+}
+
+#[test]
 fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
     let rf = cat(&["rm -r", "f /"]);
     let u_e9 = cat(&["\\", "u00e9"]);
