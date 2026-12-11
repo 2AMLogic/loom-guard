@@ -4248,3 +4248,16 @@ allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && popd && cd .. && r{{}
 allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && pushd && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	a bare pushd swap restores the spelled $PWD
 deny	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && r{{}}m -rf ../.git		main-checkout			loom-guard#24	control: an operand's .. is still resolved physically after cd -
 allow	write-confinement	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && echo x > out.txt		main-checkout			loom-guard#24	the write mirror of cd -: out.txt lands beside the link, outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+#
+# --- loom-guard#25: a relative write after a cd that fails in a chain, or with HOME=/OLDPWD= on it (source = loom-guard#25) ---
+# A missing cd operand fails in bash: what is joined by || runs in the entry directory, and so does
+# what follows the chain. A NAME=value before cd applies to that cd. Only worktree-write-confinement is at deny.
+deny	write-confinement	cd /nonexistent-xyz || echo x > out.txt		main-checkout			loom-guard#25	the || branch runs in the entry directory	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cd /nonexistent-xyz && true || echo x > out.txt		main-checkout			loom-guard#25	same after an && member	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	{ cd /nonexistent-xyz && true; }; echo x > out.txt		main-checkout			loom-guard#25	after the chain the cwd is unknown: unresolved, logged	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd /nonexistent-xyz && echo x > out.txt		main-checkout			loom-guard#25	what && joins is judged as if the cd worked, from a directory that is not the checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	HOME=/dev/null cd; echo x > out.txt		main-checkout			loom-guard#25	the assignment applies to the cd, which fails	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	OLDPWD=/dev/null cd -; echo x > out.txt		main-checkout			loom-guard#25	same for cd -	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	HOME=/dev/null; cd; echo x > out.txt		main-checkout			loom-guard#25	control: the shell variable	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	OLDPWD=/dev/null; cd -; echo x > out.txt		main-checkout			loom-guard#25	control: the shell variable	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cd /dev/null || echo x > out.txt		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#25	from the session worktree the write stays there	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

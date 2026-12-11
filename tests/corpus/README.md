@@ -36,9 +36,20 @@ every decoded command is unchanged.
   word after quote removal; and 25 with source `loom-guard#23`
   ([loom-guard#23](https://github.com/2AMLogic/loom-guard/issues/23)), a
   `cd` to a path that exists but cannot be entered (`/dev/null`, a file),
-  which bash fails, keeping the cwd. They are not in Loom's file. The
+  which bash fails, keeping the cwd, and 9 with source `loom-guard#25`
+  ([loom-guard#25](https://github.com/2AMLogic/loom-guard/issues/25)), a
+  relative write after a `cd` that fails in a chain (a missing operand) or
+  with `HOME=`/`OLDPWD=` on it. They are not in Loom's file. The
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
+
+Known trade-off of `loom-guard#25`: after a chain whose `cd` has a missing
+target, the cwd is unknown, so a relative write that runs later cannot be
+judged. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`, from Loom)
+used to carry a log-mode `would=deny` fire from `worktree-write-confinement`;
+it now has none and is reported as `gap: missed`. The verdict is `allow` on
+both sides. It is left unmarked rather than edited, because the row is a copy
+of Loom's.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
 newline, `{{REPO}}` the fixture's primary checkout, and so on); `tests/corpus.rs`

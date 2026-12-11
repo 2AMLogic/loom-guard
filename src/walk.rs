@@ -293,6 +293,7 @@ pub fn walk(
         created: HashSet::new(),
         cd_chained: false,
         failed_cd: None,
+        missing_cd: false,
     };
     w.node(root, &mut scope, None);
     w.out
@@ -308,13 +309,15 @@ struct Walker<'a> {
     /// cd x`).
     created: HashSet<String>,
     /// Walking a `cd` that an `&&`/`||` chain continues after. A target that
-    /// is missing is assumed to be there, since what follows runs only if
-    /// the cd worked.
+    /// is missing fails it, unless something this walk cannot see creates it:
+    /// see `missing_cd`.
     cd_chained: bool,
     /// Set by a `cd` that cannot enter its target, and by `eval` and `source`
     /// for a payload that ends with one. `simple` reads it as soon as the
     /// command is walked, so it is never set between commands.
     failed_cd: Option<String>,
+    /// A `cd` in the chain being walked has a target that does not exist.
+    missing_cd: bool,
 }
 
 /// Shells whose `-c` string or stdin is shell code the guard can read.
@@ -387,8 +390,9 @@ impl Walker<'_> {
                 last
             }
             Node::AndOr(first, rest) => {
-                // A missing target is assumed to be there: the rest of an
-                // `&&` chain runs only if the cd worked.
+                // A missing target: the rest of an `&&` chain is judged as if
+                // the cd worked; the rest is judged from where it started.
+                let outer_missing = std::mem::take(&mut self.missing_cd);
                 self.cd_chained = matches!(first.as_ref(), Node::Simple(_));
                 let mut last = self.node(first, sc, None);
                 self.cd_chained = false;
@@ -410,6 +414,10 @@ impl Walker<'_> {
                     last = self.node(c, &mut path, None);
                     self.cd_chained = false;
                     as_if = Self::as_if(&path, last.clone());
+                }
+                if std::mem::replace(&mut self.missing_cd, outer_missing) {
+                    // Whether the cd worked is not known after the chain.
+                    path.cwd = None;
                 }
                 sc.merge(vec![path]);
                 last
@@ -908,7 +916,7 @@ impl Walker<'_> {
         let args = inv.args();
         let in_shell = inv.in_shell();
         match name.as_str() {
-            "cd" | "pushd" | "popd" if in_shell => self.cd(&name, args, sc),
+            "cd" | "pushd" | "popd" if in_shell => self.cd(&name, args, &inv.assigns, sc),
             "export" | "declare" | "typeset" | "local" | "readonly" if in_shell => {
                 let nameref = args.iter().any(|a| {
                     a.as_str()
@@ -1069,7 +1077,15 @@ impl Walker<'_> {
         None
     }
 
-    fn cd(&mut self, name: &str, args: &[Arg], sc: &mut Scope) {
+    fn cd(&mut self, name: &str, args: &[Arg], assigns: &[(String, Arg)], sc: &mut Scope) {
+        // `NAME=value cd`: bash applies the assignment to the builtin it
+        // precedes, so it wins over the shell's own variable.
+        let var = |n: &str| -> Option<String> {
+            match assigns.iter().rev().find(|(k, _)| k == n) {
+                Some((_, v)) => v.text.clone(),
+                None => sc.vars.get(n).cloned(),
+            }
+        };
         let mut ops: Vec<&Arg> = Vec::new();
         let mut no_cd = false;
         let mut dashdash = false;
@@ -1111,7 +1127,7 @@ impl Walker<'_> {
             return; // bash: too many arguments; nothing changes
         }
         let target = match ops.first() {
-            None if name == "cd" => sc.vars.get("HOME").cloned(),
+            None if name == "cd" => var("HOME"),
             None => {
                 // `pushd` alone swaps the top two entries.
                 let top = sc.dirstack.pop();
@@ -1122,7 +1138,7 @@ impl Walker<'_> {
                 }
                 return;
             }
-            Some(a) if a.is("-") && name == "cd" => sc.vars.get("OLDPWD").cloned(),
+            Some(a) if a.is("-") && name == "cd" => var("OLDPWD"),
             Some(a)
                 if name == "pushd"
                     && a.as_str()
@@ -1164,7 +1180,14 @@ impl Walker<'_> {
                 sc.cwd = None;
                 return;
             }
-            // In a chain, what follows runs only if the cd worked.
+            // In a chain, what follows `&&` runs only if the cd worked, and
+            // is judged from the target. What follows `||` runs where the
+            // session still is, and so does what follows the chain, unless
+            // something this walk cannot see created the target: the chain
+            // leaves the cwd unknown.
+            self.failed_cd = Some(target);
+            self.missing_cd = true;
+            return;
         }
         if name == "pushd" {
             if no_cd {
@@ -1984,6 +2007,45 @@ mod tests {
         // A directory this command made is enterable.
         let w = run("mkdir -p /unenterable/d && cd /unenterable/d && touch x", "/s");
         assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/unenterable/d"));
+    }
+
+    #[test]
+    fn a_missing_target_in_a_chain_fails_for_what_it_does_not_gate() {
+        // `||` runs where the session still is; `&&` is judged as if the cd worked.
+        let w = run("cd /missing || touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        let w = run("cd /missing && true || touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        let w = run("cd /missing && touch x || touch y", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/missing"));
+        assert_eq!(cwd_of(&w, "touch y").as_deref(), Some("/s"));
+        // After the chain, whether the cd worked is not known.
+        for src in [
+            "cd /missing && true; touch x",
+            "{ cd /missing && true; }; touch x",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(cwd_of(&w, "touch x"), None, "{src}");
+        }
+        // A chain with no missing target is unchanged.
+        let w = run("cd /a && true; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/a"));
+    }
+
+    #[test]
+    fn assignments_on_cd_apply_to_it() {
+        let w = run("HOME=/unenterable cd; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        let w = run("OLDPWD=/unenterable cd -; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/s"));
+        let w = run("HOME=/h cd; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/h"));
+        // It is for that command only.
+        let w = run("HOME=/h cd /a; cd; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x").as_deref(), Some("/home/u"));
+        // A value the walk cannot resolve leaves the cwd unknown.
+        let w = run("HOME=$(f) cd; touch x", "/s");
+        assert_eq!(cwd_of(&w, "touch x"), None);
     }
 
     #[test]
