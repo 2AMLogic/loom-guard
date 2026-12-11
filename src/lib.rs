@@ -160,12 +160,14 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
         }
         NormalizedHeredocs::Ambiguous(candidates) => {
             let mut merged = walk::Walk::default();
+            let mut all_failed = true;
             for cand in &candidates {
-                let (w, _) = walk_normalized(cand, cwd, home, &exists, &enterable, &physical);
+                let (w, f) = walk_normalized(cand, cwd, home, &exists, &enterable, &physical);
+                all_failed &= f;
                 merged.extend(w);
             }
             merged.note("heredoc-locale-delim");
-            (merged, true)
+            (merged, all_failed)
         }
     };
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);

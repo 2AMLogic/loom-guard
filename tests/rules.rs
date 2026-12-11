@@ -1187,6 +1187,10 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
     let u_7f = cat(&["\\", "u007f"]);
     let u_80 = cat(&["\\", "u0080"]);
 
+    let ambig_unresolved = |v: &Verdict| {
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+        assert_eq!(v.unresolved, vec!["heredoc-locale-delim"], "{v:?}");
+    };
     let ambig_failed = |v: &Verdict| {
         assert_eq!(v.parse, ParseStatus::Failed, "{v:?}");
         assert_eq!(v.unresolved.first(), Some(&"parse-error"), "{v:?}");
@@ -1217,13 +1221,13 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
         let v = eval(&cmd);
         assert_eq!(v.decision, Decision::Deny, "{delim:?} / {term:?}: {v:?}");
         assert_eq!(v.rule, Some("catastrophic:rm-root"), "{delim:?} / {term:?}");
-        ambig_failed(&v);
+        ambig_unresolved(&v);
 
         let body_cmd = cat(&["cat ", &delim, "\n", &rf, "\n", &term, "\necho done"]);
         let v = eval(&body_cmd);
         assert_eq!(v.decision, Decision::Allow, "{delim:?} body prose: {v:?}");
         assert!(v.matches.is_empty(), "{delim:?} body prose: {v:?}");
-        ambig_failed(&v);
+        ambig_unresolved(&v);
     }
 
     for term in ["é", u_e9_upper.as_str()] {
@@ -1238,7 +1242,7 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
         assert_eq!(v.decision, Decision::Allow, "{term:?}: {v:?}");
         assert_eq!(v.rule, Some("ask:sky-down"), "{term:?}: {v:?}");
         assert_eq!(v.would, Some(Decision::Ask), "{term:?}: {v:?}");
-        ambig_failed(&v);
+        ambig_unresolved(&v);
     }
 
     let cfg = Config::resolve(
@@ -1258,7 +1262,7 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
         assert_eq!(v.decision, Decision::Allow, "{term:?}: {v:?}");
         assert_eq!(v.rule, Some("worktree-write-confinement"), "{term:?}: {v:?}");
         assert_eq!(v.would, Some(Decision::Deny), "{term:?}: {v:?}");
-        ambig_failed(&v);
+        ambig_unresolved(&v);
     }
 
     for bad_term in [u_e9.as_str(), "$é", "e9"] {
@@ -1273,6 +1277,12 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
     let v = eval(&open);
     assert_eq!(v.decision, Decision::Deny, "{v:?}");
     assert_eq!(v.rule, Some("catastrophic:rm-root"));
+    ambig_failed(&v);
+
+    let syntax_err = cat(&["cat <<$'", &u_e9, "'\nbody\n", &u_e9_upper, "\nif then"]);
+    let v = eval(&syntax_err);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
     ambig_failed(&v);
 
     for cmd in [
@@ -1350,7 +1360,7 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
         let v = eval(&cmd);
         assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
         assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
-        ambig_failed(&v);
+        ambig_unresolved(&v);
     }
 
     for cmd in [
@@ -1395,6 +1405,8 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
         let v = eval(&cmd);
         assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
         assert_eq!(v.rule, Some("catastrophic:rm-root"), "{cmd:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+        assert!(!v.unresolved.contains(&"parse-error"), "{cmd:?}: {v:?}");
         assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{cmd:?}: {v:?}");
     }
 
@@ -1414,6 +1426,8 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
     assert_eq!(v.decision, Decision::Allow, "{v:?}");
     assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
     assert_eq!(v.would, Some(Decision::Deny), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert!(!v.unresolved.contains(&"parse-error"), "{v:?}");
     assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{v:?}");
 
     for (delim, term) in [

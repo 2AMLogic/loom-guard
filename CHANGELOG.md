@@ -18,7 +18,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   here-document delimiter carries a matchable non-ASCII `\u`/`\U` escape, the
   guard now judges both candidate terminators (plus a per-document match pass
   for mixed-locale multi-heredoc scripts), records `heredoc-locale-delim` with
-  `parse=failed` at the top level, enforces the catastrophic tier on commands
+  `parse=unresolved` whenever a candidate parses cleanly (`parse=failed` only
+  when all candidates fail, [#39](https://github.com/2AMLogic/loom-guard/issues/39)),
+  enforces the catastrophic tier on commands
   after either terminator, and logs-and-allows non-catastrophic rules; nested
   payloads (`bash -c`, `eval`, backticks) judge both candidates too. ASCII
   `\u`/`\U`, `\x`, and octal escapes remain locale-independent and
