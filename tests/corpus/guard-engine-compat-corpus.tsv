@@ -4243,8 +4243,8 @@ allow	cargo-clean-scope	cargo clean --target-dir {{REPO}}/target		link-to-repo		
 allow	cargo-clean-scope	cargo clean --target-dir target		link-to-repo			loom-guard#24	a relative target-dir resolves under the link cwd, inside the repo	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
 deny	cargo-clean-scope	cargo clean --target-dir {{OUT}}/d/target		link-to-repo			loom-guard#24	control: a target-dir outside the repo still fires from a link cwd	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
 deny	cargo-clean-scope	cargo clean --target-dir {{OUT}}/link-to-out/target		link-to-repo			loom-guard#24	control: a link to a directory outside every checkout is out of scope	{"guards":{"modes":{"cargo-clean-scope-outside-repo":"deny"}}}
-allow	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && r{{}}m -rf .git	main-checkout			loom-guard#24	cd - restores the spelled $PWD: .. pops the link again, so this is $OUT/.git
-allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && popd && cd .. && r{{}}m -rf .git	main-checkout			loom-guard#24	popd restores the spelled $PWD
-allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && pushd && cd .. && r{{}}m -rf .git	main-checkout			loom-guard#24	a bare pushd swap restores the spelled $PWD
-deny	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && r{{}}m -rf ../.git	main-checkout			loom-guard#24	control: an operand's .. is still resolved physically after cd -
-allow	write-confinement	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && echo x > out.txt	main-checkout			loom-guard#24	the write mirror of cd -: out.txt lands beside the link, outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	cd - restores the spelled $PWD: .. pops the link again, so this is $OUT/.git
+allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && popd && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	popd restores the spelled $PWD
+allow	catastrophic	cd {{OUT}}/link-to-sub && pushd /usr && pushd && cd .. && r{{}}m -rf .git		main-checkout			loom-guard#24	a bare pushd swap restores the spelled $PWD
+deny	catastrophic	cd {{OUT}}/link-to-sub && cd /usr && cd - && r{{}}m -rf ../.git		main-checkout			loom-guard#24	control: an operand's .. is still resolved physically after cd -
+allow	write-confinement	cd {{OUT}}/link-to-sub && cd /usr && cd - && cd .. && echo x > out.txt		main-checkout			loom-guard#24	the write mirror of cd -: out.txt lands beside the link, outside every checkout	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
