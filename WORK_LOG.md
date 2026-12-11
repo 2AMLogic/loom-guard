@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-11
 
+- **PR #33**: fix: decode ANSI-C and locale quotes in here-document delimiters
+- **Issue #18** (closed): ANSI-C quoted here-document delimiter ($'E F') hides the commands after a closed document
 - **Issue #30** (closed): A relative write after a failed-cd chain is unjudged: track corpus row 3089's lost fire
 - **PR #31**: fix: judge a relative write after a failed-cd chain from both directories
 - **Issue #24** (closed): worktree-write-confinement allows a write through a symlink to a directory below the primary checkout's root
