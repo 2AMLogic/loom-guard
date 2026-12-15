@@ -214,6 +214,105 @@ fn log_mode_families() {
     }
 }
 
+/// loom-guard#44: `sed -i` edits its file operands in place. The script
+/// arrives as the first operand, or through `-e`/`-f`/`--expression`/`--file`,
+/// attached to the option or as the next word; only the file operands are
+/// writes. Judged from the primary checkout, where a script word taken for a
+/// file reads as a write into the checkout.
+#[test]
+fn sed_in_place_edit_names_only_its_file_operands() {
+    for cmd in [
+        // Attached short forms.
+        "sed -i -es/a/b/ /tmp/out.txt",
+        "sed -i -fs.sed /tmp/out.txt",
+        // A cluster that ends in `-e`/`-f` takes the next word.
+        "sed -i -ne 's/a/b/' /tmp/out.txt",
+        "sed -i -nf s.sed /tmp/out.txt",
+        "sed -i -nEe 's/a/b/' /tmp/out.txt",
+        // Long forms.
+        "sed -i --expression=s/a/b/ /tmp/out.txt",
+        "sed -i --file=s.sed /tmp/out.txt",
+        "sed -i --expression 's/a/b/' /tmp/out.txt",
+        "sed -i --file s.sed /tmp/out.txt",
+        "sed -i --in-place --expression 's/a/b/' /tmp/out.txt",
+        "sed -i --in-place=.bak --file=s.sed /tmp/out.txt",
+        // Separate short forms.
+        "sed -i -e 's/a/b/' /tmp/out.txt",
+        "sed -i -f s.sed /tmp/out.txt",
+        "sed -i -e 's/a/b/' -e 's/c/d/' /tmp/out.txt",
+        // BSD's separate empty suffix, with the script as first operand.
+        "sed -i '' 's/a/b/' /tmp/out.txt",
+        "sed -i '' -es/a/b/ /tmp/out.txt",
+        // `--` ends the options.
+        "sed -i -e 's/a/b/' -- /tmp/out.txt",
+        "sed -i -- 's/a/b/' /tmp/out.txt",
+        // `-i` inside a cluster.
+        "sed -ni 's/a/b/' /tmp/out.txt",
+        "sed -iE.bak 's/a/b/' /tmp/out.txt",
+        // A script held in a variable is not a file either.
+        "sed -i -e \"$S\" /tmp/out.txt",
+        // An empty file name is not a file.
+        "sed -i -e 's/a/b/' '' /tmp/out.txt",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // The same forms editing a file of the checkout are logged with a deny.
+    for cmd in [
+        "sed -i -es/a/b/ README.md",
+        "sed -i -nes/a/b/ README.md",
+        "sed -i -fs.sed README.md",
+        "sed -i -ne 's/a/b/' README.md",
+        "sed -i --expression=s/a/b/ README.md",
+        "sed -i --file=s.sed README.md",
+        "sed -i --expression 's/a/b/' README.md",
+        "sed -i --file s.sed README.md",
+        "sed -i -e 's/a/b/' README.md",
+        "sed -i -f s.sed README.md",
+        "sed -i '' 's/a/b/' README.md",
+        "sed -i '' -e 's/a/b/' README.md",
+        "sed -i '' '' README.md",
+        "sed -ni 's/a/b/' README.md",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    // `-ie` is `-i` with backup suffix `e`, not `-i -e`: the next word is
+    // still the script and the one after it the file.
+    logged_as("sed -ie 's/a/b/' README.md", REPO, "worktree-write-confinement", Decision::Deny);
+    let v = eval_in("sed -ie 's/a/b/' /tmp/out.txt", REPO);
+    assert!(v.matches.is_empty(), "{v:?}");
+    // After `--` an option-looking word is a file.
+    logged_as(
+        "sed -i -e 's/a/b/' -- -e README.md",
+        REPO,
+        "worktree-write-confinement",
+        Decision::Deny,
+    );
+    logged_as(
+        "sed -i -e 's/a/b/' -- -es/a/b/",
+        REPO,
+        "worktree-write-confinement",
+        Decision::Deny,
+    );
+    // No `-i` before `--`: nothing is written, wherever the words point.
+    for cmd in [
+        "sed -e 's/a/b/' README.md",
+        "sed -- 's/a/b/' README.md",
+        "sed -- -i 's/a/b/' README.md",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // A file operand the walk cannot resolve is still recorded as one.
+    logged_as(
+        "sed -i -e 's/a/b/' \"$F\"",
+        REPO,
+        "worktree-write-confinement-unresolved-var",
+        Decision::Deny,
+    );
+}
+
 #[test]
 fn interpreter_heredoc_is_unresolved_not_denied() {
     // The false positive that motivated the rewrite: cd ~/x && python3 - <<'EOF'.
