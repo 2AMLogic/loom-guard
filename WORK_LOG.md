@@ -12,6 +12,12 @@ _None yet._
 
 ### 2026-12-15
 
+- **PR #56**: fix: name every file a script-less sed -i '' edit rewrites
+- **Issue #53** (closed): sed -i '' with no script and two or more operands names only the last (GNU rewrites them all)
+- **PR #55**: fix: read sed -l N as an argument and BSD -I as in-place
+- **Issue #50** (closed): sed option scanner: -l/--line-length argument becomes a write target, and BSD -I is not read as in-place
+- **PR #51**: fix: restore the write target of a script-less sed -i '' edit
+- **Issue #49** (closed): sed -i '' <file> with no script option loses its write target (GNU reads the empty word as the script, not the suffix)
 - **PR #47**: fix: parse sed -i options so only file operands are write targets
 - **Issue #44** (closed): Parse sed/gsed -i script options accurately so attached scripts fire write confinement and separate -e/-f arguments do not false-fire
 - **PR #46**: fix: count process substitutions as operands in cp/mv write checks
