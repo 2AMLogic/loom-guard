@@ -313,6 +313,41 @@ fn sed_in_place_edit_names_only_its_file_operands() {
     );
 }
 
+/// loom-guard#49: `sed -i '' <file>` gives no script. GNU sed, which the
+/// Linux fleet hosts run, takes `-i` without a separate suffix, reads the
+/// empty word as an empty script and rewrites `<file>` (with `-n`, empties
+/// it). BSD reads the empty word as the suffix and `<file>` as the script,
+/// and writes nothing. The operand is named as the write: the reading that
+/// yields a write target wins.
+#[test]
+fn sed_in_place_with_an_empty_word_and_no_script_names_the_file() {
+    for cmd in [
+        "sed -i '' README.md",
+        "sed -n -i '' README.md",
+        "sed -ni '' README.md",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    for cmd in [
+        "sed -i '' /tmp/out.txt",
+        "sed -n -i '' /tmp/out.txt",
+        "sed -ni '' /tmp/out.txt",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // An option between the empty word and the operand changes nothing.
+    logged_as("sed -i '' -n README.md", REPO, "worktree-write-confinement", Decision::Deny);
+    // An operand the walk cannot resolve is still recorded as one.
+    logged_as(
+        "sed -i '' \"$F\"",
+        REPO,
+        "worktree-write-confinement-unresolved-var",
+        Decision::Deny,
+    );
+}
+
 #[test]
 fn interpreter_heredoc_is_unresolved_not_denied() {
     // The false positive that motivated the rewrite: cd ~/x && python3 - <<'EOF'.

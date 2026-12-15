@@ -858,6 +858,10 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             // and never `-e`.
             let mut in_place = false;
             let mut script_given = false;
+            // Operand slot of an empty word right after a bare `-i`: BSD's
+            // separate suffix or GNU's empty script. Which one it is waits
+            // for the operand count.
+            let mut empty_after_i: Option<usize> = None;
             let mut ops: Vec<&Arg> = Vec::new();
             let mut done = false;
             let mut it = args.iter().peekable();
@@ -907,9 +911,19 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
                             }
                             'i' => {
                                 in_place = true;
-                                // A bare `-i` takes BSD's separate empty suffix.
+                                // A bare `-i` followed by an empty word. With a
+                                // script and a file after it (`sed -i '' 's/a/b/' f`)
+                                // the word is BSD's separate suffix and the next
+                                // operand the script. With one operand after it
+                                // (`sed -i '' f`) the word is the script and `f` the
+                                // file: GNU, which the Linux fleet hosts run, takes
+                                // `-i` with no separate suffix, reads `''` as an
+                                // empty script and rewrites `f` (#49); BSD reads
+                                // `f` as the script and writes nothing. A
+                                // write-detection guard names the reading that
+                                // has a write.
                                 if cluster.next().is_none() && it.peek().is_some_and(|a| a.is("")) {
-                                    it.next();
+                                    empty_after_i = Some(ops.len());
                                 }
                                 break;
                             }
@@ -923,7 +937,9 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             }
             // Without `-e`/`-f` the first operand is the script.
             if !script_given && !ops.is_empty() {
-                ops.remove(0);
+                // `sed -i '' <script> <file>`: BSD's empty suffix, then the script.
+                let bsd_suffix = empty_after_i == Some(0) && ops.len() > 2;
+                ops.drain(..if bsd_suffix { 2 } else { 1 });
             }
             // An empty file name is not a file.
             ops.retain(|a| !a.is(""));
