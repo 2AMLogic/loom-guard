@@ -3377,14 +3377,14 @@ deny	write-confinement	cp src.txt {{REPO}}/\lo.g.txt		worktree	LOOM_WORKTREE_PAT
 deny	write-confinement	cp src.txt {{REPO}}/lo\ g.txt {{REPO}}/h		worktree	LOOM_WORKTREE_PATH={{WT}}		#16882	control: last operand in main wins	
 allow	write-confinement	cp /tmp/a\ b /tmp/c		worktree	LOOM_WORKTREE_PATH={{WT}}		#16882	control: escaped space, out-of-tree	
 deny	write-confinement	cp /tmp/a {{REPO}}/f'X'$( true )		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16882	substitution glued onto main destination word	
-deny	write-confinement	cp <(id) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16883	single-token <(...) source excluded as stdin	
-deny	write-confinement	cp <(pwd) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16883	single-token <(pwd) source	
-deny	write-confinement	cp <(cat</dev/null) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16883	single-token <(cat</dev/null) source	
+deny	write-confinement	cp <(id) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	single-token <(...) source excluded as stdin	
+deny	write-confinement	cp <(pwd) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	single-token <(pwd) source	
+deny	write-confinement	cp <(cat</dev/null) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	single-token <(cat</dev/null) source	
 deny	write-confinement	cp <(cat /etc/hostname) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	control: spaced <(...) source	
 allow	write-confinement	cp {{REPO}}/g <(id)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	control: substitution last, nothing written	
 deny	write-confinement	tee {{REPO}}/g < <(id)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	control: tee into main with < <(...)	
 allow	write-confinement	cp /tmp/a /tmp/b < <(cat f)		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	control: real stdin redirect from <(...)	
-deny	write-confinement	mv <(id) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}	open-bug	#16883	mv twin with procsub source	
+deny	write-confinement	mv <(id) {{REPO}}/g		worktree	LOOM_WORKTREE_PATH={{WT}}		#16883	mv twin with procsub source	
 deny	catastrophic	echo $'a\'b'; psql -c 'DR{{}}OP TABLE t'		plain		open-bug	#16885	ANSI-C prefix must not hide catastrophic SQL	
 deny	catastrophic	echo $'a\'b'; mysql -e 'DR{{}}OP DATABASE d'		plain		open-bug	#16885	ANSI-C prefix must not hide catastrophic SQL (mysql)	
 deny	catastrophic	echo $'a\'b'; r{{}}m -r{{}}f '/etc'		plain		open-bug	#16885	ANSI-C prefix must not hide protected-path rm	
@@ -4329,3 +4329,11 @@ allow	catastrophic	cat <<$'\{{}}u00e9' <<$'\{{}}u00f1'{{NL}}b1{{NL}}é{{NL}}b2{{
 allow	catastrophic	cat <<$'\{{}}u00e9' <<$'\{{}}u00f1'{{NL}}b1{{NL}}\{{}}u00E9{{NL}}b2{{NL}}ñ{{NL}}r{{}}m -rf {{}}/					loom-guard#34	two same-line heredocs mixing POSIX then UTF-8 terminators is no real locale and stays prose	
 allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body1{{NL}}é{{NL}}cat <<$'\{{}}u00f1'{{NL}}body2{{NL}}\{{}}u00F1{{NL}}r{{}}m -rf {{}}/					loom-guard#34	UTF-8 then POSIX terminators across lines with no locale assignment is no real locale and stays prose	
 allow	catastrophic	cat <<$'\{{}}u00e9'{{NL}}body1{{NL}}\{{}}u00E9{{NL}}cat <<$'\{{}}u00f1'{{NL}}body2{{NL}}ñ{{NL}}r{{}}m -rf {{}}/					loom-guard#34	POSIX then UTF-8 terminators across lines with no locale assignment is no real locale and stays prose	
+#
+# --- loom-guard#45: a process substitution in a cp/mv operand position (source = loom-guard#45) ---
+# The parser keeps a `<(...)` placeholder for a process substitution in argument
+# position, so `cp <(cmd) dest` has two operands. The slot counts toward the
+# operand count, and is never a write or removal path.
+allow	write-confinement	mv <(id) /tmp/ok		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#45	the procsub source is not an unresolved write target; the destination is out of tree	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	write-confinement	tee >(cat)		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#45	an output process substitution names no file	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	write-confinement	cp {{REPO}}/g >(cat)		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#45	the substitution is the destination; src is only read	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
