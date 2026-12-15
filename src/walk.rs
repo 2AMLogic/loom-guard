@@ -524,6 +524,11 @@ impl Walker<'_> {
             }
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc);
+                // The compound command runs with the `{var}` redirections
+                // done.
+                for v in &r.fd_vars {
+                    sc.set(v, None);
+                }
                 let start = self.out.invocations.len();
                 let last = self.node(body, sc, r.stdin);
                 for p in r.out_procsubs {
@@ -764,6 +769,19 @@ impl Walker<'_> {
     fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope) -> Redirs {
         let mut r = Redirs::default();
         for red in rs {
+            // `{var}>out`: an fd bash allocates (10 or above) and stores in
+            // `var`. The subscript's substitutions run now; the variable
+            // changes once the command's words are expanded.
+            let (named, red) = match red {
+                Redirect::NamedFd { var, inner } => {
+                    if let Some(sub) = &var.subscript {
+                        self.word_subs(sub, sc);
+                    }
+                    r.fd_vars.push(var.name.clone());
+                    (true, inner.as_ref())
+                }
+                red => (false, red),
+            };
             match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc);
@@ -791,7 +809,7 @@ impl Walker<'_> {
                                 raw: target.raw.clone(),
                             });
                         }
-                        RedirectOp::Read if fd.is_none() || *fd == Some(0) => {
+                        RedirectOp::Read if !named && (fd.is_none() || *fd == Some(0)) => {
                             if let Some(p) = &path {
                                 if !(self.exists)(p) && !sc.files.contains_key(p) {
                                     r.fails = true;
@@ -809,6 +827,17 @@ impl Walker<'_> {
                     expand,
                     body_parts,
                 } => {
+                    // On a named fd it is not stdin: only what its body
+                    // runs is seen.
+                    if named {
+                        if *expand {
+                            match body_parts {
+                                Some(parts) => self.parts_subs(parts, sc),
+                                None => self.out.note("nested-parse-error"),
+                            }
+                        }
+                        continue;
+                    }
                     if fd.is_some() && *fd != Some(0) {
                         continue;
                     }
@@ -829,11 +858,13 @@ impl Walker<'_> {
                 }
                 Redirect::HereString(w) => {
                     self.word_subs(w, sc);
-                    let a = self.resolve(w, sc);
-                    r.stdin = Some(match a.text {
-                        Some(t) => Stdin::Text(t),
-                        None => Stdin::Unknown,
-                    });
+                    if !named {
+                        let a = self.resolve(w, sc);
+                        r.stdin = Some(match a.text {
+                            Some(t) => Stdin::Text(t),
+                            None => Stdin::Unknown,
+                        });
+                    }
                 }
                 Redirect::ProcSub { node, output } => {
                     if *output {
@@ -843,6 +874,7 @@ impl Walker<'_> {
                         self.node(node, &mut inner, None);
                     }
                 }
+                Redirect::NamedFd { .. } => {} // unwrapped above
             }
         }
         r
@@ -932,12 +964,20 @@ impl Walker<'_> {
             for (n, v) in assigns {
                 sc.set(&n, v.text);
             }
+            // A redirection on its own opens and closes its fd: bash stores
+            // nothing in a `{var}` it names.
             if !r.writes.is_empty() {
                 let mut inv = Invocation::new(vec![Arg::lit(":")], sc.cwd.clone());
                 inv.writes = r.writes;
                 self.out.invocations.push(inv);
             }
             return (None, None);
+        }
+
+        // Words are expanded before redirections are done, so `"$f"` above
+        // still read the old value of a `{f}>out` variable.
+        for v in &r.fd_vars {
+            sc.set(v, None);
         }
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
@@ -1863,6 +1903,9 @@ struct Redirs {
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
     out_procsubs: Vec<Node>,
+    /// Variables `{var}>out` stores its fd in: bash overwrites each with an
+    /// fd number once the redirection is done.
+    fd_vars: Vec<String>,
 }
 
 /// Most words one brace list may expand to.
@@ -2278,5 +2321,96 @@ mod tests {
             .invocations
             .iter()
             .any(|i| i.argv.get(1).is_some_and(|a| a.is("x"))));
+    }
+
+    #[test]
+    fn named_fd_redirects_keep_the_command_and_visit_the_subscript_once() {
+        // The subscript's substitution runs once, and the argument slots
+        // before and after the redirection keep their place.
+        let w = run("printf '<%s>\\n' before {arr[$(printf 0)]}>/dev/null after", "/s");
+        assert_eq!(names(&w), ["printf 0", "printf <%s>\\n before after"]);
+        assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
+        // Also through a launcher, and as the first word of the command.
+        let w = run("timeout {fd}>/dev/null 5 rm -f a", "/s");
+        assert_eq!(names(&w), ["rm -f a"]);
+        let w = run("{fd}>/dev/null X=1 rm -f a \"$X\"", "/s");
+        let rm = &w.invocations[0];
+        assert_eq!(rm.name(), Some("rm"));
+        assert!(rm.assign("X").is_some_and(|a| a.is("1")));
+        // The write target is still the command's.
+        let w = run("{fd}>/s/o cmd", "/s");
+        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+    }
+
+    #[test]
+    fn a_named_fd_is_not_stdin() {
+        // `{f}<<EOF bash` feeds fd $f: bash reads its own stdin, so the
+        // body is not what runs. (A payload's commands are recorded before
+        // the shell that runs them.)
+        let w = run("{f}<<'EOF' bash\nrm -rf a\nEOF\n", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        let w = run("{f}<<'EOF' bash\nrm -rf a\nEOF\nbash <<'EOF'\nrm -rf b\nEOF\n", "/s");
+        assert_eq!(names(&w), ["bash", "rm -rf b", "bash"]);
+        // Its substitutions run all the same.
+        let w = run("{f}<<EOF cmd\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", "cmd"]);
+        // `{f}<file` opens a file on the new fd, not on stdin.
+        let w = run("{f}</s/f cat", "/s");
+        assert_eq!(names(&w), ["cat"]);
+        assert!(w.invocations[0].stdin.is_none());
+    }
+
+    #[test]
+    fn a_named_fd_overwrites_its_variable_once_the_command_runs() {
+        // Words expand before the redirection, so `$f` is still the old value.
+        let w = run("f=/tmp/a; {f}>/s/o echo \"$f\"", "/s");
+        assert_eq!(names(&w), ["echo /tmp/a"]);
+        // Afterwards bash has replaced it with an fd number.
+        let w = run("f=/tmp/a; {f}>/s/o cmd; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
+        let w = run("f=/tmp/a; {f[0]}>/s/o cmd; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
+        let w = run("f=/tmp/a; {f[$(printf 0)]}>/s/o cmd; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["printf 0", "cmd", "rm -rf ?"]);
+        // For a group too. (Built directly: brush rejects a `{f}>out` word
+        // after a compound command, so `parse_program` cannot produce it.)
+        let word = |raw: &str| Word {
+            raw: raw.to_owned(),
+            parts: parse::parse_word(raw),
+        };
+        let group = Node::Redirected(
+            Box::new(Node::Simple(Simple {
+                words: vec![word("cmd")],
+                ..Simple::default()
+            })),
+            vec![Redirect::NamedFd {
+                var: parse::FdVar {
+                    name: "f".to_owned(),
+                    subscript: None,
+                },
+                inner: Box::new(Redirect::File {
+                    fd: None,
+                    op: RedirectOp::Write,
+                    target: word("/s/o"),
+                }),
+            }],
+        );
+        let Node::Seq(v) = parse::parse_program("f=/tmp/a; rm -rf \"$f\"").unwrap() else {
+            panic!()
+        };
+        let [Node::Seq(v)] = v.as_slice() else {
+            panic!()
+        };
+        let mut v = v.clone();
+        v.insert(1, group);
+        let w =
+            walk(&Node::Seq(v), Some("/s"), Some("/home/u"), &|_| true, &|_| true, &|p: &str| {
+                p.to_owned()
+            });
+        assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
+        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        // A redirection on its own opens and closes the fd: nothing is assigned.
+        let w = run("f=/tmp/a; {f}>/s/o; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w).last().map(String::as_str), Some("rm -rf /tmp/a"));
     }
 }
