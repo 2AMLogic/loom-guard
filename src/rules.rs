@@ -862,7 +862,14 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             let mut done = false;
             let mut it = args.iter().peekable();
             while let Some(a) = it.next() {
-                if is_fd_var_word(&a.raw) || a.raw == "<(…)" {
+                if is_fd_var_word(&a.raw) {
+                    continue;
+                }
+                // A process substitution holds an operand slot (so the
+                // positional-script drop below never eats a real file) and
+                // is dropped by `paths()` since it names no file.
+                if is_procsub(a) {
+                    ops.push(a);
                     continue;
                 }
                 let Some(t) = a.as_str() else {
