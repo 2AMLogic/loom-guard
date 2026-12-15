@@ -839,19 +839,74 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             }
         }
         "sed" | "gsed" => {
-            let in_place = args.iter().any(|a| {
-                a.as_str().is_some_and(|t| {
-                    t == "-i" || t.starts_with("-i") || t.starts_with("--in-place")
-                })
-            });
+            // Walk the words as sed's own option parser does, up to `--`. In
+            // a short cluster, `-e`/`-f` take the rest of the word as their
+            // script, or the next word when they end the cluster; `-i` takes
+            // the rest as its backup suffix, so `-ie` is `-i` with suffix `e`
+            // and never `-e`.
+            let mut in_place = false;
+            let mut script_given = false;
+            let mut ops: Vec<&Arg> = Vec::new();
+            let mut done = false;
+            let mut it = args.iter().peekable();
+            while let Some(a) = it.next() {
+                if is_fd_var_word(&a.raw) || a.raw == "<(…)" {
+                    continue;
+                }
+                let Some(t) = a.as_str() else {
+                    ops.push(a);
+                    continue;
+                };
+                if done || !t.starts_with('-') || t == "-" {
+                    ops.push(a);
+                } else if t == "--" {
+                    done = true;
+                } else if let Some(long) = t.strip_prefix("--") {
+                    let (name, attached) = long
+                        .split_once('=')
+                        .map_or((long, None), |(n, v)| (n, Some(v)));
+                    match name {
+                        "expression" | "file" => {
+                            script_given = true;
+                            if attached.is_none() {
+                                it.next();
+                            }
+                        }
+                        "in-place" => in_place = true,
+                        _ => {}
+                    }
+                } else {
+                    let mut cluster = t[1..].chars();
+                    while let Some(c) = cluster.next() {
+                        match c {
+                            'e' | 'f' => {
+                                script_given = true;
+                                if cluster.next().is_none() {
+                                    it.next();
+                                }
+                                break;
+                            }
+                            'i' => {
+                                in_place = true;
+                                // A bare `-i` takes BSD's separate empty suffix.
+                                if cluster.next().is_none() && it.peek().is_some_and(|a| a.is("")) {
+                                    it.next();
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if !in_place {
                 return vec![];
             }
-            let script_given = args
-                .iter()
-                .any(|a| a.is("-e") || a.is("-f") || a.is("--expression"));
-            let mut ops = operands(!script_given);
-            // `-i ''` (BSD) puts an empty suffix operand first.
+            // Without `-e`/`-f` the first operand is the script.
+            if !script_given && !ops.is_empty() {
+                ops.remove(0);
+            }
+            // An empty file name is not a file.
             ops.retain(|a| !a.is(""));
             ops.into_iter().map(to_path).collect()
         }
