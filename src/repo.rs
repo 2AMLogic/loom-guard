@@ -49,7 +49,8 @@ pub trait RepoProbe {
     fn repo_of(&self, path: &str) -> Option<RepoInfo>;
 
     /// Whether `path` exists (used to tell `git checkout <path>` from
-    /// `git checkout <branch>`).
+    /// `git checkout <branch>`, and a file operand of `sed -i ''` from a
+    /// script word).
     fn exists(&self, path: &str) -> bool {
         Path::new(path).exists()
     }

@@ -73,6 +73,7 @@ impl Fixture {
             format!("{}/.loom", repo()),
             format!("{}/.loom/scripts", repo()),
             format!("{}/.loom/scripts/worktree.sh", repo()),
+            format!("{}/README.md", repo()),
             format!("{}/.loom/worktrees", repo()),
             format!("{}/link-to-wt", repo()),
             format!("{}/link-to-repo", outside()),
@@ -87,6 +88,7 @@ impl Fixture {
             "/dev/null".to_owned(),
             "/etc/hostname".to_owned(),
             format!("{}/.loom/scripts/worktree.sh", repo()),
+            format!("{}/README.md", repo()),
         ]);
         Fixture { exists, files }
     }
@@ -171,7 +173,7 @@ impl RepoProbe for Fixture {
     }
 
     /// What `exists` counts, minus the files: `/dev/null` on every host,
-    /// `/etc/hostname` on Linux, and the script.
+    /// `/etc/hostname` on Linux, and the repo's two files.
     fn enterable(&self, path: &str) -> bool {
         self.exists(path) && !self.files.contains(path)
     }

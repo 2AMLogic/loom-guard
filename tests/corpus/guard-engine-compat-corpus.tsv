@@ -4372,3 +4372,14 @@ deny	write-confinement	sed -i '' README.md		main-checkout			loom-guard#49	GNU re
 allow	write-confinement	sed -i '' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#49	control: external target allows	
 deny	write-confinement	sed -n -i '' README.md		main-checkout			loom-guard#49	same with a preceding option	
 allow	write-confinement	sed -n -i '' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#49	control with a preceding option: external target allows	
+#
+# --- loom-guard#53: `sed -i '' <w1> <w2>` with no script option (source = loom-guard#53) ---
+# A bare `-i`, an empty word, and two or more operands after it. GNU sed reads the
+# empty word as the script and every operand after it as a file, and rewrites each
+# one it can open; BSD reads the word as the backup suffix and the first operand
+# as the script. The first operand is a write target exactly when it names an
+# existing file: a script word GNU cannot open is skipped, and the files after it
+# are still rewritten.
+deny	write-confinement	sed -i '' README.md /tmp/loom-test-N-N.txt		main-checkout			loom-guard#53	the first operand after the empty word is a file GNU rewrites; the BSD reading alone takes it for the script and misses it	
+deny	write-confinement	sed -i '' README.md f		main-checkout			loom-guard#53	two files of the checkout: GNU rewrites both	
+allow	write-confinement	sed -i '' 's/a/b/' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#53	a script word GNU cannot open is not a write target; the external file allows	

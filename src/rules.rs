@@ -458,7 +458,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
     }
-    for t in writer_operands(inv) {
+    for t in writer_operands(inv, ctx) {
         write_target(inv, t.as_deref(), ctx, h);
     }
 }
@@ -777,7 +777,7 @@ fn is_repo_destruction(dir: &str, glob: bool, ctx: &Ctx) -> bool {
 // --- writes -------------------------------------------------------------
 
 /// Files a writing command names as operands.
-fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
+fn writer_operands(inv: &Invocation, ctx: &Ctx) -> Vec<Option<String>> {
     let Some(name) = inv.name() else {
         return vec![];
     };
@@ -921,17 +921,19 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
                             }
                             'i' | 'I' => {
                                 in_place = true;
-                                // A bare `-i` followed by an empty word. With a
-                                // script and a file after it (`sed -i '' 's/a/b/' f`)
-                                // the word is BSD's separate suffix and the next
-                                // operand the script. With one operand after it
-                                // (`sed -i '' f`) the word is the script and `f` the
-                                // file: GNU, which the Linux fleet hosts run, takes
-                                // `-i` with no separate suffix, reads `''` as an
-                                // empty script and rewrites `f` (#49); BSD reads
-                                // `f` as the script and writes nothing. A
-                                // write-detection guard names the reading that
-                                // has a write.
+                                // A bare `-i` followed by an empty word:
+                                // BSD's separate suffix or GNU's empty
+                                // script. Without a script option GNU,
+                                // which the Linux fleet hosts run, takes
+                                // `-i` with no separate suffix: the word
+                                // is the script and every operand after
+                                // it a file, so `sed -i '' f` rewrites
+                                // `f` (#49) and `sed -i '' a.md b.md`
+                                // rewrites both (#53). BSD reads the
+                                // word as the suffix and `f`, or `a.md`,
+                                // as the script, and writes nothing, or
+                                // only `b.md`. A write-detection guard
+                                // names the reading that has a write.
                                 if cluster.next().is_none() && it.peek().is_some_and(|a| a.is("")) {
                                     empty_after_i = Some(ops.len());
                                 }
@@ -947,9 +949,20 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             }
             // Without `-e`/`-f` the first operand is the script.
             if !script_given && !ops.is_empty() {
-                // `sed -i '' <script> <file>`: BSD's empty suffix, then the script.
-                let bsd_suffix = empty_after_i == Some(0) && ops.len() > 2;
-                ops.drain(..if bsd_suffix { 2 } else { 1 });
+                // `sed -i '' w1 w2`: under the BSD reading
+                // `w1` is the script. GNU rewrites it too
+                // unless sed cannot open it, as with a
+                // script word such as `s/a/b/`: reported
+                // unreadable and skipped, `w2` still
+                // rewritten. Only that drops the word. It
+                // is no test whether it parses as a script:
+                // `build.sh` does, and GNU rewrites it as
+                // input.
+                let bsd_script = match empty_after_i {
+                    Some(0) if ops.len() > 2 => !sed_can_open(inv, ops[1], ctx),
+                    _ => false,
+                };
+                ops.drain(..if bsd_script { 2 } else { 1 });
             }
             // An empty file name is not a file.
             ops.retain(|a| !a.is(""));
@@ -957,6 +970,16 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
         }
         _ => vec![],
     }
+}
+
+/// Whether `sed -i` rewrites the operand `a`: GNU rewrites a file it can
+/// open and only reports one it cannot. A glob or a word the walk cannot
+/// resolve may name one, so it counts.
+fn sed_can_open(inv: &Invocation, a: &Arg, ctx: &Ctx) -> bool {
+    if a.glob {
+        return true;
+    }
+    inv.path(a).is_none_or(|p| ctx.probe.exists(&p))
 }
 
 /// The placeholder the parser keeps for a process substitution in argument

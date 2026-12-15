@@ -41,8 +41,14 @@ impl RepoProbe for Probe {
 
     fn exists(&self, path: &str) -> bool {
         if path.starts_with(REPO) {
-            return [REPO.to_owned(), WT.to_owned(), format!("{REPO}/src")]
-                .contains(&path.to_owned());
+            return [
+                REPO.to_owned(),
+                WT.to_owned(),
+                format!("{REPO}/src"),
+                format!("{REPO}/a.md"),
+                format!("{REPO}/build.sh"),
+            ]
+            .contains(&path.to_owned());
         }
         !path.contains("missing")
     }
@@ -411,6 +417,70 @@ fn sed_in_place_with_an_empty_word_and_no_script_names_the_file() {
         "worktree-write-confinement-unresolved-var",
         Decision::Deny,
     );
+}
+
+/// loom-guard#53: `sed -i '' w1 w2` with no script option. GNU reads the
+/// empty word as the script and every operand after it as a file, and
+/// rewrites each one it can open; BSD reads the word as the suffix and `w1`
+/// as the script. `w1` is a write target exactly when it names a file GNU
+/// could open: a script word (`sed -i '' 's/a/b/' f`) is reported unreadable
+/// and skipped, and `f` is still rewritten. Whether it parses as a script is
+/// no test: `build.sh` does, and GNU rewrites it as input.
+#[test]
+fn sed_in_place_with_an_empty_word_names_each_file_operand_it_can_open() {
+    // Files of the checkout only: every one is written.
+    for cmd in [
+        "sed -i '' a.md b.md",
+        "sed -n -i '' a.md b.md",
+        "sed -ni '' a.md b.md",
+        "sed -i '' -n a.md b.md",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    // The first operand is the only one in the checkout: it is the write.
+    for cmd in [
+        "sed -i '' a.md /tmp/out.txt",
+        "sed -i '' a.md b.md /tmp/out.txt",
+        // Parses as a sed script; GNU still reads it as a file and rewrites it.
+        "sed -i '' build.sh /tmp/out.txt",
+        // A glob may name files.
+        "sed -i '' *.md /tmp/out.txt",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    // A word GNU cannot open is not written.
+    for cmd in [
+        "sed -i '' 's/a/b/' /tmp/out.txt",
+        "sed -i '' 's/a/b/g' /tmp/out.txt",
+        "sed -i '' /missing.md /tmp/out.txt",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // An operand the walk cannot resolve may be a file: still recorded as one.
+    logged_as(
+        "sed -i '' \"$S\" /tmp/out.txt",
+        REPO,
+        "worktree-write-confinement-unresolved-var",
+        Decision::Deny,
+    );
+    // One it resolved is judged by its value.
+    logged_as(
+        "S=a.md; sed -i '' \"$S\" /tmp/out.txt",
+        REPO,
+        "worktree-write-confinement",
+        Decision::Deny,
+    );
+    let v = eval_in("S='s/a/b/'; sed -i '' \"$S\" /tmp/out.txt", REPO);
+    assert!(v.matches.is_empty(), "{v:?}");
+    // A later operand is written whatever the first one is.
+    for cmd in [
+        "sed -i '' 's/a/b/' README.md",
+        "sed -i '' /missing.md README.md",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
 }
 
 #[test]
