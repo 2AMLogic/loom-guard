@@ -4362,3 +4362,13 @@ allow	sed-operands	sed -I.bak 's/a/b/' /tmp/loom-test-N-N.txt		main-checkout			l
 deny	sed-operands	sed -I.bak 's/a/b/' README.md		main-checkout			loom-guard#50	BSD -I with an attached suffix: the checkout target denies	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 allow	sed-operands	sed -nI 's/a/b/' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#50	BSD -I inside a cluster edits in place; external target allows	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	sed-operands	sed -nI 's/a/b/' README.md		main-checkout			loom-guard#50	BSD -I inside a cluster: the checkout target denies	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+#
+# --- loom-guard#49: `sed -i '' <file>` with no script option (source = loom-guard#49) ---
+# A bare `-i`, an empty word, and one operand after it. GNU sed reads the empty
+# word as an empty script and rewrites the operand; BSD reads it as the backup
+# suffix and the operand as a script, and writes nothing. The operand is the
+# write target.
+deny	write-confinement	sed -i '' README.md		main-checkout			loom-guard#49	GNU reads the empty word as the script and rewrites the checkout file	
+allow	write-confinement	sed -i '' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#49	control: external target allows	
+deny	write-confinement	sed -n -i '' README.md		main-checkout			loom-guard#49	same with a preceding option	
+allow	write-confinement	sed -n -i '' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#49	control with a preceding option: external target allows	

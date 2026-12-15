@@ -10,6 +10,13 @@ _None yet._
 
 ## Entries
 
+### 2026-12-15
+
+- **PR #47**: fix: parse sed -i options so only file operands are write targets
+- **Issue #44** (closed): Parse sed/gsed -i script options accurately so attached scripts fire write confinement and separate -e/-f arguments do not false-fire
+- **PR #46**: fix: count process substitutions as operands in cp/mv write checks
+- **Issue #45** (closed): Keep process-substitution operands in cp/mv/install/ln/rsync arity checks so cp <(cmd) dest fires write confinement
+
 ### 2026-12-11
 
 - **Issue #38** (closed): Nested ambiguous here-document candidates multiply per nesting level: a crafted 8-level command costs 8.5 ms, over the 5 ms p99 budget
