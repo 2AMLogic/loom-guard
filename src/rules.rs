@@ -853,9 +853,10 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
         "sed" | "gsed" => {
             // Walk the words as sed's own option parser does, up to `--`. In
             // a short cluster, `-e`/`-f` take the rest of the word as their
-            // script, or the next word when they end the cluster; `-i` takes
-            // the rest as its backup suffix, so `-ie` is `-i` with suffix `e`
-            // and never `-e`.
+            // script, or the next word when they end the cluster; `-i` (and
+            // BSD's `-I`) takes the rest as its backup suffix, so `-ie` is
+            // `-i` with suffix `e` and never `-e`; `-l` takes the rest as its
+            // line length, or the next word the same way.
             let mut in_place = false;
             let mut script_given = false;
             // Operand slot of an empty word right after a bare `-i`: BSD's
@@ -896,6 +897,9 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
                             }
                         }
                         "in-place" => in_place = true,
+                        "line-length" if attached.is_none() => {
+                            it.next();
+                        }
                         _ => {}
                     }
                 } else {
@@ -909,7 +913,13 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
                                 }
                                 break;
                             }
-                            'i' => {
+                            'l' => {
+                                if cluster.next().is_none() {
+                                    it.next();
+                                }
+                                break;
+                            }
+                            'i' | 'I' => {
                                 in_place = true;
                                 // A bare `-i` followed by an empty word. With a
                                 // script and a file after it (`sed -i '' 's/a/b/' f`)

@@ -313,6 +313,71 @@ fn sed_in_place_edit_names_only_its_file_operands() {
     );
 }
 
+/// loom-guard#50: GNU sed's `-l N` / `--line-length N` names a line length,
+/// not a file, and BSD sed's `-I` edits in place like `-i`. Judged from the
+/// primary checkout, where a length taken for a file reads as a write into the
+/// checkout.
+#[test]
+fn sed_line_length_is_an_argument_and_uppercase_i_edits_in_place() {
+    // The line length is never a write target, and never the script.
+    for cmd in [
+        // A cluster-final `-l` takes the next word.
+        "sed -i -l 72 -e 's/a/b/' /tmp/out.txt",
+        "sed -i -nl 72 -e 's/a/b/' /tmp/out.txt",
+        // Attached to `-l` inside a cluster.
+        "sed -i -l72 -e 's/a/b/' /tmp/out.txt",
+        "sed -i -nl72 -e 's/a/b/' /tmp/out.txt",
+        // Long forms.
+        "sed -i --line-length=72 -e 's/a/b/' /tmp/out.txt",
+        "sed -i --line-length 72 -e 's/a/b/' /tmp/out.txt",
+        // Without `-e` the word after the length is still the script.
+        "sed -i -l 72 's/a/b/' /tmp/out.txt",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // The file after the length is the write target.
+    for cmd in [
+        "sed -i -l 72 -e 's/a/b/' README.md",
+        "sed -i -nl72 -e 's/a/b/' README.md",
+        "sed -i --line-length=72 -e 's/a/b/' README.md",
+        "sed -i --line-length 72 -e 's/a/b/' README.md",
+        "sed -i -l 72 's/a/b/' README.md",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    // BSD's `-I` edits in place: bare, with BSD's separate empty suffix,
+    // clustered and with an attached suffix.
+    for cmd in [
+        "sed -I -e 's/a/b/' /tmp/out.txt",
+        "sed -I '' 's/a/b/' /tmp/out.txt",
+        "sed -I '' -e 's/a/b/' /tmp/out.txt",
+        "sed -nI 's/a/b/' /tmp/out.txt",
+        "sed -I.bak 's/a/b/' /tmp/out.txt",
+        "sed -nI.bak -e 's/a/b/' /tmp/out.txt",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        "sed -I -e 's/a/b/' README.md",
+        "sed -I '' 's/a/b/' README.md",
+        "sed -I '' -e 's/a/b/' README.md",
+        "sed -nI 's/a/b/' README.md",
+        "sed -I.bak 's/a/b/' README.md",
+        "sed -nI.bak -e 's/a/b/' README.md",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    // No `-i`/`-I` before `--`: nothing is written, wherever the words point.
+    for cmd in ["sed -l 72 -e 's/a/b/' README.md", "sed -l 72 README.md"] {
+        let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+}
+
 /// loom-guard#49: `sed -i '' <file>` gives no script. GNU sed, which the
 /// Linux fleet hosts run, takes `-i` without a separate suffix, reads the
 /// empty word as an empty script and rewrites `<file>` (with `-n`, empties
