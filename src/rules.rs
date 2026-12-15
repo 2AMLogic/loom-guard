@@ -782,6 +782,9 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
         return vec![];
     };
     let args = inv.args();
+    // Operand slots, options left out. A `<(…)` process substitution holds
+    // a slot (`cp <(cmd) dest` has two operands), so it stays in the count
+    // and is dropped only when the slots become paths: it names no file.
     let operands = |skip_first: bool| -> Vec<&Arg> {
         let mut v: Vec<&Arg> = Vec::new();
         let mut done = false;
@@ -789,8 +792,8 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             match a.as_str() {
                 Some("--") if !done => done = true,
                 Some(t) if !done && t.starts_with('-') && t.len() > 1 => {}
-                // `{fd}>file` that the parser read as a word; `<(…)`.
-                _ if is_fd_var_word(&a.raw) || a.raw == "<(…)" => {}
+                // `{fd}>file` that the parser read as a word.
+                _ if is_fd_var_word(&a.raw) => {}
                 _ => v.push(a),
             }
         }
@@ -800,10 +803,14 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
         v
     };
     let to_path = |a: &Arg| inv.path(a);
+    let paths = |ops: Vec<&Arg>| -> Vec<Option<String>> {
+        ops.into_iter()
+            .filter(|a| !is_procsub(a))
+            .map(to_path)
+            .collect()
+    };
     match name {
-        "tee" | "touch" | "mkdir" | "truncate" => {
-            operands(false).into_iter().map(to_path).collect()
-        }
+        "tee" | "touch" | "mkdir" | "truncate" => paths(operands(false)),
         "cp" | "mv" | "install" | "ln" | "rsync" => {
             // `-t DIR` names the destination; otherwise the last operand.
             // `mv` also removes its sources.
@@ -811,10 +818,13 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             let mut it = args.iter();
             while let Some(a) = it.next() {
                 if a.is("-t") || a.is("--target-directory") {
-                    let dest = it.next().and_then(to_path);
-                    let mut v = vec![dest];
+                    // `-t <(…)` names no file.
+                    let mut v: Vec<Option<String>> = match it.next() {
+                        Some(d) if is_procsub(d) => vec![],
+                        d => vec![d.and_then(to_path)],
+                    };
                     if sources_too {
-                        v.extend(operands(false).into_iter().skip(1).map(to_path));
+                        v.extend(paths(operands(false)).into_iter().skip(1));
                     }
                     return v;
                 }
@@ -830,10 +840,12 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
                 }
             }
             let ops = operands(false);
-            if ops.len() < 2 {
+            // One operand copies nothing; `cp src <(cmd)` writes to the
+            // substitution, not to `src`.
+            if ops.len() < 2 || is_procsub(ops[ops.len() - 1]) {
                 vec![]
             } else if sources_too {
-                ops.into_iter().map(to_path).collect()
+                paths(ops)
             } else {
                 vec![to_path(ops[ops.len() - 1])]
             }
@@ -908,10 +920,16 @@ fn writer_operands(inv: &Invocation) -> Vec<Option<String>> {
             }
             // An empty file name is not a file.
             ops.retain(|a| !a.is(""));
-            ops.into_iter().map(to_path).collect()
+            paths(ops)
         }
         _ => vec![],
     }
+}
+
+/// The placeholder the parser keeps for a process substitution in argument
+/// position (`<(cmd)` and `>(cmd)` alike): an argv slot that names no file.
+fn is_procsub(a: &Arg) -> bool {
+    a.raw == "<(…)"
 }
 
 /// `{fd}`: a named-fd redirect word (`{o}>file`) the parser left in argv.

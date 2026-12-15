@@ -972,6 +972,68 @@ fn write_through_a_symlink_below_the_primary_root_is_confined() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// loom-guard#45: a process substitution in operand position holds an argv
+/// slot (`cp <(cmd) dest` has two operands) but names no file. The slot counts
+/// toward a two-operand command's arity, and is never a write or removal path.
+#[test]
+fn process_substitution_counts_as_an_operand_but_names_no_file() {
+    let cfg = Config::resolve(
+        |_| None,
+        Some(&serde_json::json!({
+            "guards": { "modes": {
+                "worktree-write-confinement": "deny",
+                "worktree-write-confinement-unresolved-var": "deny"
+            } }
+        })),
+    );
+    let verdict = |cmd: String| {
+        let req = Request {
+            command: cmd,
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        evaluate_with(&req, &cfg, &Probe)
+    };
+    // Two operands: the destination is written.
+    for cmd in [
+        format!("cp <(id) {REPO}/g"),
+        format!("cp <(pwd) {REPO}/g"),
+        format!("cp <(cat</dev/null) {REPO}/g"),
+        format!("cp <(cat /etc/hostname) {REPO}/g"),
+        format!("cp <(id) <(pwd) {REPO}/g"),
+        format!("mv <(id) {REPO}/g"),
+        format!("mv -t {REPO}/dir <(id)"),
+        format!("install <(id) {REPO}/bin/g"),
+        format!("ln -s <(id) {REPO}/g"),
+        format!("rsync <(id) {REPO}/g"),
+        // The other operands of an arity-free writer are still judged.
+        format!("tee {REPO}/g >(cat)"),
+    ] {
+        let v = verdict(cmd.clone());
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // The placeholder itself is not an unresolved write target.
+    for cmd in [
+        "mv <(id) /tmp/out".to_owned(),
+        "tee >(cat)".to_owned(),
+        "touch >(cat)".to_owned(),
+        "mkdir >(cat)".to_owned(),
+        "truncate -s 0 >(cat)".to_owned(),
+        "sed -i 's/a/b/' <(cat)".to_owned(),
+        // The substitution is the destination: `src` is only read.
+        format!("cp {REPO}/g <(id)"),
+        format!("cp {REPO}/g >(cat)"),
+    ] {
+        let v = verdict(cmd.clone());
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+}
+
 #[test]
 fn scope_rules_hold_when_the_cwd_is_spelled_through_a_symlink() {
     use loom_guard::FsProbe;
