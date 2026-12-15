@@ -4383,3 +4383,10 @@ allow	write-confinement	sed -n -i '' /tmp/loom-test-N-N.txt		main-checkout			loo
 deny	write-confinement	sed -i '' README.md /tmp/loom-test-N-N.txt		main-checkout			loom-guard#53	the first operand after the empty word is a file GNU rewrites; the BSD reading alone takes it for the script and misses it	
 deny	write-confinement	sed -i '' README.md f		main-checkout			loom-guard#53	two files of the checkout: GNU rewrites both	
 allow	write-confinement	sed -i '' 's/a/b/' /tmp/loom-test-N-N.txt		main-checkout			loom-guard#53	a script word GNU cannot open is not a write target; the external file allows	
+#
+# --- loom-guard#60: a here-document on an explicit nonzero fd (`cmd 3<<EOF`) is expanded too (source = loom-guard#60) ---
+# Bash expands an unquoted-delimiter here-document body when its redirection is
+# performed, whatever fd the body feeds, so every `$(...)` and backtick in it
+# runs. The walker skipped a here-document on any fd other than stdin before it
+# looked at the delimiter, so those substitutions were never judged.
+deny	core	cat 3<<EOF{{NL}}$(git read-tree HEAD){{NL}}EOF					loom-guard#60	an unquoted-delimiter here-document on fd 3 carrying a substitution is judged like one on stdin	{"guards":{"modes":{"git-read-tree":"deny"}}}
