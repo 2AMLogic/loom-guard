@@ -792,8 +792,6 @@ fn writer_operands(inv: &Invocation, ctx: &Ctx) -> Vec<Option<String>> {
             match a.as_str() {
                 Some("--") if !done => done = true,
                 Some(t) if !done && t.starts_with('-') && t.len() > 1 => {}
-                // `{fd}>file` that the parser read as a word.
-                _ if is_fd_var_word(&a.raw) => {}
                 _ => v.push(a),
             }
         }
@@ -867,9 +865,6 @@ fn writer_operands(inv: &Invocation, ctx: &Ctx) -> Vec<Option<String>> {
             let mut done = false;
             let mut it = args.iter().peekable();
             while let Some(a) = it.next() {
-                if is_fd_var_word(&a.raw) {
-                    continue;
-                }
                 // A process substitution holds an operand slot (so the
                 // positional-script drop below never eats a real file) and
                 // is dropped by `paths()` since it names no file.
@@ -986,16 +981,6 @@ fn sed_can_open(inv: &Invocation, a: &Arg, ctx: &Ctx) -> bool {
 /// position (`<(cmd)` and `>(cmd)` alike): an argv slot that names no file.
 fn is_procsub(a: &Arg) -> bool {
     a.raw == "<(…)"
-}
-
-/// `{fd}`: a named-fd redirect word (`{o}>file`) the parser left in argv.
-fn is_fd_var_word(raw: &str) -> bool {
-    raw.len() > 2
-        && raw.starts_with('{')
-        && raw.ends_with('}')
-        && raw[1..raw.len() - 1]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn write_target(inv: &Invocation, path: Option<&str>, ctx: &Ctx, h: &mut Hits) {

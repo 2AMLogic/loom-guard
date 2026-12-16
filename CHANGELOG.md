@@ -9,6 +9,26 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A `{var}>file` redirection (bash's named file descriptor) no longer shifts
+  the command or feeds a shell's stdin
+  ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+
+  allocates an fd (10 or above) for `{f}>out`, `{f}<file`, `{f}<<'EOF'` and
+  the like when the operator follows the braces directly, and stores its
+  number in `f`. `brush-parser` 0.5.0 lexes no such prefix, so `{f}` came
+  out as a word: `{f}>out bash <<'EOF'` ran a command named `{f}` with
+  `bash` for an argument and the body was never judged, `timeout {f}>out 5
+  git …` peeled `timeout` down to `5`, and `{f}<<'EOF' bash` fed the
+  heredoc to bash as stdin. The parser now reads a `{name}` or
+  `{name[subscript]}` word (braces unquoted) that abuts a redirection
+  carrying no fd number as that redirection, wherever it stands: its target
+  is still a write target, the substitutions in its subscript still run, and
+  it is never stdin. Bash overwrites the variable once the command's words
+  are expanded, and the walk forgets its old value then. To make up for the
+  leftover words, `writer_operands` had been dropping every `{alnum}`
+  operand, which hid literal files such as `touch {foo}` (and `{1}`, which
+  is never a named fd); that filter is gone. After a leading named fd,
+  assignment-shaped words remain operands once the command name appears.
+  42 corpus rows.
 - A non-ASCII `\u`/`\U` escape in an ANSI-C (`$'…'`) here-document delimiter no
   longer hides commands in a non-UTF-8 locale or silently picks a single
   terminator ([#34](https://github.com/2AMLogic/loom-guard/issues/34)). Bash
