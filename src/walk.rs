@@ -779,9 +779,11 @@ impl Walker<'_> {
                     }
                     r.fd_vars.push(var.name.clone());
                     // Bash cannot assign a readonly variable, and `$var`
-                    // reads only element 0.
-                    let readable = reads_scalar(var) && !sc.readonly.contains(&var.name);
-                    (true, readable.then_some(var), inner.as_ref())
+                    // reads only element 0. A subscript that might be 0 may
+                    // replace it, so the old binding goes.
+                    let writable =
+                        writes_scalar(var) != Some(false) && !sc.readonly.contains(&var.name);
+                    (true, writable.then_some(var), inner.as_ref())
                 }
                 red => (false, None, red),
             };
@@ -845,7 +847,8 @@ impl Walker<'_> {
                         _ => {}
                     }
                 }
-                Redirect::FdDup { fd } => hits_stdin = !named && *fd == 0,
+                // Copying fd 0 onto itself leaves its input alone.
+                Redirect::FdDup { fd, from } => hits_stdin = !named && *fd == 0 && *from != Some(0),
                 Redirect::HereDoc {
                     fd,
                     body,
@@ -880,7 +883,7 @@ impl Walker<'_> {
                     }
                 }
                 Redirect::ProcSub { fd, node, output } => {
-                    hits_stdin = !named && (*fd == Some(0) || (fd.is_none() && !*output));
+                    hits_stdin = !named && *fd == Some(0);
                     if *output {
                         r.out_procsubs.push((**node).clone());
                     } else {
@@ -895,7 +898,9 @@ impl Walker<'_> {
                 // `{f}<&$f`, the source is the fd that `f` named before the dup.
                 r.fd_text.retain(|(v, _)| v != &var.name);
                 if let Some(input) = input {
-                    r.fd_text.push((var.name.clone(), input));
+                    if reads_scalar(var) {
+                        r.fd_text.push((var.name.clone(), input));
+                    }
                 }
             } else if !named {
                 if input.is_some() {
@@ -1942,9 +1947,24 @@ struct Redirs {
 /// Whether `$name` reads what `{name}` or `{name[subscript]}` names: bash
 /// keeps a scalar in element 0.
 fn reads_scalar(var: &parse::FdVar) -> bool {
-    var.subscript
-        .as_ref()
-        .is_none_or(|s| matches!(s.parts.as_deref(), Some([Part::Lit { text, .. }]) if text == "0"))
+    writes_scalar(var) == Some(true)
+}
+
+/// Whether `{name[subscript]}` assigns element 0, which `$name` reads: `Some`
+/// when the subscript is a plain number, `None` when it is arithmetic or
+/// otherwise unresolved and so might be 0.
+fn writes_scalar(var: &parse::FdVar) -> Option<bool> {
+    let Some(sub) = &var.subscript else {
+        return Some(true);
+    };
+    match sub.parts.as_deref() {
+        Some([Part::Lit { text, .. }])
+            if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(text.bytes().all(|b| b == b'0'))
+        }
+        _ => None,
+    }
 }
 
 /// Most words one brace list may expand to.
@@ -2419,6 +2439,15 @@ mod tests {
                 sh.map(|i| i.stdin.clone())
             );
         };
+        let stdin_fed = |src: &str| {
+            let w = run(src, "/s");
+            let sh = w.invocations.iter().find(|i| i.name() == Some("bash"));
+            assert_eq!(
+                sh.map(|i| i.stdin.clone()),
+                Some(Some(Stdin::Text("rm -rf a\n".to_owned()))),
+                "{src:?}"
+            );
+        };
         for dup in ["<&$f", "0<&$f", "<&\"$f\"", "<&${f}"] {
             fed(&format!("{{f}}<<'EOF' bash {dup}\nrm -rf a\nEOF\n"), "rm -rf a\n");
         }
@@ -2457,6 +2486,23 @@ mod tests {
         fed("{f}<<'EOF' {g}</dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
         fed("{f}<<'EOF' bash <&$f 3</dev/null\nrm -rf a\nEOF\n", "rm -rf a\n");
         fed("{f}<<'EOF' bash <&$f 2>&1\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // Copying fd 0 onto itself, or an output redirect whose target is a
+        // process substitution, leaves stdin fed.
+        fed("{f}<<'EOF' bash <&$f 0<&0\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' bash <&$f <&0\nrm -rf a\nEOF\n", "rm -rf a\n");
+        stdin_fed("{f}<<'EOF' bash <&$f > >(:)\nrm -rf a\nEOF\n");
+        stdin_fed("{f}<<'EOF' bash <&$f 1> >(:)\nrm -rf a\nEOF\n");
+        stdin_fed("{f}<<'EOF' bash <&$f > <(:)\nrm -rf a\nEOF\n");
+        stdin_fed("{f}<<'EOF' bash <&$f 1> <(:)\nrm -rf a\nEOF\n");
+        // A move of another fd, or an explicit fd-0 process substitution,
+        // still replaces it.
+        not_fed("{f}<<'EOF' bash <&$f 0< <(:)\nrm -rf a\nEOF\n");
+        // A subscript that evaluates to 0 replaces `$f`; one that is not 0 does
+        // not; one that cannot be resolved may have, so the old input goes.
+        not_fed("{f}<<'EOF' {f[1-1]}</dev/null bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' {f[$n]}</dev/null bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' {f[00]}</dev/null bash <&$f\nrm -rf a\nEOF\n");
+        fed("{f}<<'EOF' {f[1]}</dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
         // An element `$f` does not read, or a variable bash cannot assign.
         not_fed("{f[1]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
         not_fed("readonly f=5; {f}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");

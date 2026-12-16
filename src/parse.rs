@@ -145,8 +145,9 @@ pub enum Redirect {
     },
     /// `>&2`, `2>&1`, `<&-`: fd plumbing, no file. `fd` is the descriptor it
     /// replaces: the explicit left-hand one, else the operator's default
-    /// (0 for `<&`, 1 for `>&`).
-    FdDup { fd: i32 },
+    /// (0 for `<&`, 1 for `>&`). `from` is the descriptor it copies, when the
+    /// word is a plain number: `None` for a close (`-`) or a move (`3-`).
+    FdDup { fd: i32, from: Option<i32> },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
         fd: Option<i32>,
@@ -158,7 +159,9 @@ pub enum Redirect {
     HereString(Word),
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
-    /// `fd` is the explicit left-hand fd, if any.
+    /// `fd` is the descriptor the redirect replaces: the explicit left-hand
+    /// one, else the operator's default (0 for `<`, 1 for `>`), whichever way
+    /// the substitution itself points.
     ProcSub {
         fd: Option<i32>,
         node: Box<Node>,
@@ -653,13 +656,14 @@ fn operand_offset(io: &R) -> Option<usize> {
 fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     match io {
         R::File(fd, kind, target) => match target {
-            T::Fd(_) => Redirect::FdDup {
+            T::Fd(n) => Redirect::FdDup {
                 fd: fd.unwrap_or(dup_default_fd(kind)),
+                from: Some(*n),
             },
-            T::ProcessSubstitution(kind, sub) => Redirect::ProcSub {
-                fd: *fd,
+            T::ProcessSubstitution(sub_kind, sub) => Redirect::ProcSub {
+                fd: Some(fd.unwrap_or(dup_default_fd(kind))),
                 node: Box::new(list(&sub.list, src, blanked)),
-                output: matches!(kind, ast::ProcessSubstitutionKind::Write),
+                output: matches!(sub_kind, ast::ProcessSubstitutionKind::Write),
             },
             T::Filename(w) | T::Duplicate(w) => {
                 let op = match kind {
@@ -671,6 +675,7 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                         if is_fd_word(&w.value) {
                             return Redirect::FdDup {
                                 fd: fd.unwrap_or(dup_default_fd(kind)),
+                                from: w.value.parse().ok(),
                             };
                         }
                         // `>&file` writes stdout and stderr to the file.
@@ -906,7 +911,7 @@ mod tests {
                 format!("{{{}{sub}}}{}", var.name, show(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup { fd } => format!("dup({fd})"),
+            Redirect::FdDup { fd, .. } => format!("dup({fd})"),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => {
@@ -1103,7 +1108,7 @@ mod named_fd_tests {
                 format!("{{{}{sub}}}{}", var.name, redir(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup { fd } => format!("dup({fd})"),
+            Redirect::FdDup { fd, .. } => format!("dup({fd})"),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => format!("{fd:?}<<{expand:?}:{:?}", body.trim_end()),

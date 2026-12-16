@@ -26,7 +26,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   different array element from the one assigned. A later redirect of fd 0
   (`<&$g` from an empty file, `0<>file`, `<&3`, `<&-`, `< <(cmd)`) drops the
   body even when what it reads is unknown; a redirect of another fd keeps it.
-  28 corpus rows.
+  A numeric dup of fd 0 onto itself, or an output redirect whose target is a
+  process substitution, keeps the input; a `{var[n]}` whose subscript might be
+  0 drops the old text. 33 corpus rows.
 - A `{var}>file` redirection after a compound command no longer makes the
   whole line a syntax error
   ([#59](https://github.com/2AMLogic/loom-guard/issues/59)). `brush-parser`
