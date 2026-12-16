@@ -1449,11 +1449,14 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.functions.bodies.get(n).cloned());
-        let (feed, failed_cd) = self.invoke(&inv, sc, &r, local_stdin, func.as_deref());
+        let (mut feed, mut failed_cd) = self.invoke(&inv, sc, &r, local_stdin, func.as_deref());
         // Apply both dispatch outcomes from the same starting scope, then
-        // join their descriptor bindings before walking the next command.
+        // join their results before walking the next command: what the call
+        // hands a pipeline, and whether it failed, hold only if both do.
         if let Some((alt, mut alt_sc)) = alternative {
-            self.invoke(&alt, &mut alt_sc, &r, local_stdin, None);
+            let (alt_feed, alt_failed) = self.invoke(&alt, &mut alt_sc, &r, local_stdin, None);
+            feed = Stdin::join([feed, alt_feed]);
+            failed_cd = failed_cd.filter(|_| alt_failed.is_some());
             let fds = sc
                 .fds
                 .keys()
@@ -3943,6 +3946,42 @@ mod tests {
         };
         assert_eq!(cwd("command() { :; }; command cd /tmp; touch a"), Some("/".to_owned()));
         assert_eq!(cwd("if [ -e /x ]; then command() { :; }; fi; command cd /tmp; touch a"), None);
+    }
+
+    /// Either way the call can go, what it leaves is kept: a function that
+    /// fails its `cd` does not make the call fail when the builtin runs.
+    #[test]
+    fn an_optional_function_that_fails_leaves_the_builtins_success_reachable() {
+        let w = run(
+            "exec <<<caller; if condition; then command() { cd /unenterable; }; fi; \
+             command true && exec() { :; }; exec <<<feed; read after",
+            "/s",
+        );
+        let read = w
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("read"))
+            .unwrap();
+        let input = read.stdin.as_ref().unwrap();
+        assert!(input.texts().iter().any(|t| t == "caller"), "{input:?}");
+    }
+
+    /// A pipeline fed by an optional function keeps the builtin's text next to
+    /// the function's silence.
+    #[test]
+    fn an_optional_function_keeps_the_builtins_output_for_a_pipeline() {
+        let w = run(
+            "if condition; then command() { :; }; fi; command echo sample | read after",
+            "/s",
+        );
+        let read = w
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("read"))
+            .unwrap();
+        let input = read.stdin.as_ref().unwrap();
+        assert!(input.texts().iter().any(|t| t.starts_with("sample")), "{input:?}");
+        assert!(input.has_unknown(), "{input:?}");
     }
 
     #[test]
