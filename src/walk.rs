@@ -226,9 +226,8 @@ struct Scope {
     /// `target` the chain moved there, so later commands are judged from both.
     /// Counts only while `cwd` still equals `entry`.
     maybe_cwd: Option<(String, String)>,
-    /// Descriptors a bare `exec` bound, and what each holds: the text of a
-    /// `<<` or `<<<` on it (`exec 3<<EOF`), or unknown. They stay open for
-    /// the rest of the shell, and a later `bash <&3` reads them.
+    /// Open descriptors with tracked input: a compound command's stdin
+    /// and bindings a bare `exec` keeps for the rest of the shell.
     fds: HashMap<i32, Stdin>,
 }
 
@@ -331,7 +330,7 @@ pub fn walk(
         missing_cd: false,
         last_missing: None,
     };
-    w.node(root, &mut scope, None);
+    w.node(root, &mut scope);
     w.out
 }
 
@@ -416,14 +415,13 @@ impl Walker<'_> {
     /// Walk a node. Returns the target of a `cd` that cannot be entered when
     /// the status of what was walked is that failure: the `cd` is the last
     /// command that ran in this shell.
-    fn node(&mut self, n: &Node, sc: &mut Scope, stdin: Option<Stdin>) -> Option<String> {
+    fn node(&mut self, n: &Node, sc: &mut Scope) -> Option<String> {
         match n {
-            Node::Simple(s) => self.simple(s, sc, stdin, None).1,
+            Node::Simple(s) => self.simple(s, sc, None, None).1,
             Node::Seq(v) => {
-                // Every command in a group reads the group's stdin.
                 let mut last = None;
                 for c in v {
-                    last = self.node(c, sc, stdin.clone());
+                    last = self.node(c, sc);
                 }
                 last
             }
@@ -432,7 +430,7 @@ impl Walker<'_> {
                 // the cd worked; the rest is judged from where it started.
                 let outer_missing = std::mem::take(&mut self.missing_cd);
                 self.cd_chained = matches!(first.as_ref(), Node::Simple(_));
-                let mut last = self.node(first, sc, stdin.clone());
+                let mut last = self.node(first, sc);
                 self.cd_chained = false;
                 let mut path = sc.clone();
                 let mut as_if = Self::as_if(&path, last.clone());
@@ -442,14 +440,14 @@ impl Walker<'_> {
                         if *join == Join::And {
                             // Joined by `&&` to a cd that cannot succeed, it
                             // never runs: judged as if the cd had worked.
-                            self.node(c, &mut s, stdin.clone());
+                            self.node(c, &mut s);
                             self.cd_chained = false;
                             as_if = Some(s);
                             continue;
                         }
                         // Joined by `||`, it runs: the chain has failed.
                     }
-                    last = self.node(c, &mut path, stdin.clone());
+                    last = self.node(c, &mut path);
                     self.cd_chained = false;
                     as_if = Self::as_if(&path, last.clone());
                 }
@@ -488,7 +486,7 @@ impl Walker<'_> {
                 let mut outcomes = Vec::new();
                 for a in arms {
                     let mut inner = sc.clone();
-                    self.node(a, &mut inner, stdin.clone());
+                    self.node(a, &mut inner);
                     outcomes.push(inner);
                 }
                 sc.merge(outcomes);
@@ -496,16 +494,16 @@ impl Walker<'_> {
             }
             Node::Async(c) => {
                 let mut inner = sc.clone();
-                self.node(c, &mut inner, stdin);
+                self.node(c, &mut inner);
                 None
             }
             // A subshell's status is its last command's; its cwd is not kept.
             Node::Child(c) => {
                 let mut inner = sc.clone();
-                self.node(c, &mut inner, stdin)
+                self.node(c, &mut inner)
             }
             Node::For { var, words, body } => {
-                self.for_loop(var, words.as_deref(), body, sc, stdin);
+                self.for_loop(var, words.as_deref(), body, sc);
                 None
             }
             Node::Pipeline(stages) => {
@@ -520,7 +518,12 @@ impl Walker<'_> {
                     feed = match st {
                         Node::Simple(s) => self.simple(s, &mut inner, stdin, from).0,
                         other => {
-                            self.node(other, &mut inner, stdin);
+                            // Install the pipe at entry so a bare `exec` can
+                            // replace fd 0 for the commands that follow it.
+                            if let Some(stdin) = stdin {
+                                inner.fds.insert(0, stdin);
+                            }
+                            self.node(other, &mut inner);
                             None
                         }
                     };
@@ -535,10 +538,23 @@ impl Walker<'_> {
                     sc.set(v, None);
                 }
                 let start = self.out.invocations.len();
-                let last = self.node(body, sc, r.stdin);
+                let last = if let Some(stdin) = r.fds.get(&0).cloned() {
+                    let saved = sc.fds.insert(0, stdin);
+                    let last = self.node(body, sc);
+                    // The compound command's redirect ends with its body.
+                    if let Some(saved) = saved {
+                        sc.fds.insert(0, saved);
+                    } else {
+                        sc.fds.remove(&0);
+                    }
+                    last
+                } else {
+                    self.node(body, sc)
+                };
                 for p in r.out_procsubs {
                     let mut inner = sc.clone();
-                    self.node(&p, &mut inner, Some(Stdin::Unknown));
+                    inner.fds.insert(0, Stdin::Unknown);
+                    self.node(&p, &mut inner);
                 }
                 // A group's redirect applies to every command in it; give it
                 // to the first so a rule sees it once.
@@ -568,14 +584,7 @@ impl Walker<'_> {
         }
     }
 
-    fn for_loop(
-        &mut self,
-        var: &str,
-        words: Option<&[Word]>,
-        body: &Node,
-        sc: &mut Scope,
-        stdin: Option<Stdin>,
-    ) {
+    fn for_loop(&mut self, var: &str, words: Option<&[Word]>, body: &Node, sc: &mut Scope) {
         let mut values: Option<Vec<String>> = Some(Vec::new());
         match words {
             None => values = None, // `for x; do`: the positional parameters
@@ -598,7 +607,7 @@ impl Walker<'_> {
                 for v in &vals {
                     let mut inner = sc.clone();
                     inner.set(var, Some(v.clone()));
-                    self.node(body, &mut inner, stdin.clone());
+                    self.node(body, &mut inner);
                     outcomes.push(inner);
                 }
                 sc.merge(outcomes);
@@ -608,7 +617,7 @@ impl Walker<'_> {
             _ => {
                 sc.set(var, None);
                 let mut inner = sc.clone();
-                self.node(body, &mut inner, stdin.clone());
+                self.node(body, &mut inner);
                 sc.merge(vec![inner]);
                 sc.set(var, None);
             }
@@ -635,10 +644,10 @@ impl Walker<'_> {
                 Ok(n) => {
                     self.depth += 1;
                     let last = if same_shell {
-                        self.node(&n, sc, None)
+                        self.node(&n, sc)
                     } else {
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.node(&n, &mut inner);
                         None
                     };
                     self.depth -= 1;
@@ -663,7 +672,7 @@ impl Walker<'_> {
                     if let Ok(n) = parsed {
                         any_parsed = true;
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.node(&n, &mut inner);
                         if same_shell {
                             outcomes.push(inner);
                         }
@@ -899,7 +908,7 @@ impl Walker<'_> {
                         r.out_procsubs.push((**node).clone());
                     } else {
                         let mut inner = sc.clone();
-                        self.node(node, &mut inner, None);
+                        self.node(node, &mut inner);
                     }
                 }
                 Redirect::NamedFd { .. } => {} // unwrapped above
@@ -958,12 +967,12 @@ impl Walker<'_> {
         }
         for p in &s.procsubs {
             let mut inner = sc.clone();
-            self.node(p, &mut inner, None);
+            self.node(p, &mut inner);
         }
         let mut r = self.redirects(&s.redirects, sc, piped.clone());
         if r.stdin.is_none() {
-            // With no redirect of its own, a command reads what encloses
-            // it, else what a bare `exec` put on this shell's stdin.
+            // A direct pipeline stage gets a new input. Other commands
+            // read the shell's current fd 0.
             r.stdin = piped.or_else(|| sc.fds.get(&0).cloned());
         }
 
@@ -1074,7 +1083,8 @@ impl Walker<'_> {
         self.out.invocations.extend(extra);
         for p in r.out_procsubs {
             let mut inner = sc.clone();
-            self.node(&p, &mut inner, Some(piped_out.clone()));
+            inner.fds.insert(0, piped_out.clone());
+            self.node(&p, &mut inner);
         }
         (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), failed_cd)
     }
@@ -1088,12 +1098,12 @@ impl Walker<'_> {
         }
         self.depth += 1;
         let last = if let [body] = bodies {
-            self.node(body, sc, None)
+            self.node(body, sc)
         } else {
             let mut outcomes = Vec::new();
             for b in bodies {
                 let mut inner = sc.clone();
-                self.node(b, &mut inner, None);
+                self.node(b, &mut inner);
                 outcomes.push(inner);
             }
             sc.merge(outcomes);
@@ -1571,8 +1581,11 @@ impl Walker<'_> {
     fn stdin_payload(&mut self, inv: &Invocation, sc: &mut Scope) {
         match &inv.stdin {
             Some(Stdin::Text(src)) => {
-                let src = src.clone();
-                self.payload(&src, sc, false, "shell-payload");
+                // This input is the child's program. Its commands cannot
+                // read the entire program again from the same descriptor.
+                let mut inner = sc.clone();
+                inner.fds.remove(&0);
+                self.payload(src, &mut inner, true, "shell-payload");
             }
             Some(Stdin::Unknown) => self.out.note("shell-stdin"),
             None => {}
@@ -2609,6 +2622,58 @@ mod tests {
         assert!(w.invocations[0].stdin.is_some());
         let w = run("{ cat; } {f}<<EOF\n$(rm -rf c)\nEOF\n", "/s");
         assert_eq!(names(&w), ["rm -rf c", "cat"]);
+    }
+
+    #[test]
+    fn a_bare_exec_rebinds_stdin_inside_a_compound_stage() {
+        for stage in [
+            "if true; then exec <<<'replacement'; read -r value; fi",
+            "case x in x) exec <<<'replacement'; read -r value ;; esac",
+            "for i in 1; do exec <<<'replacement'; read -r value; done",
+            "{ exec <<<'replacement' && read -r value; }",
+            "{ { exec <<<'replacement'; false; } || read -r value; }",
+            "if true; then exec <<<'replacement'; read -r value <&0; fi",
+        ] {
+            let src = format!("echo original | {stage}");
+            let w = run(&src, "/s");
+            let read = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("read"))
+                .unwrap();
+            assert_eq!(read.stdin, Some(Stdin::Text("replacement".into())), "{src}");
+        }
+
+        for (src, expected) in [
+            (
+                "exec <<<'outer'; echo original | { read -r before; exec <<<'replacement'; read -r after; }; read -r outside",
+                vec!["original\n", "replacement", "outer"],
+            ),
+            (
+                "exec <<<'outer'; if true; then read -r before; exec <<<'replacement'; read -r after; fi <<<'group'; read -r outside",
+                vec!["group", "replacement", "outer"],
+            ),
+        ] {
+            let w = run(src, "/s");
+            let inputs: Vec<_> = w
+                .invocations
+                .into_iter()
+                .filter(|i| i.name() == Some("read"))
+                .map(|i| i.stdin)
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|text| Some(Stdin::Text(text.into())))
+                .collect();
+            assert_eq!(inputs, expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_shell_does_not_reuse_its_program_as_stdin_for_a_child_command() {
+        let w = run("echo bash | { bash; }", "/s");
+        assert_eq!(names(&w), ["echo bash", "bash", "bash"]);
+        assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
     }
 
     /// loom-guard#73: bash runs a compound command that is a pipeline stage
