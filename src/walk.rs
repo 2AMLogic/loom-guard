@@ -529,11 +529,6 @@ impl Walker<'_> {
             }
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc, None);
-                // The compound command runs with the `{var}` redirections
-                // done.
-                for v in &r.fd_vars {
-                    sc.set(v, None);
-                }
                 let start = self.out.invocations.len();
                 let last = self.node(body, sc, r.stdin);
                 for p in r.out_procsubs {
@@ -785,7 +780,6 @@ impl Walker<'_> {
                     if let Some(sub) = &var.subscript {
                         self.word_subs(sub, sc);
                     }
-                    r.fd_vars.push(var.name.clone());
                     (Some(var), inner.as_ref())
                 }
                 red => (None, red),
@@ -893,15 +887,18 @@ impl Walker<'_> {
 
             // Read the source before rebinding the destination (including `{f}<&$f`).
             if let Some(var) = var {
-                if !sc.readonly.contains(&var.name) {
-                    match writes_scalar(var) {
-                        Some(true) => {
-                            named_inputs.insert(var.name.as_str(), input);
-                        }
-                        None => {
-                            named_inputs.remove(var.name.as_str());
-                        }
-                        Some(false) => {}
+                let scalar = writes_scalar(var);
+                if scalar != Some(false) && !sc.readonly.contains(&var.name) {
+                    let name = var.name.as_str();
+                    // Later operands see the allocated number. Closing an fd
+                    // through its variable uses the value without assigning it.
+                    if !matches!(red, Redirect::FdDup { from: None, .. }) {
+                        sc.vars.remove(name);
+                    }
+                    if scalar == Some(true) {
+                        named_inputs.insert(name, input);
+                    } else {
+                        named_inputs.remove(name);
                     }
                 }
             } else {
@@ -971,13 +968,6 @@ impl Walker<'_> {
             let mut inner = sc.clone();
             self.node(p, &mut inner, None);
         }
-        let mut r = self.redirects(&s.redirects, sc, piped.clone());
-        if r.stdin.is_none() {
-            // With no redirect of its own, a command reads what encloses
-            // it, else what a bare `exec` put on this shell's stdin.
-            r.stdin = piped.or_else(|| sc.fds.get(&0).cloned());
-        }
-
         let assigns: Vec<(String, Arg)> = s
             .assigns
             .iter()
@@ -1000,6 +990,16 @@ impl Walker<'_> {
             argv.extend(self.expand(w, sc));
         }
 
+        // Bash expands the command words before applying redirects in order.
+        // Without a command, fd assignments live only for the redirects.
+        let mut temporary;
+        let redirect_scope = if argv.is_empty() && !s.redirects.is_empty() {
+            temporary = sc.clone();
+            &mut temporary
+        } else {
+            &mut *sc
+        };
+        let mut r = self.redirects(&s.redirects, redirect_scope, piped.clone());
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
@@ -1015,10 +1015,10 @@ impl Walker<'_> {
             return (None, None);
         }
 
-        // Words are expanded before redirections are done, so `"$f"` above
-        // still read the old value of a `{f}>out` variable.
-        for v in &r.fd_vars {
-            sc.set(v, None);
+        if r.stdin.is_none() {
+            // With no redirect of its own, a command reads what encloses
+            // it, else what a bare `exec` put on this shell's stdin.
+            r.stdin = piped.or_else(|| sc.fds.get(&0).cloned());
         }
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
@@ -1950,9 +1950,6 @@ struct Redirs {
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
     out_procsubs: Vec<Node>,
-    /// Variables `{var}>out` stores its fd in: bash overwrites each with an
-    /// fd number once the redirection is done.
-    fd_vars: Vec<String>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. A later `<&N` on the same command copies
     /// it, and a bare `exec` keeps it for the rest of the shell.
@@ -2680,6 +2677,33 @@ mod tests {
             assert_eq!(bash(&w).stdin, None, "{src:?}");
             assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
         }
+    }
+
+    #[test]
+    fn named_fd_assignments_are_visible_to_later_redirects() {
+        for (binding, expected) in [
+            ("{f}", Stdin::Unknown),
+            ("{f[0]}", Stdin::Unknown),
+            ("{f[$i]}", Stdin::Unknown),
+            ("{h}", Stdin::Text("printf OLD".into())),
+            ("{f[1]}", Stdin::Text("printf OLD".into())),
+        ] {
+            let src =
+                format!(r#"f='printf OLD'; {binding}<<<first {{g}}<<<"$f" bash -s -- "$f" <&$g"#);
+            let w = run(&src, "/s");
+            let sh = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap();
+            assert_eq!(sh.stdin.as_ref(), Some(&expected), "{src}");
+            assert!(sh.argv.last().unwrap().is("printf OLD"), "{src}");
+        }
+        // The variable still has its old value in its own redirect operand.
+        let w = run(r#"f='printf OLD'; {f}<<<"$f" cat <&$f"#, "/s");
+        assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("printf OLD".into())));
+        let w = run(r#"f=0; {f}<&- {g}<<<"$f" cat <&$g"#, "/s");
+        assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("0".into())));
     }
 
     #[test]

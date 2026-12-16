@@ -28,7 +28,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   body even when what it reads is unknown; a redirect of another fd keeps it.
   A numeric dup of fd 0 onto itself, or an output redirect whose target is a
   process substitution, keeps the input; a `{var[n]}` whose subscript might be
-  0 drops the old text. 33 corpus rows.
+  0 drops the old text. Later redirect operands see the descriptor assignment,
+  so a here-string cannot run the variable's former value as a command.
+  Ordinary command arguments still expand before the redirects. 35 corpus rows.
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged

@@ -4548,3 +4548,7 @@ allow	catastrophic	while false; do :; done{f}>out; r{{}}m -rf {{}}/		worktree			
 deny	write-confinement	{ :; } {f}>out.txt; echo hi		main-checkout			loom-guard#59	the named fd's own target is a write	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	{ :; } {f}>/dev/null; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	a simple command later on the line is judged	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	its own `{var}` word is a redirection too, not a `cp` operand	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+
+# Later redirect operands see earlier named descriptor assignments.
+allow	heredoc	f='cp /tmp/a {{REPO}}/b'; {f}<<<first {g}<<<"$f" bash <&$g		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	the here-string reads the allocated descriptor number	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	heredoc	f='cp /tmp/a {{REPO}}/b'; {h}<<<first {g}<<<"$f" bash <&$g		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	binding another variable preserves the here-string's command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
