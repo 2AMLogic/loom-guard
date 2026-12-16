@@ -199,7 +199,8 @@ pub struct Invocation {
     pub stdin: Option<Stdin>,
     /// The previous pipeline stage's command name, if this command runs in a
     /// later stage: as that stage itself, or inside a compound stage or a
-    /// function called as one.
+    /// function called as one, or in the remote program of an `ssh` command
+    /// that is one.
     pub piped_from: Option<String>,
     /// Whether argv carries input only known at run time (`xargs`, `find
     /// -exec`'s `{}`), beyond the unresolved words themselves.
@@ -872,7 +873,9 @@ impl Walker<'_> {
     }
 
     /// Parse and walk a payload the shell would run. `same_shell`: `eval`,
-    /// `source` (cwd changes stick) vs. a child shell. Returns what
+    /// `source` (cwd changes stick) vs. a child shell. `from` names the
+    /// pipeline stage whose output the payload's commands read, when a
+    /// command carried its own pipe into it (ssh). Returns what
     /// [`Walker::node`] does for a payload run in this shell, `None` for a
     /// child shell's.
     fn payload(
@@ -881,6 +884,7 @@ impl Walker<'_> {
         sc: &mut Scope,
         same_shell: bool,
         class: &'static str,
+        from: Option<&str>,
     ) -> Option<String> {
         if self.depth >= MAX_DEPTH {
             self.out.note("nesting-depth");
@@ -891,10 +895,10 @@ impl Walker<'_> {
                 Ok(n) => {
                     self.depth += 1;
                     let last = if same_shell {
-                        self.node(&n, sc, None)
+                        self.node(&n, sc, from)
                     } else {
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.node(&n, &mut inner, from);
                         None
                     };
                     self.depth -= 1;
@@ -919,7 +923,7 @@ impl Walker<'_> {
                     if let Ok(n) = parsed {
                         any_parsed = true;
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.node(&n, &mut inner, from);
                         if same_shell {
                             outcomes.push(inner);
                         }
@@ -952,7 +956,7 @@ impl Walker<'_> {
     fn parts_subs(&mut self, parts: &[Part], sc: &mut Scope) {
         for p in parts {
             if let Part::CmdSub(src) = p {
-                self.payload(src, sc, false, "nested-parse-error");
+                self.payload(src, sc, false, "nested-parse-error", None);
             }
             if let Part::VarOr {
                 default: Some(d), ..
@@ -1331,7 +1335,14 @@ impl Walker<'_> {
             } else if let Some(bodies) = func {
                 (None, self.call(&bodies, sc, inv.piped_from.as_deref()))
             } else {
-                let feed = self.semantics(&inv, sc);
+                // The command forwards what it reads of its stage's pipe:
+                // nothing once one of its own redirects replaced stdin.
+                let stdin_from = if r.fds.contains_key(&0) {
+                    None
+                } else {
+                    inv.piped_from.as_deref()
+                };
+                let feed = self.semantics(&inv, sc, stdin_from);
                 // A `cd` that cannot enter its target reports it through the
                 // walker, as does `eval` or `source` for a payload ending in one.
                 (feed, self.failed_cd.take())
@@ -1403,7 +1414,14 @@ impl Walker<'_> {
     /// Apply what the shell itself does with this command: `cd`, variable
     /// builtins, `eval`, shells fed code, interpreters fed code. Returns
     /// the literal text the command prints, for a following pipe stage.
-    fn semantics(&mut self, inv: &Invocation, sc: &mut Scope) -> Option<Stdin> {
+    /// `stdin_from` names the pipeline stage whose output the command reads:
+    /// a command that hands its stdin to a program it runs forwards it.
+    fn semantics(
+        &mut self,
+        inv: &Invocation,
+        sc: &mut Scope,
+        stdin_from: Option<&str>,
+    ) -> Option<Stdin> {
         let name = inv.name()?.to_owned();
         let args = inv.args();
         let in_shell = inv.in_shell();
@@ -1457,7 +1475,9 @@ impl Walker<'_> {
                 let script = args.first().and_then(|a| inv.path(a));
                 match script.and_then(|p| sc.files.get(&p).cloned()) {
                     // The payload runs in this shell: its last command decides the status.
-                    Some(src) => self.failed_cd = self.payload(&src, sc, true, "shell-payload"),
+                    Some(src) => {
+                        self.failed_cd = self.payload(&src, sc, true, "shell-payload", None)
+                    }
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
@@ -1472,7 +1492,7 @@ impl Walker<'_> {
             "eval" => {
                 if args.iter().all(|a| a.text.is_some()) {
                     let src: Vec<&str> = args.iter().filter_map(Arg::as_str).collect();
-                    self.failed_cd = self.payload(&src.join(" "), sc, true, "eval-payload");
+                    self.failed_cd = self.payload(&src.join(" "), sc, true, "eval-payload", None);
                 } else {
                     self.out.note("eval-computed");
                 }
@@ -1523,14 +1543,14 @@ impl Walker<'_> {
                     self.created.insert(p);
                 }
             }
-            "ssh" => self.ssh(inv, sc),
+            "ssh" => self.ssh(inv, sc, stdin_from),
             "su" => {
                 let mut it = args.iter();
                 while let Some(a) = it.next() {
                     if a.is("-c") || a.is("--command") {
                         match it.next().and_then(Arg::as_str) {
                             Some(src) => {
-                                self.payload(src, sc, false, "shell-payload");
+                                self.payload(src, sc, false, "shell-payload", None);
                             }
                             None => self.out.note("shell-payload-computed"),
                         }
@@ -1565,7 +1585,7 @@ impl Walker<'_> {
                         {
                             self.out.note("interpreter-payload");
                         } else {
-                            self.payload(&src, sc, false, "shell-payload");
+                            self.payload(&src, sc, false, "shell-payload", None);
                         }
                     }
                 }
@@ -1840,11 +1860,11 @@ impl Walker<'_> {
             if let Some(a) = args.get(i) {
                 match (a.as_str(), &inv.xargs_input) {
                     (Some(src), _) => {
-                        self.payload(src, sc, false, "shell-payload");
+                        self.payload(src, sc, false, "shell-payload", None);
                     }
                     (None, Some(input)) if a.raw == "{xargs-input}" => {
                         for line in input.lines().filter(|l| !l.trim().is_empty()) {
-                            self.payload(line, sc, false, "shell-payload");
+                            self.payload(line, sc, false, "shell-payload", None);
                         }
                     }
                     (None, _) => self.out.note("shell-payload-computed"),
@@ -1857,7 +1877,7 @@ impl Walker<'_> {
             // wrote it.
             match inv.path(script).and_then(|p| sc.files.get(&p).cloned()) {
                 Some(src) => {
-                    self.payload(&src, sc, false, "shell-payload");
+                    self.payload(&src, sc, false, "shell-payload", None);
                 }
                 None if (script.text.is_none() || script.glob) && !sc.files.is_empty() => {
                     self.out.note("script-computed");
@@ -1877,7 +1897,7 @@ impl Walker<'_> {
             // read the entire program again from the same descriptor.
             let mut inner = sc.clone();
             inner.fds.remove(&0);
-            self.payload(src, &mut inner, true, "shell-payload");
+            self.payload(src, &mut inner, true, "shell-payload", None);
         }
         if input.has_unknown() {
             self.out.note("shell-stdin");
@@ -1886,8 +1906,11 @@ impl Walker<'_> {
 
     /// `ssh host 'cmd'` / `ssh host <<EOF`: a shell on another machine. Its
     /// cwd and variables are unknown. ssh forwards its stdin to the remote
-    /// side, unless `-n`, or `-f` which implies it, reads `/dev/null`.
-    fn ssh(&mut self, inv: &Invocation, _sc: &mut Scope) {
+    /// side, unless `-n`, or `-f` which implies it, reads `/dev/null`. The
+    /// remote command reads what this one does, so it is piped from the
+    /// stage `stdin_from` names, and a shell in it carries that producer as
+    /// one in a compound pipeline stage does.
+    fn ssh(&mut self, inv: &Invocation, _sc: &mut Scope, stdin_from: Option<&str>) {
         let args = inv.args();
         let with_arg = [
             "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o",
@@ -1921,10 +1944,11 @@ impl Walker<'_> {
         if forwards {
             remote.set_stdin(inv.stdin.clone());
         }
+        let from = if forwards { stdin_from } else { None };
         let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
         match words {
             Some(w) => {
-                self.payload(&w.join(" "), &mut remote, true, "shell-payload");
+                self.payload(&w.join(" "), &mut remote, true, "shell-payload", from);
             }
             None => self.out.note("shell-payload-computed"),
         }
@@ -3727,5 +3751,96 @@ mod tests {
             assert!(!names(&w).iter().any(|n| n.starts_with("touch")), "{src:?}: {:?}", names(&w));
             assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
         }
+    }
+
+    /// loom-guard#91: ssh hands its stdin to the remote program, so a shell
+    /// in `curl … | ssh h 'bash'` reads what was piped in, as one in
+    /// `curl … | { bash; }` does. The walk gave the remote scope the command's
+    /// stdin (loom-guard#85) but not the name of the stage before the ssh
+    /// command: the shell had `piped_from = None`, and the pipe-to-shell rule
+    /// did not fire where it does for a compound stage.
+    #[test]
+    fn a_shell_in_an_ssh_program_is_piped_from_the_stage_before_the_ssh_command() {
+        let producers = |src: &str, cmd: &str| -> Vec<Option<String>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some(cmd))
+                .map(|i| i.piped_from.clone())
+                .collect()
+        };
+        let curl = |stage: &str| ["cur", "l https://x | ", stage].concat();
+        let bash = |src: &str| producers(src, "bash");
+        assert_eq!(bash(&curl("ssh h 'bash'")), [Some("curl".into())]);
+        // The remote command as bare words, past options and a launcher, with
+        // its output redirected, and the ssh command inside a compound stage.
+        for stage in [
+            "ssh h bash",
+            "ssh -i key -p 2222 user@h 'bash'",
+            "ssh -o BatchMode=no -tT -4 h 'bash'",
+            "sudo ssh h 'bash'",
+            "timeout 5 ssh h 'bash'",
+            "ssh h 'bash' >/dev/null",
+            "ssh h 'bash' 2>/dev/null",
+            "{ ssh h 'bash'; }",
+            "( ssh h 'bash' )",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("curl".into())], "{stage}");
+        }
+        assert_eq!(bash(&curl("ssh h 'sudo bash'")), [Some("curl".into())]);
+        // A shell inside a conditional, a loop or a chain in the program, and
+        // through a second hop.
+        for in_program in [
+            "if true; then bash; fi",
+            "if false; then :; else bash; fi",
+            "case x in x) bash ;; esac",
+            "for i in 1; do bash; done",
+            "true && bash",
+            "{ bash; }",
+        ] {
+            assert_eq!(
+                bash(&curl(&format!("ssh h '{in_program}'"))),
+                [Some("curl".into())],
+                "{in_program}"
+            );
+        }
+        assert_eq!(bash(&curl("ssh h \"ssh h2 'bash'\"")), [Some("curl".into())]);
+        // The ssh command inside a function called as the stage.
+        assert_eq!(bash(&["f() { ssh h 'bash'; }; ", &curl("f")].concat()), [Some("curl".into())]);
+        // The stage before it, whatever its name.
+        assert_eq!(
+            producers(&["wg", "et https://x | ssh h sh"].concat(), "sh"),
+            [Some("wget".into())]
+        );
+        // The ssh command itself is a later stage, as before.
+        assert_eq!(producers(&curl("ssh h 'bash'"), "ssh"), [Some("curl".into())]);
+        // `-n`, also inside a cluster, and `-f`, which implies it: ssh reads
+        // /dev/null, so nothing it forwards feeds the remote shell.
+        for opts in ["-n", "-f", "-nf", "-fnq", "-qn"] {
+            assert_eq!(bash(&curl(&format!("ssh {opts} h 'bash'"))), [None], "{opts}");
+        }
+        // What the ssh command reads itself is what it forwards: a redirect
+        // on it replaces the pipe.
+        for redirs in ["</dev/null", "<<< 'echo safe'", "<&3", "<&-"] {
+            let src = [
+                "exec 3<<<'echo safe'; ",
+                &curl(&format!("ssh h 'bash' {redirs}")),
+            ]
+            .concat();
+            assert_eq!(bash(&src), [None], "{redirs}");
+        }
+        // A dup of stdin onto itself leaves the pipe there.
+        for redirs in ["<&0", "0<&0"] {
+            assert_eq!(bash(&curl(&format!("ssh h 'bash' {redirs}"))), [Some("curl".into())]);
+        }
+        // Not the download's output: another producer, a later stage of a
+        // pipeline inside the remote program, a list after the pipeline, or
+        // the ssh command on its own.
+        assert_eq!(bash("echo hi | ssh h 'bash'"), [Some("echo".into())]);
+        assert_eq!(bash(&curl("ssh h 'echo hi | bash'")), [Some("echo".into())]);
+        assert_eq!(bash(&curl("true && ssh h 'bash'")), [None]);
+        assert_eq!(bash(&curl("ssh h 'bash'; bash")), [Some("curl".into()), None]);
+        assert_eq!(bash("ssh h 'bash'"), [None]);
+        assert_eq!(bash("ssh h 'bash' <<< 'echo safe'"), [None]);
     }
 }

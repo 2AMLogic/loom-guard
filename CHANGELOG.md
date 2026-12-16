@@ -9,6 +9,20 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A download piped into a shell behind ssh (`curl … | ssh host 'bash'`,
+  `wget … | ssh host sh`) no longer escapes the pipe-to-shell rule
+  ([#91](https://github.com/2AMLogic/loom-guard/issues/91)). ssh hands its
+  stdin to the remote program, so a shell there reads what was piped in, one
+  hop further than `curl … | bash`. The walk gave the remote scope the
+  command's stdin (#85) but not the name of the stage before the ssh command:
+  the remote shell had `piped_from = None`, and the verdict was a plain allow
+  where the local pipeline records `catastrophic:curl-pipe-shell`. The
+  producer now reaches every command in the remote program with the feed, as
+  it does through a compound pipeline stage, and through a second hop. It
+  follows what ssh forwards: `-n`, and `-f` which implies it, forward
+  nothing, and a redirect on the ssh command replaces the pipe. A later stage
+  of a pipeline inside the remote program keeps the producer it reads. No
+  rule id, mode or tier change; the rule stays in log mode. 23 corpus rows.
 - A shell in the remote program of `ssh host '…'` is walked with the stdin
   of that command
   ([#85](https://github.com/2AMLogic/loom-guard/issues/85)). ssh hands its
