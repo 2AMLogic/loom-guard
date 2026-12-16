@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2026-12-16
+
+- **PR #61**: fix: read {var}>file as a named-fd redirection, not a word
+- **Issue #57** (closed): Handle bash {varname} named-fd redirections in parser, walker, and writer_operands
+
 ### 2026-12-15
 
 - **PR #56**: fix: name every file a script-less sed -i '' edit rewrites
