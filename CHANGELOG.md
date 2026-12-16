@@ -26,7 +26,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   producer follows fd 0: a redirect on the shell, on a group or a function
   call around it, a remote `exec`, an `xargs` that takes the pipe and ssh's
   `-o StdinNull=yes` all drop it. No rule id, mode or tier change; the rule
-  stays in log mode. 31 corpus rows.
+  stays in log mode. The first command of a nested local pipeline inherits the
+  outer producer while it reads that pipe. SSH also recognizes clustered
+  `-o` settings and skips the remote program in configuration-only mode
+  (`-G`). 42 corpus rows.
 - A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
   or of a script the command wrote is walked with the stdin of that command
   ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a

@@ -2733,6 +2733,14 @@ fn a_download_piped_into_a_shell_behind_ssh_fires_the_pipe_to_shell_rule() {
             format!("ssh h \"ssh h2 '{shell}'\""),
             // The first stage of a pipeline in the remote program reads the pipe.
             format!("ssh h '{shell} | cat'"),
+            format!("{{ {shell} | wc; }}"),
+            format!("{{ {shell} <&0 | wc; }}"),
+            format!("ssh -qoStdinNull=no h '{shell}'"),
+            format!("ssh -qi keyGnf h '{shell}'"),
+            format!("ssh -qiGnf h '{shell}'"),
+            format!("ssh -- h '{shell}'"),
+            format!("ssh h -- '{shell}'"),
+            format!("ssh h '{shell}; echo' -G"),
             format!("ssh h 'if false; then exec </dev/null; fi; {shell}'"),
             format!("ssh h 'if condition; then exec </dev/null; fi; {shell}'"),
             format!("ssh -o 'StdinNull = no' h '{shell}'"),
@@ -2769,6 +2777,11 @@ fn a_download_piped_into_a_shell_behind_ssh_fires_the_pipe_to_shell_rule() {
             pipe(&format!("ssh h 'xargs {shell}'")),
             pipe(&format!("ssh -o StdinNull=yes h '{shell}'")),
             pipe(&format!("ssh -oStdinNull=yes h '{shell}'")),
+            pipe(&format!("ssh -q -oStdinNull=yes h '{shell}'")),
+            pipe(&format!("ssh -qoStdinNull=yes h '{shell}'")),
+            pipe(&format!("ssh -qo StdinNull=yes h '{shell}'")),
+            pipe(&format!("{{ {shell} </dev/null | wc; }}")),
+            pipe(&format!("{{ {{ {shell}; }} </dev/null | wc; }}")),
             pipe(&format!("ssh -o 'StdinNull = yes' h '{shell}'")),
             cat(&[
                 "exec 3<<<'echo safe'; ",
@@ -2792,6 +2805,22 @@ fn a_download_piped_into_a_shell_behind_ssh_fires_the_pipe_to_shell_rule() {
             let v = verdict(&cmd, &default);
             assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
             assert_eq!(verdict(&cmd, &enforced).decision, Decision::Allow, "{cmd:?}");
+        }
+    }
+}
+
+#[test]
+fn ssh_configuration_inspection_does_not_walk_a_remote_program() {
+    for ssh in ["ssh -G h", "ssh -qG h", "ssh h -G", "ssh -G -- h"] {
+        for input in [
+            cat(&["cur", "l --version | ", ssh]),
+            cat(&["cur", "l --version | ", ssh, " bash"]),
+            format!("{ssh} 'cp /tmp/a {REPO}/b'"),
+        ] {
+            let v = eval(&input);
+            assert_eq!(v.decision, Decision::Allow, "{input}");
+            assert_eq!(v.parse, ParseStatus::Understood, "{input}");
+            assert!(v.matches.is_empty(), "{input}");
         }
     }
 }

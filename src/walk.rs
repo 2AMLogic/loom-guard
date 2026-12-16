@@ -315,6 +315,16 @@ impl Walk {
     }
 }
 
+/// Local stages carry the syntactic producer (#76). An inherited producer
+/// follows fd 0 through the first stage of a nested pipeline or an SSH hop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PipeContext {
+    #[default]
+    LocalStage,
+    Inherited,
+    Remote,
+}
+
 /// What the shell knows at a point in the program.
 #[derive(Debug, Clone, Default)]
 struct Scope {
@@ -338,9 +348,7 @@ struct Scope {
     /// `target` the chain moved there, so later commands are judged from both.
     /// Counts only while `cwd` still equals `entry`.
     maybe_cwd: Option<(String, String)>,
-    /// Walking the program of an `ssh` command. A shell there carries the
-    /// producer of the pipe ssh forwarded only while fd 0 is still that pipe.
-    remote: bool,
+    pipe_context: PipeContext,
     /// Open descriptors with tracked input: a compound command's stdin
     /// and bindings a bare `exec` keeps for the rest of the shell.
     fds: HashMap<i32, InputBinding>,
@@ -786,10 +794,17 @@ impl Walker<'_> {
             }
             Node::Pipeline(stages) => {
                 let mut feed: Feed = None;
-                // The first stage reads what the pipeline itself is fed.
-                let entry = from.map(str::to_owned);
                 for (i, st) in stages.iter().enumerate() {
                     let mut inner = sc.clone();
+                    if inner.pipe_context != PipeContext::Remote {
+                        // A new local pipe has its own producer. Only its
+                        // first stage can inherit one from the outer pipe.
+                        inner.pipe_context = if i == 0 && from.is_some() {
+                            PipeContext::Inherited
+                        } else {
+                            PipeContext::LocalStage
+                        };
+                    }
                     if i > 0 {
                         // Inherited descriptors belong to the outer stage.
                         // Only the new pipe carries this stage's producer.
@@ -800,7 +815,7 @@ impl Walker<'_> {
                     let (stdin, from) = match feed.take() {
                         Some((s, f)) => (Some(s), Some(f)),
                         None if i > 0 => (Some(Stdin::Unknown), None),
-                        None => (None, entry.clone()),
+                        None => (None, from.map(str::to_owned)),
                     };
                     let stdin = stdin.map(|value| InputBinding {
                         value: Some(value),
@@ -1373,7 +1388,7 @@ impl Walker<'_> {
         self.peel(&mut inv, &mut extra);
         let consumes_stdin = inv.via.contains(&"xargs");
         let reads_pipe = stdin.reads_pipe && !consumes_stdin;
-        if sc.remote && !reads_pipe {
+        if sc.pipe_context != PipeContext::LocalStage && !reads_pipe {
             inv.piped_from = None;
         }
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
@@ -1988,40 +2003,58 @@ impl Walker<'_> {
     /// stage `stdin_from` names, and a shell in it carries that producer as
     /// one in a compound pipeline stage does.
     fn ssh(&mut self, inv: &Invocation, _sc: &mut Scope, stdin_from: Option<&str>) {
-        let args = inv.args();
-        let with_arg = [
-            "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o",
-            "-p", "-Q", "-R", "-S", "-W", "-w", "-B",
-        ];
-        let mut i = 0;
-        let mut null_flag = false;
+        let mut rest = inv.args();
+        let mut saw_host = false;
         let mut stdin_null = None;
-        while i < args.len() {
-            let Some(t) = args[i].as_str() else { break };
-            if with_arg.contains(&t) {
-                // `-o StdinNull=yes` is `-n`.
-                if t == "-o" && stdin_null.is_none() {
-                    stdin_null = args
-                        .get(i + 1)
-                        .and_then(Arg::as_str)
-                        .and_then(stdin_null_option);
-                }
-                i += 2;
-            } else if t.starts_with('-') && t.len() > 1 {
-                if stdin_null.is_none() {
-                    stdin_null = t.strip_prefix("-o").and_then(stdin_null_option);
-                }
-                null_flag |= nulls_stdin(t, &with_arg);
-                i += 1;
-            } else {
+        while let [arg, tail @ ..] = rest {
+            let word = arg.as_str();
+            if word == Some("--") {
+                // Before the destination, the next word is the host. After
+                // it, every remaining word belongs to the remote command.
+                rest = if saw_host {
+                    tail
+                } else {
+                    tail.get(1..).unwrap_or(&[])
+                };
                 break;
             }
+            let Some(flags) = word
+                .and_then(|t| t.strip_prefix('-'))
+                .filter(|t| !t.is_empty())
+            else {
+                if saw_host {
+                    break;
+                }
+                saw_host = true;
+                rest = tail;
+                continue;
+            };
+            rest = tail;
+            let mut flags = flags.chars();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'G' => return, // OpenSSH prints its configuration and exits.
+                    'n' | 'f' => stdin_null = Some(true),
+                    // An option operand consumes the rest of its cluster or
+                    // the next word, including any flag-looking characters.
+                    c if "BDEFIJLOPQRSWbceilmopw".contains(c) => {
+                        let operand = if flags.as_str().is_empty() {
+                            rest.split_off_first().and_then(Arg::as_str)
+                        } else {
+                            Some(flags.as_str())
+                        };
+                        if c == 'o' && stdin_null.is_none() {
+                            stdin_null = operand.and_then(stdin_null_option);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
         }
-        // OpenSSH uses the first configured value; -n and -f always null stdin.
-        let forwards = !(null_flag || stdin_null == Some(true));
-        let rest = args.get(i + 1..).unwrap_or(&[]);
+        let forwards = stdin_null != Some(true);
         let mut remote = Scope {
-            remote: true,
+            pipe_context: PipeContext::Remote,
             ..Scope::default()
         };
         if rest.is_empty() {
@@ -2591,23 +2624,6 @@ fn stdin_null_option(opt: &str) -> Option<bool> {
         "no" | "false" => Some(false),
         _ => None,
     }
-}
-
-/// Whether an ssh option word is `-n` or `-f`, which stop it forwarding its
-/// stdin: a lone flag, or a letter of a cluster (`-nq`) before the first
-/// one that takes an operand (`-o`, the rest of the word being that operand).
-fn nulls_stdin(word: &str, with_arg: &[&str]) -> bool {
-    let Some(short) = word.strip_prefix('-') else {
-        return false;
-    };
-    for c in short.chars() {
-        match c {
-            'n' | 'f' => return true,
-            c if with_arg.iter().any(|o| o.len() == 2 && o.ends_with(c)) => return false,
-            _ => {}
-        }
-    }
-    false
 }
 
 #[cfg(test)]

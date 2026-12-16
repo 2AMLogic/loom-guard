@@ -4787,3 +4787,9 @@ allow	core	f() { ssh h 'sh'; }; wget --version | f </dev/null		worktree			loom-g
 allow	core	curl --version | ssh h 'if true; then exec </dev/null; fi; bash'		worktree			loom-guard#91	the selected branch replaces remote stdin	
 deny	core	wget --version | ssh h 'if condition; then exec </dev/null; fi; sh'		worktree			loom-guard#91	a reachable branch still reads the forwarded pipe	
 allow	core	curl --version | ssh -o 'StdinNull = yes' h 'bash'		worktree			loom-guard#91	a spaced StdinNull assignment suppresses forwarding	
+allow	core	curl --version | { bash </dev/null | wc; }		worktree			loom-guard#91	the first local stage replaces the outer pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	curl --version | { bash | wc; }		worktree			loom-guard#91	the first local stage still reads the outer pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	wget --version | ssh -qoStdinNull=yes h sh		worktree			loom-guard#91	an attached clustered option nulls SSH input	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	wget --version | ssh -qo StdinNull=yes h sh		worktree			loom-guard#91	a clustered option takes the next argument	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	wget --version | ssh -qiGnf h sh		worktree			loom-guard#91	option letters in an identity filename are data	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	curl --version | ssh -G h bash		worktree			loom-guard#91	configuration inspection ends before remote execution	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
