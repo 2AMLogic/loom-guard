@@ -1336,9 +1336,13 @@ impl Walker<'_> {
                 (feed, self.failed_cd.take())
             }
         };
-        // Shadow tracked stdin when this command replaces it. A peeled
+        // A command with stdin of its own, a pipe or a redirect on it, runs
+        // what it walks (a child shell's program, `eval`, a function body, a
+        // script it wrote) on that input, whether or not the caller tracks
+        // fd 0: the caller's own is back when the command returns. Any other
+        // command shadows tracked stdin only when it replaces it. A peeled
         // xargs has already taken stdin for its arguments.
-        let shadows_stdin = sc.fds.contains_key(&0) && (local_stdin || inv.via.contains(&"xargs"));
+        let shadows_stdin = local_stdin || (sc.fds.contains_key(&0) && inv.via.contains(&"xargs"));
         let (feed, failed_cd) = if shadows_stdin {
             sc.with_stdin(inv.stdin.clone(), run)
         } else {
@@ -3457,6 +3461,180 @@ mod tests {
             let w = run(src, "/s");
             assert_eq!(bash(&w).stdin, Some(Stdin::Unknown), "{src:?}");
             assert_eq!(w.unresolved, ["shell-stdin"], "{src:?}: {:?}", w.unresolved);
+        }
+    }
+
+    /// loom-guard#80: bash runs the program of `bash -c '…'`, of `eval '…'`,
+    /// of `su -c '…'` and of a script this command wrote with the stdin of
+    /// that command, a pipe or a redirect on it (checked with an inert
+    /// payload on bash 5.2.21). The walk installed that input for the program
+    /// only when the caller already tracked fd 0: with none tracked, a shell
+    /// in the program read nothing, so what the command fed it went unjudged
+    /// with `parse=understood`.
+    #[test]
+    fn a_shell_inside_an_inline_program_reads_the_stdin_of_its_command() {
+        let shells = |w: &Walk| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name().is_some_and(|n| SHELLS.contains(&n)) && i.args().is_empty())
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        let fed = |src: &str, body: &str| {
+            let w = run(src, "/s");
+            assert_eq!(shells(&w), [text(body)], "{src:?}: {:?}", names(&w));
+            assert!(names(&w).contains(&"touch a".to_string()), "{src:?}: {:?}", names(&w));
+            assert!(!w.unresolved.contains(&"shell-stdin"), "{src:?}: {:?}", w.unresolved);
+        };
+        // Every program a command has the walk walk. The caller tracks no fd 0.
+        for (setup, command) in [
+            ("", "bash -c 'bash'"),
+            ("", "eval 'bash'"),
+            ("", "su -c 'bash'"),
+            ("echo bash > script.sh; ", "./script.sh"),
+            ("echo bash > script.sh; ", "bash ./script.sh"),
+            ("echo bash > script.sh; ", "source ./script.sh"),
+        ] {
+            for (call, body) in [
+                (format!("echo 'touch a' | {command}"), "touch a\n"),
+                (format!("{command} <<< 'touch a'"), "touch a"),
+                (format!("{command} <<'EOF'\ntouch a\nEOF\n"), "touch a\n"),
+            ] {
+                fed(&format!("{setup}{call}"), body);
+            }
+        }
+        // A consumer inside a conditional, a loop or a chain in the program.
+        for in_program in [
+            "if true; then bash; fi",
+            "if false; then :; else bash; fi",
+            "case x in x) bash ;; esac",
+            "for i in 1; do bash; done",
+            "true && bash",
+            "{ bash; }",
+        ] {
+            for command in [
+                format!("bash -c '{in_program}'"),
+                format!("eval '{in_program}'"),
+            ] {
+                fed(&format!("echo 'touch a' | {command}"), "touch a\n");
+                fed(&format!("{command} <<< 'touch a'"), "touch a");
+            }
+        }
+        // The caller tracks fd 0: the command's own input is still what the
+        // program reads.
+        for command in ["bash -c 'bash'", "eval 'bash'"] {
+            fed(&format!("exec <<<'touch outer'; {command} <<< 'touch a'"), "touch a");
+        }
+        // A feed the guard cannot read is the shell's unknown stdin.
+        for command in ["bash -c 'bash'", "eval 'bash'"] {
+            let w = run(&format!("cat /etc/hostname | {command}"), "/s");
+            assert_eq!(shells(&w), [Some(Stdin::Unknown)], "{command}");
+            assert_eq!(w.unresolved, ["shell-stdin"], "{command}: {:?}", w.unresolved);
+        }
+    }
+
+    /// loom-guard#80: inside the program, a redirect on stdin or a pipe still
+    /// replaces the input of the command, and the command leaves the caller's
+    /// fd 0 as it was, tracked or not.
+    #[test]
+    fn an_inline_program_leaves_the_callers_stdin_as_it_was() {
+        let inputs = |w: &Walk, name: &str| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some(name) && i.args().is_empty())
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        for command in ["bash -c '{program}'", "eval '{program}'"] {
+            let with = |program: &str| command.replace("{program}", program);
+            // What a command in the program reads itself wins there.
+            for (program, stdin) in [
+                ("bash <<< \"touch inner\"", text("touch inner")),
+                ("bash </dev/null", Some(Stdin::Unknown)),
+                ("echo \"touch inner\" | bash", text("touch inner\n")),
+            ] {
+                let src = with(program);
+                let w = run(&format!("echo 'touch outer' | {src}"), "/s");
+                assert_eq!(inputs(&w, "bash"), std::slice::from_ref(&stdin), "{src}");
+                let w = run(&format!("{src} <<< 'touch outer'"), "/s");
+                assert_eq!(inputs(&w, "bash"), [stdin], "{src}");
+                assert!(!names(&w).contains(&"touch outer".to_string()), "{src}: {:?}", names(&w));
+            }
+            // After the command the caller reads what it read before: nothing
+            // tracked, or its own input.
+            for (program, inside) in [
+                ("cat", "touch outer"),
+                ("exec <<< \"touch inner\"; cat", "touch inner"),
+            ] {
+                let src = format!("{} <<< 'touch outer'; bash", with(program));
+                let w = run(&src, "/s");
+                assert_eq!(inputs(&w, "cat"), [text(inside)], "{src}");
+                assert_eq!(inputs(&w, "bash"), [None], "{src}");
+                assert!(!names(&w).contains(&"touch outer".to_string()), "{src}: {:?}", names(&w));
+                let src = format!("exec <<<'touch own'; {} <<< 'touch outer'; bash", with(program));
+                let w = run(&src, "/s");
+                assert_eq!(inputs(&w, "cat"), [text(inside)], "{src}");
+                assert_eq!(inputs(&w, "bash"), [text("touch own")], "{src}");
+            }
+        }
+    }
+
+    /// loom-guard#80: a reader after a control-flow join in the program reads
+    /// the join's input, and a shell reading its program from stdin still
+    /// keeps fd 0 off its own commands.
+    #[test]
+    fn a_reader_after_a_join_in_an_inline_program_keeps_the_joins_input() {
+        let inputs = |w: &Walk, name: &str| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some(name) && i.args().is_empty())
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        for command in ["bash -c '{program}'", "eval '{program}'"] {
+            let with = |program: &str| {
+                format!("{} <<< 'touch outer'", command.replace("{program}", program))
+            };
+            for (program, stdin) in [
+                ("cat", text("touch outer")),
+                ("if true; then exec <<< \"touch inner\"; fi; cat", text("touch inner")),
+                ("if false; then exec <<< \"touch inner\"; fi; cat", text("touch outer")),
+                ("for i in 1; do exec <<< \"touch inner\"; done; cat", text("touch inner")),
+                ("false && exec <<< \"touch inner\"; cat", text("touch outer")),
+            ] {
+                let src = with(program);
+                let w = run(&src, "/s");
+                assert_eq!(inputs(&w, "cat"), [stdin], "{src}");
+            }
+            // Both inputs can reach the reader after an uncertain branch.
+            let src = with("if condition; then exec <<< \"touch inner\"; fi; cat");
+            let mut readers = inputs(&run(&src, "/s"), "cat");
+            let Some(Some(Stdin::Alternatives { mut texts, unknown })) = readers.pop() else {
+                panic!("expected two possible inputs: {src}: {readers:?}");
+            };
+            texts.sort();
+            assert_eq!(texts, ["touch inner", "touch outer"], "{src}");
+            assert!(!unknown, "{src}");
+        }
+        // A shell reading its program from stdin: its commands cannot read
+        // the program again, whether the feed is the command's own or the
+        // caller's fd 0 is tracked.
+        for src in [
+            "bash <<'EOF'\nbash\nEOF\n",
+            "echo bash | bash",
+            "bash <<< 'bash'",
+            "exec <<<'touch outer'; bash <<'EOF'\nbash\nEOF\n",
+            "exec <<<'touch outer'; bash <<< 'bash'",
+        ] {
+            let w = run(src, "/s");
+            let got = inputs(&w, "bash");
+            assert_eq!(got.len(), 2, "{src:?}: {got:?}");
+            assert_eq!(got[0], None, "{src:?}: the program's own shell reads nothing");
+            assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
+            assert!(!names(&w).contains(&"touch outer".to_string()), "{src:?}: {:?}", names(&w));
         }
     }
 }

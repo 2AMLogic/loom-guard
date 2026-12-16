@@ -2487,3 +2487,51 @@ fn a_shell_inside_a_compound_pipeline_stage_is_judged() {
         assert_eq!(v.rule, Some("worktree-write-confinement"), "{stage:?}: {v:?}");
     }
 }
+
+/// loom-guard#80: a shell inside the program of `bash -c '…'`, of `eval '…'`
+/// or of `su -c '…'` read nothing of the pipe or the redirect on that command
+/// unless the caller already tracked fd 0, so a destructive command fed into
+/// it was never judged, the catastrophic tier included, and the verdict said
+/// `parse=understood`.
+#[test]
+fn a_shell_inside_an_inline_program_is_judged() {
+    let rf = cat(&["rm -r", "f /"]);
+    for command in ["bash -c 'bash'", "eval 'bash'", "su -c 'bash'"] {
+        denied_by(&format!("echo '{rf}' | {command}"), "catastrophic:rm-root");
+        denied_by(&cat(&[command, " <<<'", &rf, "'"]), "catastrophic:rm-root");
+        denied_by(&cat(&[command, " <<'EOF'\n", &rf, "\nEOF\n"]), "catastrophic:rm-root");
+    }
+    // A consumer inside a conditional, a `case` arm or a chain in the program.
+    for in_program in [
+        "if true; then bash; fi",
+        "case x in x) bash ;; esac",
+        "true && bash",
+    ] {
+        denied_by(&format!("echo '{rf}' | bash -c '{in_program}'"), "catastrophic:rm-root");
+        denied_by(&format!("echo '{rf}' | eval '{in_program}'"), "catastrophic:rm-root");
+    }
+    // A redirect on stdin or a pipe inside the program replaces the feed.
+    for cmd in [
+        format!("echo '{rf}' | bash -c 'bash </dev/null'"),
+        format!("echo '{rf}' | eval 'bash </dev/null'"),
+        format!("bash -c 'bash <<< \"echo safe\"' <<<'{rf}'"),
+        format!("echo '{rf}' | eval 'echo safe | bash'"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // A bare `exec` on stdin inside an `eval` that had its own input is for
+    // that command: the next shell does not read it.
+    let cmd = cat(&["eval \"exec <<<'", &rf, "'; cat\" <<<'echo safe'; bash"]);
+    let v = eval(&cmd);
+    assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    // A feed the guard cannot read is the shell's unknown stdin.
+    for command in ["bash -c 'bash'", "eval 'bash'"] {
+        let v = eval(&format!("cat {REPO}/a.md | {command}"));
+        assert_eq!(v.decision, Decision::Allow, "{command}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{command}: {v:?}");
+        assert_eq!(v.unresolved, ["shell-stdin"], "{command}: {v:?}");
+    }
+}
