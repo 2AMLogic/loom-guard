@@ -29,6 +29,22 @@ its GitHub Release notes, so a tag cannot be released without one.
   a function. A function that may not be defined keeps the other way the call
   can go, and one that every arm of a conditional defines is definite. No rule
   id, mode or tier change. 20 corpus rows.
+- A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
+  or of a script the command wrote is walked with the stdin of that command
+  ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
+  program with the command's own stdin, a pipe or a redirect on it, as
+  `echo '…' | bash` runs what was piped in. The walk installed that input for
+  the program only when the caller already tracked fd 0. With none tracked, a
+  shell in the program read nothing, and the verdict was a confident allow
+  with the program unjudged, the catastrophic tier included; a bare `exec` on
+  stdin inside an `eval` that had its own input also rebound the caller's fd
+  0 for the rest of the command, so a later shell was judged on input it does
+  not read. The input now reaches every command in the program, including
+  through an `if`, a `case` arm, a loop or a chain; a redirect on stdin or a
+  pipe inside the program still replaces it; and the caller's fd 0 is back
+  after the command, tracked or not. A shell reading its program from stdin
+  (`bash <<'EOF'`) still keeps fd 0 off its own commands. No rule id, mode or
+  tier change. 28 corpus rows.
 - A shell in the remote program of `ssh host '…'` is walked with the stdin
   of that command
   ([#85](https://github.com/2AMLogic/loom-guard/issues/85)). ssh hands its
