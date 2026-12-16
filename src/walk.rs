@@ -35,6 +35,8 @@ use crate::repo;
 const MAX_DEPTH: usize = 8;
 /// Most `for` values walked one by one.
 const MAX_FOR_VALUES: usize = 8;
+/// Most distinct possible stdin texts kept at a control-flow join.
+const MAX_STDIN_TEXTS: usize = 8;
 
 /// One argument word after expansion, as far as the walk can take it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +102,85 @@ pub enum Stdin {
     Text(String),
     /// Something is fed, but its text is not known.
     Unknown,
+    /// Several inputs can reach this reader. An untracked input is possible
+    /// when a path has no binding or exceeds the limit on retained texts.
+    Alternatives { texts: Vec<String>, unknown: bool },
+}
+
+impl Stdin {
+    pub(crate) fn texts(&self) -> &[String] {
+        match self {
+            Self::Text(text) => std::slice::from_ref(text),
+            Self::Unknown => &[],
+            Self::Alternatives { texts, .. } => texts,
+        }
+    }
+
+    pub(crate) fn has_unknown(&self) -> bool {
+        matches!(self, Self::Unknown | Self::Alternatives { unknown: true, .. })
+    }
+
+    fn join(inputs: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
+        let mut inputs = inputs.into_iter();
+        let first = inputs.next()?;
+        // Most joins leave stdin alone. Avoid collecting text in that case.
+        let Some(second) = inputs.find(|input| input != &first) else {
+            return first;
+        };
+        let mut texts = Vec::new();
+        let mut unknown = false;
+        for input in [first, second].into_iter().chain(inputs) {
+            unknown |= input.as_ref().is_none_or(Self::has_unknown);
+            for text in input.iter().flat_map(Self::texts) {
+                if !texts.contains(text) {
+                    if texts.len() < MAX_STDIN_TEXTS {
+                        texts.push(text.clone());
+                    } else {
+                        unknown = true;
+                    }
+                }
+            }
+        }
+        if texts.is_empty() {
+            Some(Self::Unknown)
+        } else if texts.len() == 1 && !unknown {
+            texts.pop().map(Self::Text)
+        } else {
+            Some(Self::Alternatives { texts, unknown })
+        }
+    }
+}
+
+/// Stdin on the successful and failed exits of a short-circuit chain.
+/// The outer option represents reachability, the inner one a binding.
+struct ChainStdin {
+    success: Option<Option<Stdin>>,
+    failure: Option<Option<Stdin>>,
+}
+
+impl ChainStdin {
+    fn after(input: Option<Stdin>, success: Option<bool>) -> Self {
+        Self {
+            success: (success != Some(false)).then(|| input.clone()),
+            failure: (success != Some(true)).then_some(input),
+        }
+    }
+
+    fn record(&mut self, join: Join, next: Self) {
+        let combine = |a: Option<Option<Stdin>>, b: Option<Option<Stdin>>| {
+            (a.is_some() || b.is_some()).then(|| Stdin::join(a.into_iter().chain(b)))
+        };
+        match join {
+            Join::And => {
+                self.success = next.success;
+                self.failure = combine(self.failure.take(), next.failure);
+            }
+            Join::Or => {
+                self.success = combine(self.success.take(), next.success);
+                self.failure = next.failure;
+            }
+        }
+    }
 }
 
 /// One simple command that would execute.
@@ -269,16 +350,27 @@ impl Scope {
     /// Changes to the rest of the shell scope still take effect.
     fn with_stdin<T>(&mut self, stdin: Option<Stdin>, run: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.fds.remove(&0);
-        self.fds.extend(stdin.map(|input| (0, input)));
+        self.set_stdin(stdin);
         let result = run(self);
-        self.fds.remove(&0);
-        self.fds.extend(saved.map(|input| (0, input)));
+        self.set_stdin(saved);
         result
     }
 
-    /// After branches that may or may not have run: keep what every outcome
-    /// agrees on, forget the rest.
-    fn merge(&mut self, outcomes: Vec<Scope>) {
+    fn stdin(&self) -> Option<Stdin> {
+        self.fds.get(&0).cloned()
+    }
+
+    fn set_stdin(&mut self, stdin: Option<Stdin>) {
+        if let Some(input) = stdin {
+            self.fds.insert(0, input);
+        } else {
+            self.fds.remove(&0);
+        }
+    }
+
+    /// Keep the prior conservative treatment of other state. Stdin is joined
+    /// separately because callers know which paths can reach the next reader.
+    fn merge(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
         for o in outcomes {
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
@@ -289,7 +381,7 @@ impl Scope {
                 self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
-            self.fds.retain(|k, v| o.fds.get(k) == Some(v));
+            self.fds.retain(|k, v| *k == 0 || o.fds.get(k) == Some(v));
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
             }
@@ -306,6 +398,29 @@ impl Scope {
             }
             self.readonly.extend(o.readonly);
         }
+        self.set_stdin(stdin);
+    }
+}
+
+/// Only recognize status when the syntax names one of these builtins without
+/// expansions or redirects, and a function does not shadow it.
+fn known_status(node: &Node, sc: &Scope) -> Option<bool> {
+    match node {
+        Node::Seq(nodes) if nodes.len() == 1 => known_status(&nodes[0], sc),
+        Node::Negated(node) => known_status(node, sc).map(|success| !success),
+        Node::Simple(s)
+            if s.assigns.is_empty() && s.redirects.is_empty() && s.procsubs.is_empty() =>
+        {
+            match s.words.as_slice() {
+                [word] if !sc.funcs.contains_key(&word.raw) => match word.raw.as_str() {
+                    ":" | "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -443,8 +558,10 @@ impl Walker<'_> {
                 // the cd worked; the rest is judged from where it started.
                 let outer_missing = std::mem::take(&mut self.missing_cd);
                 self.cd_chained = matches!(first.as_ref(), Node::Simple(_));
+                let first_status = known_status(first, sc);
                 let mut last = self.node(first, sc, from);
                 self.cd_chained = false;
+                let mut input = ChainStdin::after(sc.stdin(), first_status);
                 let mut path = sc.clone();
                 let mut as_if = Self::as_if(&path, last.clone());
                 for (i, (join, c)) in rest.iter().enumerate() {
@@ -460,7 +577,18 @@ impl Walker<'_> {
                         }
                         // Joined by `||`, it runs: the chain has failed.
                     }
+                    let reachable = match join {
+                        Join::And => &input.success,
+                        Join::Or => &input.failure,
+                    };
+                    if let Some(stdin) = reachable {
+                        path.set_stdin(stdin.clone());
+                    }
+                    let status = known_status(c, &path);
                     last = self.node(c, &mut path, from);
+                    if reachable.is_some() {
+                        input.record(*join, ChainStdin::after(path.stdin(), status));
+                    }
                     self.cd_chained = false;
                     as_if = Self::as_if(&path, last.clone());
                 }
@@ -492,19 +620,66 @@ impl Walker<'_> {
                 // The chain's own outcome stands (a later `cd` inside it may
                 // have cleared it): let `merge` see it as agreed.
                 sc.maybe_cwd = path.maybe_cwd.clone();
-                sc.merge(vec![path]);
+                let stdin = Stdin::join(input.success.into_iter().chain(input.failure));
+                sc.merge(vec![path], stdin);
                 last
             }
-            Node::Cond(arms) => {
+            Node::Cond { arms, may_skip } => {
                 let mut outcomes = Vec::new();
-                for a in arms {
+                let mut inputs = Vec::new();
+                if *may_skip {
+                    inputs.push(sc.stdin());
+                }
+                for (a, reachable) in arms {
                     let mut inner = sc.clone();
                     self.node(a, &mut inner, from);
+                    if *reachable {
+                        inputs.push(inner.stdin());
+                    }
                     outcomes.push(inner);
                 }
-                sc.merge(outcomes);
+                sc.merge(outcomes, Stdin::join(inputs));
                 None
             }
+            Node::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let status = known_status(condition, sc);
+                self.node(condition, sc, from);
+                let mut yes = sc.clone();
+                self.node(then, &mut yes, from);
+                let mut no = sc.clone();
+                if let Some(otherwise) = otherwise {
+                    self.node(otherwise, &mut no, from);
+                }
+                let stdin = match status {
+                    Some(true) => yes.stdin(),
+                    Some(false) => no.stdin(),
+                    None => Stdin::join([yes.stdin(), no.stdin()]),
+                };
+                sc.merge(vec![yes, no], stdin);
+                None
+            }
+            Node::Loop {
+                condition,
+                body,
+                until,
+            } => {
+                let runs = known_status(condition, sc).map(|success| success != *until);
+                self.node(condition, sc, from);
+                let mut inner = sc.clone();
+                self.node(body, &mut inner, from);
+                let stdin = match runs {
+                    Some(true) => inner.stdin(),
+                    Some(false) => sc.stdin(),
+                    None => Stdin::join([sc.stdin(), inner.stdin()]),
+                };
+                sc.merge(vec![inner], stdin);
+                None
+            }
+            Node::Negated(body) => self.node(body, sc, from),
             Node::Async(c) => {
                 let mut inner = sc.clone();
                 self.node(c, &mut inner, from);
@@ -611,13 +786,16 @@ impl Walker<'_> {
         match values {
             Some(vals) if !vals.is_empty() && vals.len() <= MAX_FOR_VALUES => {
                 let mut outcomes = Vec::new();
+                let mut stdin = sc.stdin();
                 for v in &vals {
                     let mut inner = sc.clone();
+                    inner.set_stdin(stdin);
                     inner.set(var, Some(v.clone()));
                     self.node(body, &mut inner, from);
+                    stdin = inner.stdin();
                     outcomes.push(inner);
                 }
-                sc.merge(outcomes);
+                sc.merge(outcomes, stdin);
                 sc.set(var, vals.last().cloned());
             }
             Some(vals) if vals.is_empty() => {}
@@ -625,7 +803,12 @@ impl Walker<'_> {
                 sc.set(var, None);
                 let mut inner = sc.clone();
                 self.node(body, &mut inner, from);
-                sc.merge(vec![inner]);
+                let stdin = if values.is_some() {
+                    inner.stdin()
+                } else {
+                    Stdin::join([sc.stdin(), inner.stdin()])
+                };
+                sc.merge(vec![inner], stdin);
                 sc.set(var, None);
             }
         }
@@ -689,10 +872,11 @@ impl Walker<'_> {
                 if !any_parsed {
                     self.out.note(class);
                 } else if same_shell {
+                    let stdin = Stdin::join(outcomes.iter().map(Scope::stdin));
                     let mut it = outcomes.into_iter();
                     if let Some(first) = it.next() {
                         *sc = first;
-                        sc.merge(it.collect());
+                        sc.merge(it.collect(), stdin);
                     }
                 }
                 None
@@ -1149,7 +1333,9 @@ impl Walker<'_> {
                 self.node(b, &mut inner, None);
                 outcomes.push(inner);
             }
-            sc.merge(outcomes);
+            let stdin =
+                Stdin::join(std::iter::once(sc.stdin()).chain(outcomes.iter().map(Scope::stdin)));
+            sc.merge(outcomes, stdin);
             None
         };
         self.depth -= 1;
@@ -1302,7 +1488,12 @@ impl Walker<'_> {
                         matches!(t, "-c" | "-e" | "-E" | "-") || t.starts_with("-c")
                     })
                 });
-                if inline || matches!(inv.stdin, Some(Stdin::Text(_))) {
+                if inline
+                    || inv
+                        .stdin
+                        .as_ref()
+                        .is_some_and(|input| !input.texts().is_empty())
+                {
                     self.out.note("interpreter-payload");
                 }
             }
@@ -1622,16 +1813,16 @@ impl Walker<'_> {
 
     /// A shell reading its program from stdin.
     fn stdin_payload(&mut self, inv: &Invocation, sc: &mut Scope) {
-        match &inv.stdin {
-            Some(Stdin::Text(src)) => {
-                // This input is the child's program. Its commands cannot
-                // read the entire program again from the same descriptor.
-                let mut inner = sc.clone();
-                inner.fds.remove(&0);
-                self.payload(src, &mut inner, true, "shell-payload");
-            }
-            Some(Stdin::Unknown) => self.out.note("shell-stdin"),
-            None => {}
+        let Some(input) = &inv.stdin else { return };
+        for src in input.texts() {
+            // This input is the child's program. Its commands cannot
+            // read the entire program again from the same descriptor.
+            let mut inner = sc.clone();
+            inner.fds.remove(&0);
+            self.payload(src, &mut inner, true, "shell-payload");
+        }
+        if input.has_unknown() {
+            self.out.note("shell-stdin");
         }
     }
 
@@ -2914,6 +3105,70 @@ mod tests {
                 .collect();
             assert_eq!(inputs, expected, "{src}");
         }
+    }
+
+    #[test]
+    fn a_later_reader_keeps_stdin_after_control_flow_joins() {
+        for (control, expected) in [
+            ("if false; then exec <<<'replacement'; fi", "original\n"),
+            ("if true; then exec <<<'replacement'; fi", "replacement"),
+            (
+                "if condition; then exec <<<'replacement'; else exec <<<'replacement'; fi",
+                "replacement",
+            ),
+            ("false && exec <<<'replacement'", "original\n"),
+            ("true || exec <<<'replacement'", "original\n"),
+            ("true && exec <<<'replacement'", "replacement"),
+            ("false || exec <<<'replacement'", "replacement"),
+            ("! true && exec <<<'replacement'", "original\n"),
+            ("true || exec <<<'skipped' && exec <<<'replacement'", "replacement"),
+            ("if false; then :; elif true; then exec <<<'replacement'; fi", "replacement"),
+            ("case x in *) exec <<<'replacement' ;; esac", "replacement"),
+            ("case x in x) exec <<<'replacement' ;; esac", "replacement"),
+            ("case x in y) exec <<<'replacement' ;; esac", "original\n"),
+            ("while false; do exec <<<'replacement'; done", "original\n"),
+            ("until true; do exec <<<'replacement'; done", "original\n"),
+            ("for i in 1; do exec <<<'replacement'; done", "replacement"),
+            ("for i in; do exec <<<'replacement'; done", "original\n"),
+        ] {
+            let src = format!("echo original | {{ {control}; read -r after; }}");
+            let w = run(&src, "/s");
+            let read = w.invocations.last().unwrap();
+            assert_eq!(read.name(), Some("read"), "{src}");
+            assert_eq!(read.stdin, Some(Stdin::Text(expected.into())), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_later_reader_can_receive_each_possible_stdin() {
+        for control in [
+            "if condition; then exec <<<'printf replacement'; fi",
+            "condition && exec <<<'printf replacement'",
+            "condition || exec <<<'printf replacement'",
+            "case $value in x) exec <<<'printf replacement' ;; esac",
+            "for i in $values; do exec <<<'printf replacement'; done",
+            "while condition; do exec <<<'printf replacement'; done",
+        ] {
+            let src = format!("echo 'printf original' | {{ {control}; read -r after <&0; }}");
+            let w = run(&src, "/s");
+            let Some(Stdin::Alternatives { mut texts, unknown }) =
+                w.invocations.into_iter().last().unwrap().stdin
+            else {
+                panic!("expected two possible inputs: {src}");
+            };
+            texts.sort();
+            assert_eq!(texts, ["printf original\n", "printf replacement"], "{src}");
+            assert!(!unknown, "{src}");
+
+            let src = format!("echo 'printf original' | {{ {control}; bash; }}");
+            let cmds = names(&run(&src, "/s"));
+            assert!(cmds.iter().any(|cmd| cmd == "printf original"), "{src}");
+            assert!(cmds.iter().any(|cmd| cmd == "printf replacement"), "{src}");
+        }
+
+        let w = run("if condition; then exec <<<'printf replacement'; fi; bash", "/s");
+        assert!(names(&w).iter().any(|cmd| cmd == "printf replacement"));
+        assert!(w.unresolved.contains(&"shell-stdin"));
     }
 
     #[test]

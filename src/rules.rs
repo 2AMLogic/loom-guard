@@ -447,7 +447,10 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         let inline = args.iter().any(|a| {
             a.as_str()
                 .is_some_and(|t| matches!(t, "-c" | "-e" | "-E" | "-") || t.starts_with("-c"))
-        }) || matches!(inv.stdin, Some(Stdin::Text(_)));
+        }) || inv
+            .stdin
+            .as_ref()
+            .is_some_and(|input| !input.texts().is_empty());
         if inline && ctx.on(Family::WorktreeIsolation) {
             if let Some(cwd) = &inv.cwd {
                 if let Some(r) = ctx.repo_of(cwd) {
@@ -1505,24 +1508,31 @@ fn sql(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             text.push(' ');
         }
     }
-    if let Some(Stdin::Text(t)) = &inv.stdin {
-        text.push_str(t);
+    let mut inspect = |stdin: &str| {
+        let up = (text.clone() + stdin).to_ascii_uppercase();
+        let squeezed: String = up.split_whitespace().collect::<Vec<_>>().join(" ");
+        if [
+            "DROP DATABASE",
+            "DROP TABLE",
+            "DROP SCHEMA",
+            "TRUNCATE TABLE",
+        ]
+        .iter()
+        .any(|p| squeezed.contains(p))
+        {
+            h.add("sql-ddl");
+        }
+        if squeezed.contains("DELETE FROM ") && !squeezed.contains("WHERE ") {
+            h.add("sql-delete-no-where");
+        }
+    };
+    if let Some(input) = &inv.stdin {
+        for stdin in input.texts() {
+            inspect(stdin);
+        }
     }
-    let up = text.to_ascii_uppercase();
-    let squeezed: String = up.split_whitespace().collect::<Vec<_>>().join(" ");
-    if [
-        "DROP DATABASE",
-        "DROP TABLE",
-        "DROP SCHEMA",
-        "TRUNCATE TABLE",
-    ]
-    .iter()
-    .any(|p| squeezed.contains(p))
-    {
-        h.add("sql-ddl");
-    }
-    if squeezed.contains("DELETE FROM ") && !squeezed.contains("WHERE ") {
-        h.add("sql-delete-no-where");
+    if inv.stdin.as_ref().is_none_or(Stdin::has_unknown) {
+        inspect("");
     }
 }
 
