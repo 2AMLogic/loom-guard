@@ -123,16 +123,22 @@ pub enum Part {
 
 #[derive(Debug, Clone)]
 pub enum RedirectOp {
-    /// `>`, `>|`, `&>`.
+    /// `>`, `>|`.
     Write,
-    /// `>>`, `&>>`.
+    /// `>>`.
     Append,
+    /// `&>` opens stdout and copies it onto stderr.
+    WriteBoth,
+    /// `&>>` does the same in append mode.
+    AppendBoth,
     /// `<>`.
     ReadWrite,
     /// `<`.
     Read,
-    /// `>&word` / `<&word` with a word that is not an fd number.
+    /// `<&word`, whose operand still needs expansion.
     Dup,
+    /// `>&word`, which may expand to a descriptor or a file.
+    DupOutput,
 }
 
 #[derive(Debug, Clone)]
@@ -162,9 +168,13 @@ pub enum Redirect {
     HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
-    ProcSub { node: Box<Node>, output: bool },
+    ProcSub {
+        fd: i32,
+        node: Box<Node>,
+        output: bool,
+    },
     /// `{var}>out`: `inner` on an fd bash allocates (10 or above) and stores
-    /// in `var` once the redirection succeeds. It is never fd 0.
+    /// in `var`. A close uses the fd already held in the variable.
     NamedFd { var: FdVar, inner: Box<Redirect> },
 }
 
@@ -527,27 +537,25 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
     }
 }
 
-fn is_fd_word(s: &str) -> bool {
-    s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
-}
-
-/// The descriptor a `>&` / `<&` copies onto: the left-hand number, or
-/// stdin for `<&` and stdout for `>&`.
-fn dup_to(fd: Option<i32>, kind: &K) -> i32 {
+/// Use the explicit left-hand fd, or the default for this operator.
+fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     fd.unwrap_or(match kind {
-        K::DuplicateInput => 0,
+        K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
         _ => 1,
     })
 }
 
 /// The descriptor a `>&word` / `<&word` copies, for a word bash reads as
 /// one: `-` closes, `N-` copies `N` and then closes it.
-fn dup_from(s: &str) -> (Option<i32>, bool) {
-    match s.strip_suffix('-') {
-        None => (s.parse().ok(), false),
-        Some("") => (None, false),
-        Some(n) => (n.parse().ok(), true),
+pub(crate) fn dup_from(s: &str) -> Option<(Option<i32>, bool)> {
+    if s == "-" {
+        return Some((None, false));
     }
+    let digits = s.strip_suffix('-').unwrap_or(s);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((Some(digits.parse().ok()?), digits.len() != s.len()))
 }
 
 /// `{f}>out`: the redirection `io` with the variable its fd goes to, when
@@ -664,13 +672,14 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     match io {
         R::File(fd, kind, target) => match target {
             T::Fd(n) => Redirect::FdDup {
-                to: dup_to(*fd, kind),
+                to: redirect_fd(*fd, kind),
                 from: Some(*n),
                 close_from: false,
             },
-            T::ProcessSubstitution(kind, sub) => Redirect::ProcSub {
+            T::ProcessSubstitution(direction, sub) => Redirect::ProcSub {
+                fd: redirect_fd(*fd, kind),
                 node: Box::new(list(&sub.list, src, blanked)),
-                output: matches!(kind, ast::ProcessSubstitutionKind::Write),
+                output: matches!(direction, ast::ProcessSubstitutionKind::Write),
             },
             T::Filename(w) | T::Duplicate(w) => {
                 let op = match kind {
@@ -679,17 +688,15 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                     K::ReadAndWrite => RedirectOp::ReadWrite,
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
-                        if is_fd_word(&w.value) {
-                            let (from, close_from) = dup_from(&w.value);
+                        if let Some((from, close_from)) = dup_from(&w.value) {
                             return Redirect::FdDup {
-                                to: dup_to(*fd, kind),
+                                to: redirect_fd(*fd, kind),
                                 from,
                                 close_from,
                             };
                         }
-                        // `>&file` writes stdout and stderr to the file.
                         if matches!(kind, K::DuplicateOutput) {
-                            RedirectOp::Write
+                            RedirectOp::DupOutput
                         } else {
                             RedirectOp::Dup
                         }
@@ -705,9 +712,9 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
         R::OutputAndError(w, append) => Redirect::File {
             fd: None,
             op: if *append {
-                RedirectOp::Append
+                RedirectOp::AppendBoth
             } else {
-                RedirectOp::Write
+                RedirectOp::WriteBoth
             },
             target: mk_word(&w.value),
         },
@@ -1135,9 +1142,9 @@ mod tests {
             (
                 "{f}&>/dev/null git checkout main",
                 &["{f}", "git", "checkout", "main"],
-                &["NoneWrite/dev/null"],
+                &["NoneWriteBoth/dev/null"],
             ),
-            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppend/dev/null"]),
+            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppendBoth/dev/null"]),
             ("{f}2>out cmd", &["{f}2", "cmd"], &["NoneWriteout"]),
             ("{f} 2>out cmd", &["{f}", "cmd"], &["Some(2)Writeout"]),
             // A word that is no `{var}` at all.

@@ -17,13 +17,12 @@ its GitHub Release notes, so a tag cannot be released without one.
   redirection that was not on stdin threw the pipe away: `echo '…' | { bash; }
   >/dev/null` and `echo '…' | ( sh ) 2>/dev/null` ran the body in the shell
   and the guard judged nothing, the catastrophic tier included, with
-  `parse=understood`. A redirection list only overrides the fd it names. One
-  that does not name fd 0 (`> f`, `2> f`, `2>&1`, a `{var}` redirection, fd 3
-  and up) now leaves the pipe as the body's stdin, and one that does (`< f`,
-  a here-document, a here-string) still replaces it, as it always did for a
-  simple command. A `<&0` copies the pipe onto stdin, so the stage keeps its
-  text. The same arm feeds an output process substitution
-  (`cat <<'EOF' > >({ bash; } 2>/dev/null)`). 28 corpus rows.
+  `parse=understood`. The walker now applies redirections in order. Redirecting
+  only stdout or stderr leaves the pipe on stdin. Opening a file on fd 0
+  (including `<> f`), closing it, or replacing it with a document, a
+  descriptor copy, or a process substitution changes what the body reads.
+  A saved copy of the pipe can be restored by a later redirection. The same
+  handling applies inside output process substitutions. 34 corpus rows.
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged
