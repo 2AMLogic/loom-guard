@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T23:05:49Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T00:35:29Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#62**: fix: judge substitutions in a heredoc on an explicit nonzero fd *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -42,7 +42,9 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#57**: Handle bash {varname} named-fd redirections in parser, walker, and writer_operands
+- **#59**: A {var} redirect after a compound command is a parse error, so nothing on that line is judged
+- **#60**: Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged
+- **#63**: A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged
 
 ## PRs Awaiting Review
 
@@ -54,13 +56,15 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#62**: fix: judge substitutions in a heredoc on an explicit nonzero fd — closes #60 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#57**: Handle bash {varname} named-fd redirections in parser, walker, and writer_operands *(curated)*
+- **#59**: A {var} redirect after a compound command is a parse error, so nothing on that line is judged *(curated)*
+- **#60**: Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged *(curated)*
+- **#63**: A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -74,15 +78,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| In Progress (`loom:building`) | 3 |
 | Held, no other bucket | 0 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 3 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
