@@ -9,6 +9,22 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
+  is a pipeline stage is fed what was piped in
+  ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and
+  so does every command inside it: `echo '…' | if true; then bash; fi` runs
+  what was piped in, as `echo '…' | { true; bash; }` does. The walk handed
+  such a stage its feed, but an `&&`/`||` chain, an `if`/`case` arm or loop
+  body and a `for` loop did not pass it on: the shell read nothing, and the
+  verdict was a confident allow with the body unjudged, the catastrophic
+  tier included; a feed the guard cannot read was not even recorded as
+  `shell-stdin`. The feed now reaches every command in the stage, as it
+  already did through a brace group, a subshell and a background job, and a
+  here-document on such a compound command (`if …; fi <<'EOF'`) feeds its
+  body the same way. A redirection naming stdin inside the branch still
+  replaces the pipe; one on another descriptor leaves it. No rule id, mode
+  or tier change. 16 corpus rows.
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged

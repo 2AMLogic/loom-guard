@@ -2298,3 +2298,68 @@ fn brace_words_bash_rejects_after_a_compound_command_stay_a_parse_error() {
         assert!(v.rule.is_none(), "{head:?}: {v:?}");
     }
 }
+
+/// loom-guard#73: a shell inside an `if`, a `case`, a `for` loop or an `&&`/`||`
+/// chain that was a pipeline stage read nothing of the pipe, so a destructive
+/// command piped into it was never judged, the catastrophic tier included, and
+/// the verdict said `parse=understood`.
+#[test]
+fn a_shell_inside_a_compound_pipeline_stage_is_judged() {
+    let rf = cat(&["rm -r", "f /"]);
+    for stage in [
+        "{ true; bash; }",
+        "if true; then bash; fi",
+        "case x in x) bash ;; esac",
+        "for i in 1; do bash; done",
+        "{ true && bash; }",
+        "{ false || bash; }",
+        "while true; do bash; break; done",
+        "if true; then { true || bash; }; fi",
+    ] {
+        denied_by(&format!("echo '{rf}' | {stage}"), "catastrophic:rm-root");
+    }
+    for head in [
+        "if true; then bash; fi",
+        "for i in 1; do bash; done",
+        "{ true && bash; }",
+    ] {
+        denied_by(&cat(&[head, " <<'EOF'\n", &rf, "\nEOF\n"]), "catastrophic:rm-root");
+    }
+    for cmd in [
+        format!("echo '{rf}' | if true; then bash </dev/null; fi"),
+        format!("echo '{rf}' | for i in 1; do bash </dev/null; done"),
+        format!("echo '{rf}' | {{ true && bash <<<'echo safe'; }}"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    for stage in [
+        "if true; then bash; fi",
+        "for i in 1; do bash; done",
+        "{ true && bash; }",
+    ] {
+        let v = eval(&format!("cat {REPO}/a.md | {stage}"));
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+        assert_eq!(v.unresolved, ["shell-stdin"], "{v:?}");
+    }
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let j = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&j));
+    for stage in [
+        "if true; then bash; fi",
+        "for i in 1; do bash; done",
+        "{ true && bash; }",
+    ] {
+        let req = Request {
+            command: format!("echo '{cp}' | {stage}"),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        let v = evaluate_with(&req, &cfg, &Probe);
+        assert_eq!(v.decision, Decision::Deny, "{stage:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{stage:?}: {v:?}");
+    }
+}

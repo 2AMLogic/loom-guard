@@ -4505,3 +4505,29 @@ allow	catastrophic	while false; do :; done{f}>out; r{{}}m -rf {{}}/		worktree			
 deny	write-confinement	{ :; } {f}>out.txt; echo hi		main-checkout			loom-guard#59	the named fd's own target is a write	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	{ :; } {f}>/dev/null; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	a simple command later on the line is judged	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	its own `{var}` word is a redirection too, not a `cp` operand	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+#
+# --- loom-guard#73: an if, case, for or &&/|| chain as a pipeline stage (source = loom-guard#73) ---
+# Bash runs a compound command that is a pipeline stage with the pipe on its stdin, and so
+# does every command inside it. The walk handed such a stage its feed, but an `&&`/`||`
+# chain, an `if`/`case` arm or loop body and a `for` loop dropped it: a shell inside them
+# read nothing, so a destructive command piped into it escaped every rule, the catastrophic
+# tier included, with `parse=understood`. The feed now reaches every command in the stage,
+# as it already did through a brace group, and a here-document on the compound command
+# feeds its body the same way. A redirection naming stdin inside the branch still replaces
+# the pipe.
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { true; bash; }		worktree			loom-guard#73	control: a brace group as the stage, the shell behind another command	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | if true; then bash; fi		worktree			loom-guard#73	an `if` as the stage: the shell in its arm reads the pipe	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | case x in x) bash ;; esac		worktree			loom-guard#73	a `case`	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash; done		worktree			loom-guard#73	a `for` loop	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { true && bash; }		worktree			loom-guard#73	an `&&` chain	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { false || bash; }		worktree			loom-guard#73	an `||` chain	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | while true; do bash; break; done		worktree			loom-guard#73	a `while` loop whose body runs	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | if true; then { true || bash; }; fi		worktree			loom-guard#73	one stage inside another	
+deny	catastrophic	if true; then bash; fi <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#73	a here-document on the `if`: the shell in its arm reads it, with no pipe	
+deny	catastrophic	for i in 1; do bash; done <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#73	same on a `for` loop	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | if true; then bash 0<&0; fi		worktree			loom-guard#73	stdin copied onto stdin: still the pipe	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | if true; then bash </dev/null; fi		worktree			loom-guard#73	control: a redirect on stdin in the arm replaces the pipe	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash </dev/null; done		worktree			loom-guard#73	same in a loop body	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | { true && bash <<<'echo safe'; }		worktree			loom-guard#73	a here-string in the chain replaces the pipe: only its text runs	
+allow	core	cat /etc/hostname | { true && bash; }		worktree			loom-guard#73	a feed the guard cannot read: recorded as the shell's unknown stdin	
+deny	write-confinement	echo 'cp /tmp/a {{REPO}}/b' | if true; then bash; fi		worktree			loom-guard#73	a log-mode rule enforced fires in the body as on a plain pipe into a shell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

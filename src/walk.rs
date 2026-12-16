@@ -432,7 +432,7 @@ impl Walker<'_> {
                 // the cd worked; the rest is judged from where it started.
                 let outer_missing = std::mem::take(&mut self.missing_cd);
                 self.cd_chained = matches!(first.as_ref(), Node::Simple(_));
-                let mut last = self.node(first, sc, None);
+                let mut last = self.node(first, sc, stdin.clone());
                 self.cd_chained = false;
                 let mut path = sc.clone();
                 let mut as_if = Self::as_if(&path, last.clone());
@@ -442,14 +442,14 @@ impl Walker<'_> {
                         if *join == Join::And {
                             // Joined by `&&` to a cd that cannot succeed, it
                             // never runs: judged as if the cd had worked.
-                            self.node(c, &mut s, None);
+                            self.node(c, &mut s, stdin.clone());
                             self.cd_chained = false;
                             as_if = Some(s);
                             continue;
                         }
                         // Joined by `||`, it runs: the chain has failed.
                     }
-                    last = self.node(c, &mut path, None);
+                    last = self.node(c, &mut path, stdin.clone());
                     self.cd_chained = false;
                     as_if = Self::as_if(&path, last.clone());
                 }
@@ -488,7 +488,7 @@ impl Walker<'_> {
                 let mut outcomes = Vec::new();
                 for a in arms {
                     let mut inner = sc.clone();
-                    self.node(a, &mut inner, None);
+                    self.node(a, &mut inner, stdin.clone());
                     outcomes.push(inner);
                 }
                 sc.merge(outcomes);
@@ -505,7 +505,7 @@ impl Walker<'_> {
                 self.node(c, &mut inner, stdin)
             }
             Node::For { var, words, body } => {
-                self.for_loop(var, words.as_deref(), body, sc);
+                self.for_loop(var, words.as_deref(), body, sc, stdin);
                 None
             }
             Node::Pipeline(stages) => {
@@ -568,7 +568,14 @@ impl Walker<'_> {
         }
     }
 
-    fn for_loop(&mut self, var: &str, words: Option<&[Word]>, body: &Node, sc: &mut Scope) {
+    fn for_loop(
+        &mut self,
+        var: &str,
+        words: Option<&[Word]>,
+        body: &Node,
+        sc: &mut Scope,
+        stdin: Option<Stdin>,
+    ) {
         let mut values: Option<Vec<String>> = Some(Vec::new());
         match words {
             None => values = None, // `for x; do`: the positional parameters
@@ -591,7 +598,7 @@ impl Walker<'_> {
                 for v in &vals {
                     let mut inner = sc.clone();
                     inner.set(var, Some(v.clone()));
-                    self.node(body, &mut inner, None);
+                    self.node(body, &mut inner, stdin.clone());
                     outcomes.push(inner);
                 }
                 sc.merge(outcomes);
@@ -601,7 +608,7 @@ impl Walker<'_> {
             _ => {
                 sc.set(var, None);
                 let mut inner = sc.clone();
-                self.node(body, &mut inner, None);
+                self.node(body, &mut inner, stdin.clone());
                 sc.merge(vec![inner]);
                 sc.set(var, None);
             }
@@ -2602,5 +2609,113 @@ mod tests {
         assert!(w.invocations[0].stdin.is_some());
         let w = run("{ cat; } {f}<<EOF\n$(rm -rf c)\nEOF\n", "/s");
         assert_eq!(names(&w), ["rm -rf c", "cat"]);
+    }
+
+    /// loom-guard#73: bash runs a compound command that is a pipeline stage
+    /// with the pipe on its stdin, and so does every command inside it. The
+    /// walk gave such a stage its feed, but an `&&`/`||` chain, an `if`/`case`
+    /// arm or loop body, and a `for` loop did not pass it on: a shell there
+    /// read nothing.
+    #[test]
+    fn a_compound_pipeline_stage_feeds_the_shells_inside_it() {
+        fn bash(w: &Walk) -> &Invocation {
+            w.invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .expect("bash")
+        }
+        let fed = |src: &str, body: &str| {
+            let w = run(src, "/s");
+            assert_eq!(bash(&w).stdin, Some(Stdin::Text(body.to_owned())), "{src:?}");
+            assert!(names(&w).contains(&"touch a".to_string()), "{src:?}: {:?}", names(&w));
+            assert!(!w.unresolved.contains(&"shell-stdin"), "{src:?}: {:?}", w.unresolved);
+        };
+        for stage in [
+            "{ true; bash; }",
+            "if true; then bash; fi",
+            "if false; then :; else bash; fi",
+            "if false; then :; elif true; then bash; fi",
+            "case x in x) bash ;; esac",
+            "case x in y) : ;; *) bash ;; esac",
+            "for i in 1; do bash; done",
+            "{ true && bash; }",
+            "{ false || bash; }",
+            "{ true && : || bash; }",
+            "while true; do bash; break; done",
+            "until true; do bash; break; done",
+            "if true; then { true || bash; }; fi",
+            "for i in 1 2; do if true; then bash; fi; done",
+            "{ cd /missing && bash; }",
+            "{ cd /missing || bash; }",
+        ] {
+            fed(&format!("echo 'touch a' | {stage}"), "touch a\n");
+        }
+        assert_eq!(
+            names(&run("echo 'touch a' | if true; then bash; fi", "/s")),
+            ["echo touch a", "true", "touch a", "bash"]
+        );
+        assert_eq!(
+            names(&run("echo 'touch a' | { true && bash; }", "/s")),
+            ["echo touch a", "true", "touch a", "bash"]
+        );
+        assert_eq!(
+            names(&run("echo 'touch a' | for i in 1 2; do bash; done", "/s")),
+            ["echo touch a", "touch a", "bash", "touch a", "bash"]
+        );
+        for src in [
+            "echo 'touch a' | if true; then bash 0<&0; fi",
+            "echo 'touch a' | for i in 1; do bash <&0; done",
+            "echo 'touch a' | if true; then bash 2>/dev/null; fi",
+            "echo 'touch a' | { true && bash 2>/dev/null; }",
+            "if true; then bash; fi <<'EOF'\ntouch a\nEOF\n",
+            "for i in 1; do bash; done <<'EOF'\ntouch a\nEOF\n",
+            "{ true && bash; } <<'EOF'\ntouch a\nEOF\n",
+        ] {
+            fed(src, "touch a\n");
+        }
+        for (src, stdin) in [
+            ("echo 'touch a' | if true; then bash </dev/null; fi", Some(Stdin::Unknown)),
+            ("echo 'touch a' | for i in 1; do bash </dev/null; done", Some(Stdin::Unknown)),
+            ("echo 'touch a' | { true && bash </dev/null; }", Some(Stdin::Unknown)),
+            (
+                "echo 'touch a' | for i in 1; do bash <<<'touch b'; done",
+                Some(Stdin::Text("touch b".into())),
+            ),
+            (
+                "echo 'touch a' | { false || bash <<<'touch c'; }",
+                Some(Stdin::Text("touch c".into())),
+            ),
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(bash(&w).stdin, stdin, "{src:?}");
+            assert!(!names(&w).contains(&"touch a".to_string()), "{src:?}: {:?}", names(&w));
+        }
+        for (piped, alone) in [
+            (
+                "echo 'touch a' | if true; then bash </dev/null; fi",
+                "if true; then bash </dev/null; fi",
+            ),
+            (
+                "echo 'touch a' | for i in 1; do bash <<<'touch b'; done",
+                "for i in 1; do bash <<<'touch b'; done",
+            ),
+        ] {
+            let (a, b) = (run(piped, "/s"), run(alone, "/s"));
+            assert_eq!(bash(&a).stdin, bash(&b).stdin, "{piped:?}");
+            assert_eq!(names(&a)[1..], names(&b), "{piped:?}");
+            assert_eq!(a.unresolved, b.unresolved, "{piped:?}");
+        }
+        let w = run("if true; then bash; fi </dev/null", "/s");
+        assert_eq!(names(&w), ["true", "bash"]);
+        assert_eq!(bash(&w).stdin, Some(Stdin::Unknown));
+        for src in [
+            "cat /s/f | if true; then bash; fi",
+            "cat /s/f | for i in 1; do bash; done",
+            "cat /s/f | { true && bash; }",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(bash(&w).stdin, Some(Stdin::Unknown), "{src:?}");
+            assert_eq!(w.unresolved, ["shell-stdin"], "{src:?}: {:?}", w.unresolved);
+        }
     }
 }
