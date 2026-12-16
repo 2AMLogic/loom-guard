@@ -12,6 +12,12 @@ _None yet._
 
 ### 2026-12-16
 
+- **PR #77**: fix: feed a shell inside an if, case, for or &&/|| pipeline stage
+- **PR #79**: fix: fire the pipe-to-shell rule through a compound pipeline stage
+- **PR #66**: fix: judge the body of a named-fd heredoc duped onto stdin
+- **Issue #73** (closed): An if, case, for or &&/|| chain as a pipeline stage drops the piped stdin, so its body is never judged
+- **Issue #76** (closed): curl-pipe-shell does not fire through a compound pipeline stage, even a plain brace group
+- **Issue #63** (closed): A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged
 - **PR #70**: fix: judge a here-document on a numbered fd copied onto stdin
 - **PR #68**: fix: parse a {var} redirection after a compound command
 - **Issue #72** (closed): A here-string on a non-zero fd (`bash 3<<<'…'`) is judged as stdin: a confident deny on a body bash never reads
