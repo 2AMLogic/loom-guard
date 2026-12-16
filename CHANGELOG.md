@@ -9,6 +9,22 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell in the remote program of `ssh host '…'` is walked with the stdin
+  of that command
+  ([#85](https://github.com/2AMLogic/loom-guard/issues/85)). ssh hands its
+  stdin to the remote command, so `cmd | ssh host 'bash'` and
+  `ssh host bash <<<'…'` run what was piped in or redirected, as `cmd | bash`
+  does. The walk ran the remote program on a scope that tracked no
+  descriptor: the shell read nothing, and what the command fed it went
+  unjudged, the catastrophic tier included, with the verdict saying
+  `parse=understood`. The input now reaches every command in the remote
+  program, including through an `if`, a `case` arm, a loop or a chain; a
+  redirect on stdin or a pipe inside the program still replaces it. `-n`,
+  and `-f` which implies it, read `/dev/null` instead, so nothing is
+  forwarded: neither to a remote command, nor to the login shell of
+  `ssh -n host <<'EOF'`, whose document the walk read as a program before.
+  `ssh host <<'EOF'` without `-n` stays a program read from stdin. No rule
+  id, mode or tier change. 27 corpus rows.
 - A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
   is a pipeline stage is fed what was piped in
   ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a

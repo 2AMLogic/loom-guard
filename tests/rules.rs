@@ -2602,3 +2602,101 @@ fn a_shell_inside_a_compound_pipeline_stage_is_judged() {
         assert_eq!(v.rule, Some("worktree-write-confinement"), "{stage:?}: {v:?}");
     }
 }
+
+/// loom-guard#85: ssh hands its stdin to the remote command, so a shell in
+/// `ssh h 'bash'` runs what was piped in or redirected. The walk walked the
+/// remote program on a scope that tracked no descriptor: the payload was
+/// never judged, the catastrophic tier included, and the verdict said
+/// `parse=understood`.
+#[test]
+fn a_shell_in_an_ssh_program_is_judged() {
+    let rf = cat(&["rm -r", "f /"]);
+    for command in ["ssh h 'bash'", "ssh h bash"] {
+        denied_by(&format!("echo '{rf}' | {command}"), "catastrophic:rm-root");
+        denied_by(&cat(&[command, " <<<'", &rf, "'"]), "catastrophic:rm-root");
+        denied_by(&cat(&[command, " <<'EOF'\n", &rf, "\nEOF\n"]), "catastrophic:rm-root");
+    }
+    // The shell's own fd 0, bound by a bare `exec`: no redirect on the ssh.
+    denied_by(&cat(&["exec <<<'", &rf, "'; ssh h 'bash'"]), "catastrophic:rm-root");
+    // Past options and a launcher.
+    denied_by(
+        &cat(&["ssh -i key -p 2222 user@h 'bash' <<<'", &rf, "'"]),
+        "catastrophic:rm-root",
+    );
+    denied_by(&cat(&["sudo ssh h 'bash' <<<'", &rf, "'"]), "catastrophic:rm-root");
+    // A consumer inside a conditional, a `case` arm or a chain in the program.
+    for in_program in [
+        "if true; then bash; fi",
+        "case x in x) bash ;; esac",
+        "true && bash",
+    ] {
+        denied_by(&format!("echo '{rf}' | ssh h '{in_program}'"), "catastrophic:rm-root");
+        denied_by(&cat(&["ssh h '", in_program, "' <<<'", &rf, "'"]), "catastrophic:rm-root");
+    }
+    // `-n`, also inside a cluster, and `-f`, which implies it: ssh reads
+    // /dev/null, so the remote side reads nothing.
+    for cmd in [
+        format!("ssh -n h 'bash' <<<'{rf}'"),
+        format!("ssh -nf h 'bash' <<<'{rf}'"),
+        format!("ssh -f h 'bash' <<<'{rf}'"),
+        format!("echo '{rf}' | ssh -n h 'bash'"),
+        cat(&["ssh -n h <<'EOF'\n", &rf, "\nEOF\n"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // A redirect on stdin or a pipe inside the program replaces the feed.
+    for cmd in [
+        format!("ssh h 'bash </dev/null' <<<'{rf}'"),
+        format!("ssh h 'bash <<< \"echo safe\"' <<<'{rf}'"),
+        format!("ssh h 'echo safe | bash' <<<'{rf}'"),
+        format!("ssh h 'if true; then exec <<< \"echo safe\"; fi; bash' <<<'{rf}'"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // A feed the guard cannot read is the shell's unknown stdin.
+    let v = eval(&format!("cat {REPO}/a.md | ssh h 'bash'"));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert_eq!(v.unresolved, ["shell-stdin"], "{v:?}");
+    // A log-mode rule enforced fires as on a plain pipe into a shell, and
+    // not once `-n` or a redirect inside the program takes the feed away.
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let quoted = format!("'{cp}'");
+    let j = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&j));
+    for (src, fires) in [
+        (format!("echo {quoted} | ssh h 'bash'"), true),
+        (format!("ssh h 'bash' <<<{quoted}"), true),
+        (format!("exec <<<{quoted}; ssh h 'bash'"), true),
+        (format!("ssh -n h 'bash' <<<{quoted}"), false),
+        (format!("ssh h 'bash </dev/null' <<<{quoted}"), false),
+    ] {
+        let req = Request {
+            command: src.clone(),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        let v = evaluate_with(&req, &cfg, &Probe);
+        assert_eq!(
+            v.matches
+                .iter()
+                .any(|m| m.rule == "worktree-write-confinement"),
+            fires,
+            "{src}: {v:?}"
+        );
+        assert_eq!(
+            v.decision,
+            if fires {
+                Decision::Deny
+            } else {
+                Decision::Allow
+            },
+            "{src}: {v:?}"
+        );
+    }
+}
