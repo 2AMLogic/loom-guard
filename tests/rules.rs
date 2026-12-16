@@ -1929,6 +1929,63 @@ fn a_named_fd_heredoc_does_not_feed_stdin() {
     assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
 }
 
+/// loom-guard#63: `{f}<<'EOF' bash <&$f` dupes the heredoc's fd onto stdin, so
+/// bash reads the body. It must be judged as the shell's program, not left
+/// unjudged behind a confident allow.
+#[test]
+fn a_named_fd_heredoc_duped_onto_stdin_runs_its_body() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let rm = cat(&["rm -r", "f $HOME"]);
+    for (lead, dup) in [
+        ("{f}<<'EOF' bash", "<&$f"),
+        ("{f}<<'EOF' bash", "0<&$f"),
+        ("{f}<<'EOF' bash", "<&\"$f\""),
+        ("{f[0]}<<'EOF' bash", "<&$f"),
+        ("bash {f}<<'EOF'", "<&$f"),
+    ] {
+        let cmd = format!("{lead} {dup}\n{cp}\nEOF\n");
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+        // A catastrophic command in the body fires at the tier's mode.
+        let cmd = format!("{lead} {dup}\n{rm}\nEOF\n");
+        denied_by(&cmd, "catastrophic:rm-home");
+    }
+    // A here-string the same way.
+    let v = eval(&format!("{{f}}<<<'{cp}' bash <&$f"));
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    denied_by(&format!("{{f}}<<<'{rm}' bash <&$f"), "catastrophic:rm-home");
+    // Enforced, the verdict is the rule's.
+    let json = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let req = Request {
+        command: format!("{{f}}<<'EOF' bash <&$f\n{cp}\nEOF\n"),
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    // Without the dup, with another variable, or with the dup first, the
+    // body does not run.
+    for cmd in [
+        format!("{{f}}<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("{{f}}<<'EOF' bash <&$g\n{cp}\nEOF\n"),
+        format!("bash <&$f {{f}}<<'EOF'\n{cp}\nEOF\n"),
+        format!("{{f}}<<'EOF' bash 3<&$f\n{cp}\nEOF\n"),
+        format!("{{f}}<<'EOF' {{f}}>/dev/null bash <&$f\n{cp}\nEOF\n"),
+        format!("{{f[1]}}<<'EOF' bash <&$f\n{cp}\nEOF\n"),
+        format!("{{f}}<<'EOF' bash <&$g\n{rm}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+}
+
 /// loom-guard#65: a here-document on a numbered descriptor, copied onto
 /// stdin (`3<<'EOF' bash <&3`) or bound by `exec` for a later command, is the
 /// shell's program. It must be judged, not left behind a confident allow; a
