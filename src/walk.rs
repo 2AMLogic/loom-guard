@@ -301,6 +301,10 @@ struct Scope {
     /// Each function's possible bodies (more than one after a definition in
     /// a branch that may not have run).
     funcs: HashMap<String, Vec<Rc<Node>>>,
+    /// Functions in `funcs` whose definition may not have run (it sat in a
+    /// branch that may be skipped), so the command of that name may still be
+    /// the builtin or an external one.
+    maybe_funcs: HashSet<String>,
     /// Files this command wrote with known content (`cat > x.sh <<EOF`).
     files: HashMap<String, String>,
     /// After a chain whose `cd` has a missing target: `(entry, target)`. The
@@ -371,7 +375,19 @@ impl Scope {
     /// Keep the prior conservative treatment of other state. Stdin is joined
     /// separately because callers know which paths can reach the next reader.
     fn merge(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
+        let before: HashSet<String> = self.funcs.keys().cloned().collect();
         for o in outcomes {
+            for k in o.funcs.keys() {
+                if !before.contains(k) {
+                    self.maybe_funcs.insert(k.clone());
+                }
+            }
+            for k in &before {
+                if !o.funcs.contains_key(k) {
+                    self.maybe_funcs.insert(k.clone());
+                }
+            }
+            self.maybe_funcs.extend(o.maybe_funcs.iter().cloned());
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
                 // definite in another is unknown.
@@ -706,7 +722,18 @@ impl Walker<'_> {
                     Some(false) => no.stdin(),
                     None => Stdin::join([yes.stdin(), no.stdin()]),
                 };
+                // A definition in an arm that cannot run is not there.
+                let taken = match status {
+                    Some(true) => Some(&yes),
+                    Some(false) => Some(&no),
+                    None => None,
+                };
+                let known = taken.map(|t| (t.funcs.clone(), t.maybe_funcs.clone()));
                 sc.merge(vec![yes, no], stdin);
+                if let Some((funcs, maybe)) = known {
+                    sc.funcs = funcs;
+                    sc.maybe_funcs = maybe;
+                }
                 None
             }
             Node::Loop {
@@ -793,6 +820,7 @@ impl Walker<'_> {
             Node::Function(name, body) => {
                 sc.funcs
                     .insert(name.clone(), vec![Rc::new((**body).clone())]);
+                sc.maybe_funcs.remove(name);
                 None
             }
             Node::Opaque {
@@ -1302,7 +1330,22 @@ impl Walker<'_> {
         inv.stdin = r.stdin.or(piped).or_else(|| sc.fds.get(&0).cloned());
         inv.piped_from = from;
         let mut extra = Vec::new();
-        self.peel(&mut inv, &mut extra);
+        // A function of that name runs before any launcher or builtin does,
+        // with its arguments as they are. If its definition may not have run,
+        // the peeled command is the other way the call can go.
+        let direct = inv
+            .name()
+            .filter(|n| sc.funcs.contains_key(*n))
+            .map(str::to_owned);
+        if let Some(n) = &direct {
+            if sc.maybe_funcs.contains(n) {
+                let mut alt = inv.clone();
+                self.peel(&mut alt, &mut extra);
+                self.out.invocations.push(alt);
+            }
+        } else {
+            self.peel(&mut inv, &mut extra);
+        }
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
@@ -1319,8 +1362,18 @@ impl Walker<'_> {
         // `builtin`, bash restores the descriptors afterwards.) A function
         // named `exec` is not the builtin: its call's redirections last for
         // the call only.
-        if func.is_none() && inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
-            sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
+        // If the definition of such a function may not have run, the
+        // builtin may be what the call reaches: fd 0 and the others are then
+        // the redirect or what they were.
+        let may_be_builtin = func.is_none() || sc.maybe_funcs.contains("exec");
+        if may_be_builtin && inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
+            for (n, t) in &r.fds {
+                if func.is_none() {
+                    sc.fds.insert(*n, t.clone());
+                } else if let Some(j) = Stdin::join([sc.fds.get(n).cloned(), Some(t.clone())]) {
+                    sc.fds.insert(*n, j);
+                }
+            }
         }
         let is_function = func.is_some();
         let run = |sc: &mut Scope| {
@@ -3612,5 +3665,47 @@ mod tests {
             let w = run(&format!("{call}; bash"), "/s");
             assert_eq!(inputs(&w), [text("touch feed")], "{call}");
         }
+    }
+
+    /// A definition that may not have run does not hide the builtin `exec`:
+    /// a definitely skipped one leaves the redirect, an unknown condition
+    /// keeps both outcomes for the reader after it.
+    #[test]
+    fn a_skipped_exec_definition_keeps_the_builtins_redirect() {
+        let inputs = |w: &Walk| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        let w = run("if false; then exec() { :; }; fi; exec <<<'touch feed'; bash", "/s");
+        assert_eq!(inputs(&w), [text("touch feed")]);
+        let w = run("if true; then exec() { :; }; fi; exec <<<'touch feed'; bash", "/s");
+        assert_eq!(inputs(&w), [None]);
+        let w = run("if [ -e /x ]; then exec() { :; }; fi; exec <<<'touch feed'; bash", "/s");
+        let got = inputs(&w);
+        assert_eq!(got.len(), 1);
+        let held = got[0].as_ref().expect("both outcomes are kept");
+        assert!(held.has_unknown(), "{held:?}");
+        assert!(format!("{held:?}").contains("touch feed"), "{held:?}");
+    }
+
+    /// A function named like a launcher is called, with its argument, before
+    /// the launcher is peeled; `builtin exec` still names the builtin.
+    #[test]
+    fn a_function_named_exec_is_called_with_arguments() {
+        let w = run("exec() { read x; }; exec foo <<<'touch feed'", "/s");
+        assert_eq!(
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("read"))
+                .map(|i| i.stdin.clone())
+                .collect::<Vec<_>>(),
+            [Some(Stdin::Text("touch feed".to_owned()))]
+        );
+        let w = run("exec() { :; }; builtin exec touch a", "/s");
+        assert!(w.invocations.iter().any(|i| i.name() == Some("touch")));
     }
 }

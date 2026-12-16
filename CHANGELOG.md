@@ -23,7 +23,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   stdin or a pipe inside the body still replaces it; and the caller's fd 0 is
   back after the call, tracked or not. Corpus row 849, the bash guard's own
   `cat() { bash; }` here-document row, moves from a missed gap to agreement.
-  No rule id, mode or tier change. 18 corpus rows.
+  A function named `exec` is called before launcher peeling, and a skipped
+  definition of one leaves the builtin's redirect. No rule id, mode or tier
+  change. 20 corpus rows.
 - A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
   is a pipeline stage is fed what was piped in
   ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
