@@ -1320,6 +1320,7 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.funcs.get(n).cloned());
+        let is_function = func.is_some();
         let run = |sc: &mut Scope| {
             if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
                 // A redirect that cannot be opened stops the command, if the
@@ -1336,9 +1337,17 @@ impl Walker<'_> {
                 (feed, self.failed_cd.take())
             }
         };
-        // Shadow tracked stdin when this command replaces it. A peeled
-        // xargs has already taken stdin for its arguments.
-        let shadows_stdin = sc.fds.contains_key(&0) && (local_stdin || inv.via.contains(&"xargs"));
+        // A function's body runs with the stdin of its call: a pipe or a
+        // redirect on it, else the shell's fd 0. The first is the call's
+        // only, so the caller's fd 0 is back when it returns, tracked or
+        // not. Any other command shadows tracked stdin only when it
+        // replaces it. A peeled xargs has already taken stdin for its
+        // arguments.
+        let shadows_stdin = if is_function {
+            local_stdin
+        } else {
+            sc.fds.contains_key(&0) && (local_stdin || inv.via.contains(&"xargs"))
+        };
         let (feed, failed_cd) = if shadows_stdin {
             sc.with_stdin(inv.stdin.clone(), run)
         } else {
@@ -3458,5 +3467,123 @@ mod tests {
             assert_eq!(bash(&w).stdin, Some(Stdin::Unknown), "{src:?}");
             assert_eq!(w.unresolved, ["shell-stdin"], "{src:?}: {:?}", w.unresolved);
         }
+    }
+
+    /// loom-guard#75: bash runs a function's body with the stdin of its call
+    /// — a pipe, or a redirect on the call — for as long as the call lasts
+    /// (checked with an inert payload on bash 5.2.21). The walk installed
+    /// that input at function entry only when the caller already tracked fd
+    /// 0: with none tracked, a shell in the body read nothing, so what the
+    /// call fed it went unjudged with `parse=understood`.
+    #[test]
+    fn a_function_body_reads_the_stdin_of_its_call() {
+        let shells = |w: &Walk| -> Vec<(String, Option<Stdin>)> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name().is_some_and(|n| SHELLS.contains(&n)))
+                .map(|i| {
+                    let argv = i
+                        .argv
+                        .iter()
+                        .map(|a| a.as_str().unwrap_or("?"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (argv, i.stdin.clone())
+                })
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        let fed = |src: &str, body: &str| {
+            let w = run(src, "/s");
+            let got = shells(&w);
+            assert_eq!(got, [("bash".to_owned(), text(body))], "{src:?}");
+            assert!(names(&w).contains(&"touch a".to_string()), "{src:?}: {:?}", names(&w));
+            assert!(!w.unresolved.contains(&"shell-stdin"), "{src:?}: {:?}", w.unresolved);
+        };
+        for (call, body) in [
+            ("echo 'touch a' | f", "touch a\n"),
+            ("f <<< 'touch a'", "touch a"),
+            ("f <<'EOF'\ntouch a\nEOF\n", "touch a\n"),
+        ] {
+            // The caller tracks no fd 0.
+            fed(&format!("f() {{ bash; }}; {call}"), body);
+            // A consumer inside a conditional, a loop or a chain in the body.
+            for in_body in [
+                "if true; then bash; fi",
+                "if false; then :; else bash; fi",
+                "case x in x) bash ;; esac",
+                "for i in 1; do bash; done",
+                "true && bash",
+                "{ bash; }",
+            ] {
+                fed(&format!("f() {{ {in_body}; }}; {call}"), body);
+            }
+            // The caller tracks fd 0: the call's input is what the body reads.
+            fed(&format!("exec <<<'touch outer'; f() {{ bash; }}; {call}"), body);
+        }
+        // Called inside a compound pipeline stage.
+        fed("f() { bash; }; echo 'touch a' | { f; }", "touch a\n");
+        // Every candidate body, from a definition in a branch that may not
+        // have run.
+        let w = run(
+            "f() { bash; }; if condition; then f() { bash -s; }; fi; echo 'touch a' | f",
+            "/s",
+        );
+        assert_eq!(
+            shells(&w),
+            [
+                ("bash".to_owned(), text("touch a\n")),
+                ("bash -s".to_owned(), text("touch a\n")),
+            ]
+        );
+        // A feed the guard cannot read is the shell's unknown stdin.
+        let w = run("f() { bash; }; cat /etc/hostname | f", "/s");
+        assert_eq!(shells(&w), [("bash".to_owned(), Some(Stdin::Unknown))]);
+        assert_eq!(w.unresolved, ["shell-stdin"], "{:?}", w.unresolved);
+    }
+
+    /// loom-guard#75: inside the body, a redirect on stdin or a pipe still
+    /// replaces the input of the call, and the call leaves the caller's fd 0
+    /// as it was, tracked or not.
+    #[test]
+    fn a_function_call_leaves_the_callers_stdin_as_it_was() {
+        let inputs = |w: &Walk, name: &str| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some(name))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        for call in ["echo 'touch outer' | f", "f <<< 'touch outer'"] {
+            // What a command in the body reads itself wins there.
+            for (body, stdin) in [
+                ("bash <<<'touch inner'", text("touch inner")),
+                ("bash </dev/null", Some(Stdin::Unknown)),
+                ("echo 'touch inner' | bash", text("touch inner\n")),
+            ] {
+                let src = format!("f() {{ {body}; }}; {call}");
+                let w = run(&src, "/s");
+                assert_eq!(inputs(&w, "bash"), [stdin], "{src}");
+                assert!(!names(&w).contains(&"touch outer".to_string()), "{src}: {:?}", names(&w));
+            }
+            // After the call the caller reads what it read before: nothing
+            // tracked, or its own input.
+            for body in ["cat", "exec <<<'touch inner'; cat"] {
+                let src = format!("f() {{ {body}; }}; {call}; bash");
+                let w = run(&src, "/s");
+                assert_eq!(inputs(&w, "bash"), [None], "{src}");
+                assert!(!names(&w).contains(&"touch outer".to_string()), "{src}: {:?}", names(&w));
+                let src = format!("exec <<<'touch outer'; f() {{ {body}; }}; {call}; bash");
+                let w = run(&src, "/s");
+                assert_eq!(inputs(&w, "bash"), [text("touch outer")], "{src}");
+            }
+        }
+        // A redirect the body's `exec` keeps replaces the call's input after
+        // it, inside the body only.
+        let w = run("f() { exec <<<'touch inner'; cat; }; f <<< 'touch feed'", "/s");
+        assert_eq!(inputs(&w, "cat"), [text("touch inner")]);
+        let w = run("f() { cat; }; f <<< 'touch feed'", "/s");
+        assert_eq!(inputs(&w, "cat"), [text("touch feed")]);
     }
 }

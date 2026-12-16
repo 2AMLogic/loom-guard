@@ -9,6 +9,21 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell function's body is walked with the stdin of its call
+  ([#75](https://github.com/2AMLogic/loom-guard/issues/75)). Bash runs a
+  function's body with the stdin of the call, a pipe or a redirect on the
+  call, for as long as the call lasts: `f() { bash; }; echo '…' | f` runs
+  what was piped in, as `echo '…' | bash` does. The walk installed that
+  input at function entry only when the caller already tracked fd 0. With
+  none tracked, a shell in the body read nothing, and the verdict was a
+  confident allow with the body unjudged, the catastrophic tier included; a
+  bare `exec` on stdin in the body also rebound the caller's fd 0 for the
+  rest of the command. The input now reaches every candidate body, including
+  through an `if`, a `case` arm, a loop or a chain in the body; a redirect on
+  stdin or a pipe inside the body still replaces it; and the caller's fd 0 is
+  back after the call, tracked or not. Corpus row 849, the bash guard's own
+  `cat() { bash; }` here-document row, moves from a missed gap to agreement.
+  No rule id, mode or tier change. 18 corpus rows.
 - A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
   is a pipeline stage is fed what was piped in
   ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
