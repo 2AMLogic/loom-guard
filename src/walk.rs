@@ -264,6 +264,17 @@ impl Scope {
         };
     }
 
+    /// Install a command's temporary stdin, then restore the enclosing fd 0.
+    /// Changes to the rest of the shell scope still take effect.
+    fn with_stdin<T>(&mut self, stdin: Option<Stdin>, run: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.fds.remove(&0);
+        self.fds.extend(stdin.map(|input| (0, input)));
+        let result = run(self);
+        self.fds.remove(&0);
+        self.fds.extend(saved.map(|input| (0, input)));
+        result
+    }
+
     /// After branches that may or may not have run: keep what every outcome
     /// agrees on, forget the rest.
     fn merge(&mut self, outcomes: Vec<Scope>) {
@@ -533,16 +544,8 @@ impl Walker<'_> {
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc, None);
                 let start = self.out.invocations.len();
-                let last = if let Some(stdin) = r.fds.get(&0).cloned() {
-                    let saved = sc.fds.insert(0, stdin);
-                    let last = self.node(body, sc);
-                    // The compound command's redirect ends with its body.
-                    if let Some(saved) = saved {
-                        sc.fds.insert(0, saved);
-                    } else {
-                        sc.fds.remove(&0);
-                    }
-                    last
+                let last = if r.fds.contains_key(&0) {
+                    sc.with_stdin(r.stdin, |sc| self.node(body, sc))
                 } else {
                     self.node(body, sc)
                 };
@@ -849,6 +852,18 @@ impl Walker<'_> {
                     };
                     (to, input)
                 }
+                Redirect::FdDup {
+                    to: 0,
+                    from: Some(0),
+                    close_from: false,
+                } if var.is_none() => {
+                    // The invocation still reads fd 0, but duplicating it onto
+                    // itself does not arrange to restore it after the command.
+                    if r.stdin.is_none() {
+                        r.stdin = Some(held(&r, sc, &stdin, 0));
+                    }
+                    continue;
+                }
                 Redirect::FdDup { to, from, .. } => {
                     (*to, from.map_or(Stdin::Unknown, |n| held(&r, sc, &stdin, n)))
                 }
@@ -1015,7 +1030,7 @@ impl Walker<'_> {
         } else {
             &mut *sc
         };
-        let mut r = self.redirects(&s.redirects, redirect_scope, piped.clone());
+        let r = self.redirects(&s.redirects, redirect_scope, piped.clone());
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
@@ -1031,16 +1046,11 @@ impl Walker<'_> {
             return (None, None);
         }
 
-        if r.stdin.is_none() {
-            // A direct pipeline stage gets a new input. Other commands
-            // read the shell's current fd 0.
-            r.stdin = piped.or_else(|| sc.fds.get(&0).cloned());
-        }
-
+        let local_stdin = r.fds.contains_key(&0) || piped.is_some();
         let mut inv = Invocation::new(argv, sc.cwd.clone());
         inv.assigns = assigns;
         inv.writes = r.writes;
-        inv.stdin = r.stdin;
+        inv.stdin = r.stdin.or(piped).or_else(|| sc.fds.get(&0).cloned());
         inv.piped_from = from;
         let mut extra = Vec::new();
         self.peel(&mut inv, &mut extra);
@@ -1061,23 +1071,29 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.funcs.get(n).cloned());
-        let failed_cd;
-        let feed = if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
-            // A redirect that cannot be opened stops the command, if the
-            // filesystem is as it looks now: the cwd is uncertain.
-            self.out.note("cd-target");
-            sc.cwd = None;
-            failed_cd = None;
-            None
-        } else if let Some(bodies) = func {
-            failed_cd = self.call(&bodies, sc);
-            None
+        let run = |sc: &mut Scope| {
+            if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
+                // A redirect that cannot be opened stops the command, if the
+                // filesystem is as it looks now: the cwd is uncertain.
+                self.out.note("cd-target");
+                sc.cwd = None;
+                (None, None)
+            } else if let Some(bodies) = func {
+                (None, self.call(&bodies, sc))
+            } else {
+                let feed = self.semantics(&inv, sc);
+                // A `cd` that cannot enter its target reports it through the
+                // walker, as does `eval` or `source` for a payload ending in one.
+                (feed, self.failed_cd.take())
+            }
+        };
+        // Shadow tracked stdin when this command replaces it. A peeled
+        // xargs has already taken stdin for its arguments.
+        let shadows_stdin = sc.fds.contains_key(&0) && (local_stdin || inv.via.contains(&"xargs"));
+        let (feed, failed_cd) = if shadows_stdin {
+            sc.with_stdin(inv.stdin.clone(), run)
         } else {
-            let feed = self.semantics(&inv, sc);
-            // A `cd` that cannot enter its target reports it through the
-            // walker, as does `eval` or `source` for a payload ending in one.
-            failed_cd = self.failed_cd.take();
-            feed
+            run(sc)
         };
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
@@ -2836,6 +2852,73 @@ mod tests {
         let w = run("echo bash | { bash; }", "/s");
         assert_eq!(names(&w), ["echo bash", "bash", "bash"]);
         assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
+    }
+
+    #[test]
+    fn nested_commands_use_the_redirected_stdin_only_for_their_duration() {
+        for (setup, command) in [
+            ("", "bash -c 'bash'"),
+            ("f() { bash; }; ", "f"),
+            ("echo bash > script.sh; ", "source ./script.sh"),
+            ("", "eval 'bash'"),
+            ("", "su -c 'bash'"),
+            ("echo bash > script.sh; ", "./script.sh"),
+            ("echo bash > script.sh; ", "bash ./script.sh"),
+        ] {
+            for (redirect, stdin) in [
+                ("</dev/null", Stdin::Unknown),
+                ("<<<'printf redirect-marker'", Stdin::Text("printf redirect-marker".into())),
+                ("0<&0", Stdin::Text("printf pipe-marker\n".into())),
+                ("2>/dev/null", Stdin::Text("printf pipe-marker\n".into())),
+            ] {
+                let src = format!(
+                    "{setup}echo 'printf pipe-marker' | if true; then {command} {redirect}; read -r after; fi"
+                );
+                let w = run(&src, "/s");
+                let reader = w
+                    .invocations
+                    .iter()
+                    .find(|i| i.name() == Some("bash") && i.args().is_empty())
+                    .unwrap();
+                assert_eq!(reader.stdin, Some(stdin), "{src}");
+                let after = w.invocations.last().unwrap();
+                assert_eq!(after.name(), Some("read"), "{src}");
+                assert_eq!(after.stdin, Some(Stdin::Text("printf pipe-marker\n".into())), "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_temporary_stdin_redirect_restores_the_callers_stdin() {
+        for (setup, command) in [
+            ("f() { exec <<<'updated'; }; ", "f"),
+            ("echo \"exec <<<'updated'\" > script.sh; ", "source ./script.sh"),
+            ("", "eval \"exec <<<'updated'\""),
+        ] {
+            for (redirect, expected) in [
+                ("", "updated"),
+                ("<<<'temporary'", "original"),
+                ("0<&0", "updated"),
+                ("2>/dev/null", "updated"),
+            ] {
+                let src = format!("exec <<<'original'; {setup}{command} {redirect}; read -r after");
+                let w = run(&src, "/s");
+                let after = w.invocations.last().unwrap();
+                assert_eq!(after.name(), Some("read"), "{src}");
+                assert_eq!(after.stdin, Some(Stdin::Text(expected.into())), "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_launched_by_xargs_does_not_inherit_its_input() {
+        let w = run("echo value | { xargs -I{} bash -c 'bash' {}; }", "/s");
+        let reader = w
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("bash") && i.args().is_empty())
+            .unwrap();
+        assert_eq!(reader.stdin, None);
     }
 
     /// loom-guard#73: bash runs a compound command that is a pipeline stage

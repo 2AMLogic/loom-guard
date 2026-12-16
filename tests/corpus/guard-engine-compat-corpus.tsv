@@ -4578,3 +4578,9 @@ allow	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash </dev/null; don
 allow	catastrophic	echo 'r{{}}m -rf {{}}/' | { true && bash <<<'echo safe'; }		worktree			loom-guard#73	a here-string in the chain replaces the pipe: only its text runs	
 allow	core	cat /etc/hostname | { true && bash; }		worktree			loom-guard#73	a feed the guard cannot read: recorded as the shell's unknown stdin	
 deny	write-confinement	echo 'cp /tmp/a {{REPO}}/b' | if true; then bash; fi		worktree			loom-guard#73	a log-mode rule enforced fires in the body as on a plain pipe into a shell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+
+# Stdin redirects also apply for the duration of nested execution.
+allow	write-confinement	echo 'echo pipe-marker > {{REPO}}/pipe-marker.txt' | if true; then bash -c 'bash' </dev/null; fi		worktree			loom-guard#73	a nested shell reads the file redirect instead of the pipe	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	echo 'echo pipe-marker > {{REPO}}/pipe-marker.txt' | if true; then bash -c 'bash' <<<'printf redirect-marker'; fi		worktree			loom-guard#73	a nested shell reads the here-string instead of the pipe	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	echo 'printf pipe-marker' | if true; then eval 'bash' <<<'echo redirect-marker > {{REPO}}/redirect-marker.txt'; fi		worktree			loom-guard#73	a nested shell in eval is judged on the replacement input	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	echo 'echo pipe-marker > {{REPO}}/pipe-marker.txt' | if true; then f() { bash; }; f <<<'printf redirect-marker'; bash; fi		worktree			loom-guard#73	the next shell reads the original pipe after a redirected function returns	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

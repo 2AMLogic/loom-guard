@@ -22,9 +22,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   `shell-stdin`. The feed now reaches every command in the stage, as it
   already did through a brace group, a subshell and a background job, and a
   here-document on such a compound command (`if …; fi <<'EOF'`) feeds its
-  body the same way. A redirection naming stdin inside the branch still
-  replaces the pipe; one on another descriptor leaves it. No rule id, mode
-  or tier change. 16 corpus rows.
+  body the same way. A redirection naming stdin inside the branch replaces
+  the pipe for the command and its nested execution. Later commands in the
+  branch still see the enclosing stdin. No rule id, mode or tier change.
+  20 corpus rows.
 - A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
   leaves its body unjudged
   ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
