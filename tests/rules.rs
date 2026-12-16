@@ -2119,6 +2119,33 @@ fn a_named_fd_redirect_after_a_compound_command_overwrites_its_variable() {
         Decision::Deny,
         "a function's redirection waits for a call"
     );
+    // In a program nested in the line: a process substitution's body, a
+    // command substitution, and one that is the target of a redirection.
+    for (nested, plain) in [
+        (
+            cat(&["f=/; { :; } {q}> >({ :; } {f}>/dev/null; ", &rf, ")"]),
+            cat(&["f=/; { :; } {q}> >({ :; } >/dev/null; ", &rf, ")"]),
+        ),
+        (
+            cat(&["f=/; { :; } {q}>$({ :; } {f}>/dev/null; ", &rf, ")"]),
+            cat(&["f=/; { :; } {q}>$({ :; } >/dev/null; ", &rf, ")"]),
+        ),
+        (
+            cat(&["f=/; echo $({ :; } {f}>/dev/null; ", &rf, ")"]),
+            cat(&["f=/; echo $({ :; } >/dev/null; ", &rf, ")"]),
+        ),
+    ] {
+        let v = eval(&nested);
+        assert_eq!(v.decision, Decision::Allow, "{nested:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{nested:?}: {v:?}");
+        assert!(v.unresolved.contains(&"rm-target"), "{nested:?}: {v:?}");
+        assert_eq!(eval(&plain).decision, Decision::Deny, "{plain:?}");
+    }
+    // Outside the nested program the value is the old one.
+    assert_eq!(
+        eval(&cat(&["f=/; echo $({ :; } {f}>/dev/null; ls); ", &rf])).decision,
+        Decision::Deny
+    );
 }
 
 /// loom-guard#59: the named fd is never stdin. A document or string on it
