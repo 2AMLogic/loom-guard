@@ -61,6 +61,19 @@ its GitHub Release notes, so a tag cannot be released without one.
   command after the pipeline (`a | b && c` is a list) keep the producer they
   read. No rule id, mode or tier change; the rule stays in log mode.
   27 corpus rows.
+- A download piped into a shell through a shell function (`f() { bash; };
+  curl … | f`, `f() { bash; }; curl … | { f; }`) no longer escapes the
+  pipe-to-shell rule
+  ([#81](https://github.com/2AMLogic/loom-guard/issues/81)). Bash runs a
+  function called as a pipeline stage in the caller's shell, with the pipe on
+  the call's stdin, so the shell in its body reads what was piped in. The walk
+  set `piped_from` on the call but handed the body `None`, so the rule did not
+  fire where it does for `curl … | bash` and, since #76, for
+  `curl … | { bash; }`. The call's producer now reaches every command in the
+  body, as it does through a compound stage, and through a function the body
+  calls. A later stage of a pipeline inside the body keeps the producer it
+  reads, and a call that is not a later pipeline stage has none. No rule id,
+  mode or tier change; the rule stays in log mode. 22 corpus rows.
 - A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
   leaves its body unjudged
   ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
