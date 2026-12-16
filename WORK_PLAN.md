@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T02:19:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T05:20:31Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -43,19 +43,21 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#60**: Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged
-- **#63**: A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body
 - **#69**: A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged
-- **#73**: An if, case, for or &&/|| chain as a pipeline stage drops the piped stdin, so its body is never judged
-- **#76**: curl-pipe-shell does not fire through a compound pipeline stage, even a plain brace group
+- **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed
+- **#80**: A shell inside an inline program (bash -c or eval) is walked without the command's stdin
+- **#81**: A producer piped into a shell function does not reach the shell in its body
+- **#83**: Nothing fails when tests/corpus/REPORT.md goes stale, so its agreement and gap counts drift silently
+- **#84**: Nothing fails when the committed corpus REPORT.md drifts from the corpus
+- **#85**: A remote program in ssh host '...' is walked without the command's stdin
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#66**: fix: judge the body of a named-fd heredoc duped onto stdin
-- **#71**: fix: carry a here-string's fd and judge a here-document on any fd *(held)*
-- **#74**: fix: keep a pipeline's stdin through a redirected group or subshell
+- **#86**: fix: fire the pipe-to-shell rule through a shell function
+- **#87**: fix: walk an inline program with the stdin of its command
 
 ## Approved (Awaiting Merge)
 
@@ -68,11 +70,14 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 Issues carrying `loom:curated`.
 
 - **#60**: Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged *(curated)*
-- **#63**: A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged *(curated)*
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body *(curated)*
 - **#69**: A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged *(curated)*
-- **#73**: An if, case, for or &&/|| chain as a pipeline stage drops the piped stdin, so its body is never judged *(curated)*
-- **#76**: curl-pipe-shell does not fire through a compound pipeline stage, even a plain brace group *(curated)*
+- **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed *(curated)*
+- **#80**: A shell inside an inline program (bash -c or eval) is walked without the command's stdin *(curated)*
+- **#81**: A producer piped into a shell function does not reach the shell in its body *(curated)*
+- **#83**: Nothing fails when tests/corpus/REPORT.md goes stale, so its agreement and gap counts drift silently *(curated)*
+- **#84**: Nothing fails when the committed corpus REPORT.md drifts from the corpus *(curated)*
+- **#85**: A remote program in ssh host '...' is walked without the command's stdin *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -90,11 +95,11 @@ _None._
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 6 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 3 |
+| In Progress (`loom:building`) | 9 |
+| Held, no other bucket | 0 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 6 |
+| Curated | 9 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
