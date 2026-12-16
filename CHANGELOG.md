@@ -26,7 +26,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   are expanded, and the walk forgets its old value then. To make up for the
   leftover words, `writer_operands` had been dropping every `{alnum}`
   operand, which hid literal files such as `touch {foo}` (and `{1}`, which
-  is never a named fd); that filter is gone. 40 corpus rows.
+  is never a named fd); that filter is gone. After a leading named fd,
+  assignment-shaped words remain operands once the command name appears.
+  42 corpus rows.
 - A non-ASCII `\u`/`\U` escape in an ANSI-C (`$'…'`) here-document delimiter no
   longer hides commands in a non-UTF-8 locale or silently picks a single
   terminator ([#34](https://github.com/2AMLogic/loom-guard/issues/34)). Bash

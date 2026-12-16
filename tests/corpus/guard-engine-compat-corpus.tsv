@@ -4432,3 +4432,5 @@ deny	write-confinement	sed -i 's/a/b/' README.md {foo}		main-checkout			loom-gua
 deny	write-confinement	cp /tmp/a {1}		main-checkout			loom-guard#57	`{1}` is a file name too	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 allow	write-confinement	touch /tmp/{foo}		main-checkout			loom-guard#57	control: outside the checkout	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 allow	write-confinement	cp /tmp/a /tmp/{foo}		main-checkout			loom-guard#57	control: the destination is outside the checkout	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	catastrophic	{f}>/dev/null d{{}}d count=0 conv=nocreat,notrunc of=/dev/mapper/loom-test		worktree			loom-guard#57	the output operand reaches the disk-device rule
+deny	write-confinement	{f}>/dev/null touch a=b		main-checkout			loom-guard#57	an assignment-shaped filename is a write operand	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

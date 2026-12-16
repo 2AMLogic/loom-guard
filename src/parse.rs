@@ -328,9 +328,8 @@ fn compound(cc: &CC, src: &str) -> Node {
 
 fn simple(s: &ast::SimpleCommand, src: &str) -> Node {
     let mut out = Simple::default();
-    let mut before_name = true;
     for it in s.prefix.iter().flat_map(|p| p.0.iter()) {
-        item(it, &mut out, before_name, src);
+        item(it, &mut out, src);
     }
     let suffix: &[Item] = s.suffix.as_ref().map_or(&[], |s| s.0.as_slice());
     let mut rest = suffix;
@@ -346,10 +345,7 @@ fn simple(s: &ast::SimpleCommand, src: &str) -> Node {
                 out.redirects.push(r);
                 rest = &rest[1..];
             }
-            None => {
-                out.words.push(mk_word(&w.value));
-                before_name = false;
-            }
+            None => out.words.push(mk_word(&w.value)),
         }
     }
     let mut i = 0;
@@ -363,18 +359,18 @@ fn simple(s: &ast::SimpleCommand, src: &str) -> Node {
                 out.redirects.push(r);
                 i += 1;
             }
-            None => item(it, &mut out, before_name, src),
+            None => item(it, &mut out, src),
         }
         i += 1;
     }
     Node::Simple(out)
 }
 
-fn item(it: &Item, out: &mut Simple, before_name: bool, src: &str) {
+fn item(it: &Item, out: &mut Simple, src: &str) {
     match it {
         Item::Word(w) => out.words.push(mk_word(&w.value)),
         Item::AssignmentWord(a, w) => {
-            if before_name {
+            if out.words.is_empty() {
                 let element = matches!(a.name, ast::AssignmentName::ArrayElementName(..));
                 let value = match &a.value {
                     ast::AssignmentValue::Scalar(v) if !element => Some(mk_word(&v.value)),
@@ -386,7 +382,7 @@ fn item(it: &Item, out: &mut Simple, before_name: bool, src: &str) {
                     append: a.append,
                 });
             } else {
-                // `export X=1`, `local X=$(…)`: an argument to a builtin.
+                // Once the command word is present, keep the original operand.
                 out.words.push(mk_word(&w.value));
             }
         }
@@ -409,20 +405,20 @@ fn is_fd_word(s: &str) -> bool {
 /// `{f}>out`: the redirection `io` with the variable its fd goes to, when
 /// `w` is bash's `{var}` word for it. `None` when `w` is an ordinary word.
 fn named_fd(w: &ast::Word, io: &R, src: &str) -> Option<Redirect> {
-    if !matches!(io, R::File(None, ..) | R::HereDocument(None, ..) | R::HereString(None, _)) {
+    if !matches!(io, R::File(None, ..) | R::HereDocument(None, ..) | R::HereString(None, _))
+        || !abuts(w, src)
+    {
         return None;
     }
-    let var = fd_var(w)?;
-    abuts(w, src).then(|| Redirect::NamedFd {
-        var,
+    Some(Redirect::NamedFd {
+        var: fd_var(w)?,
         inner: Box::new(redirect(io, src)),
     })
 }
 
 /// The `{var}` of a named-fd redirection: `{name}` or `{name[subscript]}`,
-/// with the braces, the name and the brackets unquoted. Bash 5.2 reads every
-/// other brace word as an ordinary word: `{1}`, `{f""}`, `{'f'}`, `{f[]}` and
-/// `{a,b}` included.
+/// with the braces, the name and the brackets unquoted. Bash also accepts
+/// nested array subscripts, which this recognizer does not yet handle.
 fn fd_var(w: &ast::Word) -> Option<FdVar> {
     let raw = w.value.as_str();
     let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
@@ -789,10 +785,10 @@ mod tests {
         assert_eq!(w, ["git", "checkout", "main"]);
         assert_eq!(a, ["VAR"]);
         assert_eq!(r, ["{f}NoneWrite/dev/null"]);
-        let (w, a, r) = shape("A=1 {f}>out X=2 cmd arg");
-        assert_eq!(w, ["cmd", "arg"]);
+        let (w, a, r) = shape("A=1 {f}>out X=2 cmd arg Y=3 {g}>log Z=4");
+        assert_eq!(w, ["cmd", "arg", "Y=3", "Z=4"]);
         assert_eq!(a, ["A", "X"]);
-        assert_eq!(r, ["{f}NoneWriteout"]);
+        assert_eq!(r, ["{f}NoneWriteout", "{g}NoneWritelog"]);
         // Behind a launcher, and among the arguments.
         let (w, _, r) = shape("timeout {f}>/dev/null 5 git checkout main");
         assert_eq!(w, ["timeout", "5", "git", "checkout", "main"]);

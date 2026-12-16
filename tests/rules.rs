@@ -1804,6 +1804,18 @@ fn named_fd_redirects_do_not_shift_the_command() {
     // An assignment that follows the redirection is still a prefix.
     confined(&format!("{{f}}>/dev/null VAR=1 {cp}"));
     confined(&format!("A=1 {{f[0]}}>/dev/null VAR=2 {cp}"));
+    // Assignment-shaped words after the command are operands.
+    let cmd = cat(&[
+        "{f}>/dev/null dd count=0 conv=nocreat,notrunc of=",
+        "/dev/mapper/loom-test",
+    ]);
+    let v = eval(&cmd);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:disk-wipe"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    let v = eval_in("{f}>/dev/null touch a=b", REPO);
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
     // A command-keyed rule sees the real command: a branch switch in the
     // primary checkout. (The default branch itself is no mutation.)
     for cmd in [
