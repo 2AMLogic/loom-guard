@@ -1059,6 +1059,18 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.funcs.get(n).cloned());
+        // The command's own descriptor redirections are in effect for any
+        // function, `eval` or shell body it runs, shadowing the enclosing
+        // scope's bindings; restore those afterwards. (`exec` keeps them above.)
+        let mut shadowed: Vec<(i32, Option<Stdin>)> = Vec::new();
+        if !(inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command")) {
+            for fd in &r.moved_from_scope {
+                shadowed.push((*fd, sc.fds.insert(*fd, Stdin::Unknown)));
+            }
+            for (fd, input) in r.fds.iter().filter(|(fd, _)| **fd != 0) {
+                shadowed.push((*fd, sc.fds.insert(*fd, input.clone())));
+            }
+        }
         let failed_cd;
         let feed = if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
             // A redirect that cannot be opened stops the command, if the
@@ -1077,6 +1089,13 @@ impl Walker<'_> {
             failed_cd = self.failed_cd.take();
             feed
         };
+        // Undo in reverse so a descriptor shadowed twice returns to its original.
+        for (fd, previous) in shadowed.into_iter().rev() {
+            match previous {
+                Some(input) => sc.fds.insert(fd, input),
+                None => sc.fds.remove(&fd),
+            };
+        }
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
             for w in &inv.writes {
@@ -2672,6 +2691,30 @@ mod tests {
         assert_eq!(
             inputs,
             ["inner", "middle", "outer", "saved"].map(|s| Some(Stdin::Text(s.into())))
+        );
+    }
+
+    #[test]
+    fn a_command_passes_its_own_descriptors_to_nested_evaluation() {
+        let cats = |cmd: &str| -> Vec<Option<Stdin>> {
+            run(cmd, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("cat"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let marker = vec![Some(Stdin::Text("marker".into()))];
+        // Inherited from the group, in a shell payload and in a function.
+        assert_eq!(cats("{ bash -c 'cat <&3'; } 3<<<marker"), marker);
+        assert_eq!(cats("f() { cat <&3; }; { f; } 3<<<marker"), marker);
+        // Replaced on the command itself: the group's text is not read.
+        assert_eq!(cats("{ bash -c 'cat <&3' 3</dev/null; } 3<<<marker"), [Some(Stdin::Unknown)]);
+        assert_eq!(cats("f() { cat <&3; }; { f 3</dev/null; } 3<<<marker"), [Some(Stdin::Unknown)]);
+        // The group's binding is back once the command is done.
+        assert_eq!(
+            cats("{ bash -c 'cat <&3' 3</dev/null; cat <&3; } 3<<<marker"),
+            [Some(Stdin::Unknown), Some(Stdin::Text("marker".into()))]
         );
     }
 

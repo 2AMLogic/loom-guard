@@ -4548,3 +4548,6 @@ allow	catastrophic	if :; then bash; fi 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	
 deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } 2>/dev/null					loom-guard#67	the brace group retains pipe input when stderr is redirected
 deny	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash; done 2>/dev/null					loom-guard#67	the for loop also retains pipe input when stderr is redirected
 any	core	bash < <(echo 'printf marker')					loom-guard#67	input from a process substitution is unresolved with shell-stdin
+deny	catastrophic	{ bash -c 'bash <&3'; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a nested shell inherits the group's descriptor
+allow	catastrophic	{ bash -c 'bash <&3' 3</dev/null; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a descriptor replaced on the command is what the nested shell reads
+allow	catastrophic	f() { bash <&3; }; { f 3</dev/null; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a descriptor replaced on a function call is what its body reads
