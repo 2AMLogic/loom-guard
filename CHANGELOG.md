@@ -9,6 +9,38 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
+  is a pipeline stage is fed what was piped in
+  ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and
+  so does every command inside it: `echo '…' | if true; then bash; fi` runs
+  what was piped in, as `echo '…' | { true; bash; }` does. The walk handed
+  such a stage its feed, but an `&&`/`||` chain, an `if`/`case` arm or loop
+  body and a `for` loop did not pass it on: the shell read nothing, and the
+  verdict was a confident allow with the body unjudged, the catastrophic
+  tier included; a feed the guard cannot read was not even recorded as
+  `shell-stdin`. The feed now reaches every command in the stage, as it
+  already did through a brace group, a subshell and a background job, and a
+  here-document on such a compound command (`if …; fi <<'EOF'`) feeds its
+  body the same way. A redirection naming stdin inside the branch replaces
+  the pipe for the command and its nested execution. Later commands in the
+  branch still see the enclosing stdin. No rule id, mode or tier change.
+  20 corpus rows.
+- A download piped into a shell through a compound pipeline stage
+  (`curl … | { bash; }`, `curl … | ( bash )`, `curl … | if true; then bash;
+  fi`) no longer escapes the pipe-to-shell rule
+  ([#76](https://github.com/2AMLogic/loom-guard/issues/76)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and so
+  does every command inside it. The walk gave such a stage its feed but not the
+  name of the stage before it: `piped_from` was set on a simple stage only, so
+  the group form recorded `shell-stdin` without the rule the direct form
+  carries (`would=deny`), and the `if` form recorded nothing at all. The name
+  now travels with the feed through a group, a subshell, a background job, a
+  chain, an `if`, a `case` arm, a loop and the stage's own redirects. A later
+  stage of a pipeline inside the group, an output process substitution and a
+  command after the pipeline (`a | b && c` is a list) keep the producer they
+  read. No rule id, mode or tier change; the rule stays in log mode.
+  27 corpus rows.
 - A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
   leaves its body unjudged
   ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
