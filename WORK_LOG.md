@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-16
 
+- **PR #90**: fix: check out tests/corpus/REPORT.md with LF line endings
+- **Issue #83** (closed): Nothing fails when tests/corpus/REPORT.md goes stale, so its agreement and gap counts drift silently
 - **PR #87**: fix: walk an inline program with the stdin of its command
 - **Issue #80** (closed): A shell inside an inline program (bash -c or eval) is walked without the command's stdin
 - **PR #89**: test: fail when the committed corpus REPORT.md is stale
