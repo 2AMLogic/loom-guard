@@ -23,8 +23,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   later dup onto stdin. A dup that comes first, names an unrelated variable
   or never reaches stdin leaves the body unread. The same holds when a later
   redirect replaces the input, the variable is readonly, or the dup reads a
-  different array element from the one assigned.
-  20 corpus rows.
+  different array element from the one assigned. A later redirect of fd 0
+  (`<&$g` from an empty file, `0<>file`, `<&3`, `<&-`, `< <(cmd)`) drops the
+  body even when what it reads is unknown; a redirect of another fd keeps it.
+  28 corpus rows.
 - A `{var}>file` redirection (bash's named file descriptor) no longer shifts
   the command or feeds a shell's stdin
   ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+

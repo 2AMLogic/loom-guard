@@ -786,11 +786,22 @@ impl Walker<'_> {
                 red => (false, None, red),
             };
             let mut input = None;
+            // Whether this redirect replaces the command's stdin, whatever it
+            // reads: an earlier body no longer reaches it.
+            let mut hits_stdin = false;
+            let is_stdin = |fd: &Option<i32>| fd.is_none() || *fd == Some(0);
             match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc);
                     let a = self.resolve(target, sc);
                     let path = self.abs(&a, sc);
+                    hits_stdin = !named
+                        && match op {
+                            RedirectOp::Read | RedirectOp::ReadWrite | RedirectOp::Dup => {
+                                is_stdin(fd)
+                            }
+                            RedirectOp::Write | RedirectOp::Append => *fd == Some(0),
+                        };
                     match op {
                         RedirectOp::Write | RedirectOp::Append | RedirectOp::ReadWrite => {
                             match &path {
@@ -834,7 +845,7 @@ impl Walker<'_> {
                         _ => {}
                     }
                 }
-                Redirect::FdDup => {}
+                Redirect::FdDup { fd } => hits_stdin = !named && *fd == 0,
                 Redirect::HereDoc {
                     fd,
                     body,
@@ -868,7 +879,8 @@ impl Walker<'_> {
                         });
                     }
                 }
-                Redirect::ProcSub { node, output } => {
+                Redirect::ProcSub { fd, node, output } => {
+                    hits_stdin = !named && (*fd == Some(0) || (fd.is_none() && !*output));
                     if *output {
                         r.out_procsubs.push((**node).clone());
                     } else {
@@ -885,8 +897,12 @@ impl Walker<'_> {
                 if let Some(input) = input {
                     r.fd_text.push((var.name.clone(), input));
                 }
-            } else if !named && input.is_some() {
-                r.stdin = input;
+            } else if !named {
+                if input.is_some() {
+                    r.stdin = input;
+                } else if hits_stdin {
+                    r.stdin = Some(Stdin::Unknown);
+                }
             }
         }
         r
@@ -2430,6 +2446,17 @@ mod tests {
         not_fed("{f}<<'EOF' {f}>/dev/null bash <&$f\nrm -rf a\nEOF\n");
         not_fed("{f}<<'EOF' {g}<&$f {g}</dev/null bash <&$g\nrm -rf a\nEOF\n");
         not_fed("{f}<<'EOF' bash <&$f </dev/null\nrm -rf a\nEOF\n");
+        // Any later redirect that replaces fd 0 drops the body, even when what
+        // it reads is unknown or the fd is closed.
+        not_fed("{f}<<'EOF' {g}</dev/null bash <&$f <&$g\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f 0<>/dev/null\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f <&3\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f <&-\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f < <(:)\nrm -rf a\nEOF\n");
+        // A redirect of only another fd leaves stdin fed.
+        fed("{f}<<'EOF' {g}</dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' bash <&$f 3</dev/null\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' bash <&$f 2>&1\nrm -rf a\nEOF\n", "rm -rf a\n");
         // An element `$f` does not read, or a variable bash cannot assign.
         not_fed("{f[1]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
         not_fed("readonly f=5; {f}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
