@@ -27,6 +27,22 @@ its GitHub Release notes, so a tag cannot be released without one.
   (`<&$g` from an empty file, `0<>file`, `<&3`, `<&-`, `< <(cmd)`) drops the
   body even when what it reads is unknown; a redirect of another fd keeps it.
   28 corpus rows.
+- A `{var}>file` redirection after a compound command no longer makes the
+  whole line a syntax error
+  ([#59](https://github.com/2AMLogic/loom-guard/issues/59)). `brush-parser`
+  0.5.0 takes only a number before a redirection operator, so `{ :; }
+  {fd}>out`, the common `while read -r line; do …; done {fd}<file`, and
+  every other compound command followed by `{var}>…` failed to parse
+  (`parse=failed`), and nothing on the line was judged, the catastrophic
+  tier included. Bash reads `{var}` as a redirection's prefix wherever a
+  redirection may stand. After a parse error the guard now parses the line
+  once more with every such word blanked (same length, so every offset
+  holds) and gives each redirection its variable back: its target is still
+  a write, it is never stdin, and bash overwrites the variable with the fd
+  number before the compound command runs, in the shell that runs it (a
+  subshell's named fd does not reach past it). A line bash rejects itself
+  (`{f}> {g}>out`, where `{g}>` is a redirection and not a filename) keeps
+  the parse error. 39 corpus rows.
 - A `{var}>file` redirection (bash's named file descriptor) no longer shifts
   the command or feeds a shell's stdin
   ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+

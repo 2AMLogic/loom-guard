@@ -2474,45 +2474,51 @@ mod tests {
         assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
         let w = run("f=/tmp/a; {f[$(printf 0)]}>/s/o cmd; rm -rf \"$f\"", "/s");
         assert_eq!(names(&w), ["printf 0", "cmd", "rm -rf ?"]);
-        // For a group too. (Built directly: brush rejects a `{f}>out` word
-        // after a compound command, so `parse_program` cannot produce it.)
-        let word = |raw: &str| Word {
-            raw: raw.to_owned(),
-            parts: parse::parse_word(raw),
-        };
-        let group = Node::Redirected(
-            Box::new(Node::Simple(Simple {
-                words: vec![word("cmd")],
-                ..Simple::default()
-            })),
-            vec![Redirect::NamedFd {
-                var: parse::FdVar {
-                    name: "f".to_owned(),
-                    subscript: None,
-                },
-                inner: Box::new(Redirect::File {
-                    fd: None,
-                    op: RedirectOp::Write,
-                    target: word("/s/o"),
-                }),
-            }],
-        );
-        let Node::Seq(v) = parse::parse_program("f=/tmp/a; rm -rf \"$f\"").unwrap() else {
-            panic!()
-        };
-        let [Node::Seq(v)] = v.as_slice() else {
-            panic!()
-        };
-        let mut v = v.clone();
-        v.insert(1, group);
-        let w =
-            walk(&Node::Seq(v), Some("/s"), Some("/home/u"), &|_| true, &|_| true, &|p: &str| {
-                p.to_owned()
-            });
-        assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        // For a group too, see
+        // `a_named_fd_after_a_compound_command_belongs_to_the_shell_that_runs_it`.
         // A redirection on its own opens and closes the fd: nothing is assigned.
         let w = run("f=/tmp/a; {f}>/s/o; rm -rf \"$f\"", "/s");
         assert_eq!(names(&w).last().map(String::as_str), Some("rm -rf /tmp/a"));
+    }
+
+    /// loom-guard#59: `{var}>out` after a compound command (brush-parser cannot
+    /// read it; the parser adapter blanks the word and gives the redirection its
+    /// variable back). Bash does the redirection before the compound command
+    /// runs, in the shell that runs it.
+    #[test]
+    fn a_named_fd_after_a_compound_command_belongs_to_the_shell_that_runs_it() {
+        // Inside the group, `$f` is already the fd number.
+        let w = run("f=/tmp/a; { rm -rf \"$f\"; } {f}>/s/o", "/s");
+        assert_eq!(names(&w), ["rm -rf ?"]);
+        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        // After it.
+        let w = run("f=/tmp/a; { :; } {f}>/s/o; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), [":", "rm -rf ?"]);
+        // A subshell does the redirection in its own shell: outside it, before
+        // and after, the value is the old one.
+        let w = run("f=/tmp/a; ( rm -rf \"$f\"; ) {f}>/s/o; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["rm -rf ?", "rm -rf /tmp/a"]);
+        // The subscript's substitution runs first, once.
+        let w = run("{ :; } {arr[$(printf 0)]}>/s/o; echo after", "/s");
+        assert_eq!(names(&w), ["printf 0", ":", "echo after"]);
+    }
+
+    /// loom-guard#59: the named fd is never stdin, and an unquoted document on
+    /// it is expanded all the same.
+    #[test]
+    fn a_named_fd_after_a_compound_command_is_not_stdin() {
+        for src in [
+            "{ cat; } {f}<<'EOF'\nrm -rf a\nEOF\n",
+            "{ cat; } {f}<<<'rm -rf a'",
+            "{ cat; } {f}</s/f",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["cat"], "{src:?}");
+            assert!(w.invocations[0].stdin.is_none(), "{src:?}");
+        }
+        let w = run("{ cat; } <<'EOF'\nrm -rf a\nEOF\n", "/s");
+        assert!(w.invocations[0].stdin.is_some());
+        let w = run("{ cat; } {f}<<EOF\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", "cat"]);
     }
 }
