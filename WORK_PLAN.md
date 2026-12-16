@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T07:34:31Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T21:11:28Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -53,7 +53,7 @@ Issues currently being built (`loom:building`).
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#94**: fix: fire the pipe-to-shell rule through an ssh remote program *(held)*
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -89,8 +89,8 @@ _None._
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 5 |
-| Held, no other bucket | 0 |
-| PRs awaiting review | 1 |
+| Held, no other bucket | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 5 |
 | Architect / Hermit proposals | 0 |
