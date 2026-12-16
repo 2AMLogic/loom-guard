@@ -1307,12 +1307,6 @@ impl Walker<'_> {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
         }
-        // `exec 3<<EOF` with no command to run: its redirections stay open
-        // in this shell, so a later `bash <&3` reads the document. (Behind
-        // `builtin`, bash restores the descriptors afterwards.)
-        if inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
-            sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
-        }
         let name = inv.name().map(str::to_owned);
         let func = inv
             .argv
@@ -1320,6 +1314,14 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.funcs.get(n).cloned());
+        // `exec 3<<EOF` with no command to run: its redirections stay open
+        // in this shell, so a later `bash <&3` reads the document. (Behind
+        // `builtin`, bash restores the descriptors afterwards.) A function
+        // named `exec` is not the builtin: its call's redirections last for
+        // the call only.
+        if func.is_none() && inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
+            sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
+        }
         let is_function = func.is_some();
         let run = |sc: &mut Scope| {
             if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
@@ -3585,5 +3587,30 @@ mod tests {
         assert_eq!(inputs(&w, "cat"), [text("touch inner")]);
         let w = run("f() { cat; }; f <<< 'touch feed'", "/s");
         assert_eq!(inputs(&w, "cat"), [text("touch feed")]);
+    }
+
+    /// A function named `exec` is not the builtin: the redirect on its call
+    /// is the call's own, and the caller's fd 0 is back after it.
+    #[test]
+    fn a_function_named_exec_does_not_keep_the_redirects_of_its_call() {
+        let inputs = |w: &Walk| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        // No tracked fd 0 before the call.
+        let w = run("exec() { bash; }; exec <<<'touch feed'; bash", "/s");
+        assert_eq!(inputs(&w), [text("touch feed"), None]);
+        // The caller's own fd 0 is tracked before the call.
+        let w = run("exec <<<'touch caller'; exec() { bash; }; exec <<<'touch feed'; bash", "/s");
+        assert_eq!(inputs(&w), [text("touch feed"), text("touch caller")]);
+        // The bare builtin keeps its redirect, also through `command`.
+        for call in ["exec <<<'touch feed'", "command exec <<<'touch feed'"] {
+            let w = run(&format!("{call}; bash"), "/s");
+            assert_eq!(inputs(&w), [text("touch feed")], "{call}");
+        }
     }
 }
