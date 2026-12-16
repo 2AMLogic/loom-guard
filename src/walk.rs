@@ -827,18 +827,15 @@ impl Walker<'_> {
                     expand,
                     body_parts,
                 } => {
-                    // On a named fd it is not stdin: only what its body
-                    // runs is seen.
-                    if named {
+                    // Not stdin on a named fd, or any fd but 0: only what its
+                    // body runs is seen.
+                    if named || fd.is_some_and(|n| n != 0) {
                         if *expand {
                             match body_parts {
                                 Some(parts) => self.parts_subs(parts, sc),
                                 None => self.out.note("nested-parse-error"),
                             }
                         }
-                        continue;
-                    }
-                    if fd.is_some() && *fd != Some(0) {
                         continue;
                     }
                     if *expand {
@@ -856,9 +853,9 @@ impl Walker<'_> {
                         r.stdin = Some(Stdin::Text(body.clone()));
                     }
                 }
-                Redirect::HereString(w) => {
+                Redirect::HereString { fd, word: w } => {
                     self.word_subs(w, sc);
-                    if !named {
+                    if !named && !fd.is_some_and(|n| n != 0) {
                         let a = self.resolve(w, sc);
                         r.stdin = Some(match a.text {
                             Some(t) => Stdin::Text(t),
@@ -2358,6 +2355,33 @@ mod tests {
         let w = run("{f}</s/f cat", "/s");
         assert_eq!(names(&w), ["cat"]);
         assert!(w.invocations[0].stdin.is_none());
+    }
+
+    #[test]
+    fn a_numbered_fd_is_not_stdin() {
+        let w = run("{ bash; } 10<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        assert!(w.invocations[0].stdin.is_none());
+        let w = run("bash 3<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        assert!(w.invocations[0].stdin.is_none());
+        let w = run("{ bash; } 3<<<\"$(rm -rf b)\"", "/s");
+        assert_eq!(names(&w), ["rm -rf b", "bash"]);
+        assert!(w.invocations[1].stdin.is_none());
+        let w = run("{ bash; } <<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("{ bash; } 0<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("{ :; } 3<<EOF\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", ":"]);
+        let w = run("cat 3<<EOF\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", "cat"]);
+        assert!(w.invocations[1].stdin.is_none());
+        let w = run("cat 3<<'EOF'\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["cat"]);
+        assert!(w.invocations[0].stdin.is_none());
+        let w = run("bash 0<<EOF\nrm -rf d\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf d", "bash"]);
     }
 
     #[test]

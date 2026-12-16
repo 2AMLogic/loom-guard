@@ -9,6 +9,23 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A here-string on a numbered fd (`10<<<word`) no longer feeds the command's
+  stdin, and a here-document on one (`3<<EOF`) no longer hides the
+  substitutions in its body
+  ([#67](https://github.com/2AMLogic/loom-guard/issues/67)). Bash writes
+  both to the fd named, which is stdin only when no fd is given or it is
+  `0`, and expands the word, and the body of a document with an unquoted
+  delimiter, before writing it, wherever it goes. `brush-parser` 0.5.0
+  reports a here-string's fd, but the parser adapter dropped it, so the
+  walk took every here-string for stdin: `{ bash; } 10<<<'…'` was denied
+  as if bash read the word, a false block of the catastrophic tier, which
+  no configuration switches off. And the walk skipped a here-document on
+  fd 1 or above whole, so `cat 3<<EOF` with `$(…)` in its body was allowed
+  with `parse=understood` and the command in the substitution never judged.
+  `Redirect::HereString` carries its fd. On fd 1 or above, as on a `{var}`
+  fd, a here-string or here-document never sets stdin, and its
+  substitutions are still visited (a body that does not parse is still
+  recorded, and allowed). 16 corpus rows.
 - A `{var}>file` redirection (bash's named file descriptor) no longer shifts
   the command or feeds a shell's stdin
   ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+

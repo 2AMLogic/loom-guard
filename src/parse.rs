@@ -150,8 +150,8 @@ pub enum Redirect {
         expand: bool,
         body_parts: Option<Vec<Part>>,
     },
-    /// `<<< word`.
-    HereString(Word),
+    /// `N<<< word`: `fd` is the explicit left-hand fd, if any.
+    HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
     ProcSub { node: Box<Node>, output: bool },
@@ -528,7 +528,10 @@ fn redirect(io: &R, src: &str) -> Redirect {
             },
             target: mk_word(&w.value),
         },
-        R::HereString(_, w) => Redirect::HereString(mk_word(&w.value)),
+        R::HereString(fd, w) => Redirect::HereString {
+            fd: *fd,
+            word: mk_word(&w.value),
+        },
         R::HereDocument(fd, h) => {
             let body_parts = if h.requires_expansion {
                 word::parse_heredoc(&h.doc.value, &options())
@@ -743,7 +746,7 @@ mod tests {
             } => {
                 format!("{fd:?}<<{expand:?}{:?}", body.trim_end())
             }
-            Redirect::HereString(w) => format!("<<<{}", w.raw),
+            Redirect::HereString { fd, word: w } => format!("{fd:?}<<<{}", w.raw),
             Redirect::ProcSub { output, .. } => format!("procsub({output})"),
         }
     }
@@ -837,7 +840,7 @@ mod tests {
             ("{f}<>out cmd", "{f}NoneReadWriteout"),
             ("{f}>|out cmd", "{f}NoneWriteout"),
             ("{f}>&2 cmd", "{f}dup"),
-            ("{f}<<<word cmd", "{f}<<<word"),
+            ("{f}<<<word cmd", "{f}None<<<word"),
             ("{f}<<'EOF' cmd\nbody\nEOF\n", "{f}None<<false\"body\""),
             ("{f}> >(cat) cmd", "{f}procsub(true)"),
             ("{f}< <(cat) cmd", "{f}procsub(false)"),
@@ -847,6 +850,20 @@ mod tests {
             let (w, _, r) = shape(src);
             assert_eq!(w, ["cmd"], "{src:?}");
             assert_eq!(r, [want], "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_here_string_keeps_its_fd() {
+        for (src, want) in [
+            ("bash 10<<<word", &["Some(10)<<<word"][..]),
+            ("bash 0<<<word", &["Some(0)<<<word"][..]),
+            ("bash <<<word", &["None<<<word"][..]),
+            ("10<<<'a b' cmd arg", &["Some(10)<<<'a b'"][..]),
+            ("cmd 1<<<word 2<<<other", &["Some(1)<<<word", "Some(2)<<<other"][..]),
+        ] {
+            let (_, _, r) = shape(src);
+            assert_eq!(r, *want, "{src:?}");
         }
     }
 

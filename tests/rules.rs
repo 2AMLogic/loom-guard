@@ -1929,6 +1929,64 @@ fn a_named_fd_heredoc_does_not_feed_stdin() {
     assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
 }
 
+#[test]
+fn a_numbered_fd_does_not_feed_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    for cmd in [
+        format!("10<<<'{cp}' bash"),
+        format!("bash 1<<<'{cp}'"),
+        format!("bash 3<<<'{cp}'"),
+        format!("3<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("{{ bash; }} 3<<'EOF'\n{cp}\nEOF\n"),
+        format!("cat 3<<'EOF'\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        format!("<<<'{cp}' bash"),
+        format!("0<<<'{cp}' bash"),
+        format!("0<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("10<<<\"$({cp})\" bash"),
+        format!("{{ bash; }} 3<<EOF\n$({cp})\nEOF\n"),
+        format!("cat 3<<EOF\n$({cp})\nEOF\n"),
+        format!("cat 0<<EOF\n$({cp})\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+}
+
+#[test]
+fn a_numbered_fd_does_not_feed_stdin_the_root_remove() {
+    let root = cat(&["rm -r", "f /"]);
+    for cmd in [
+        format!("{{ bash; }} 10<<<'{root}'"),
+        format!("{{ bash; }} 1<<<'{root}'"),
+        format!("bash 3<<<'{root}'"),
+        format!("{{ bash; }} 3<<'EOF'\n{root}\nEOF\n"),
+        format!("cat 3<<'EOF'\n$({root})\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        format!("{{ bash; }} <<<'{root}'"),
+        format!("{{ bash; }} 0<<<'{root}'"),
+        format!("{{ bash; }} 3<<<\"$({root})\""),
+        format!("{{ :; }} 3<<EOF\n$({root})\nEOF\n"),
+        format!("cat 3<<EOF\n$({root})\nEOF\n"),
+        format!("bash <<EOF\n{root}\nEOF\n"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+}
+
 /// loom-guard#57: `{name}` with no redirection operator after it is a literal
 /// file name. `writer_operands` dropped every `{alnum}` argument to make up for
 /// the parser leaving `{fd}>file` in argv, which hid `touch {foo}` in the
