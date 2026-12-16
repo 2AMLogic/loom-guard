@@ -9,6 +9,22 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell in the remote program of `ssh host '…'` is walked with the stdin
+  of that command
+  ([#85](https://github.com/2AMLogic/loom-guard/issues/85)). ssh hands its
+  stdin to the remote command, so `cmd | ssh host 'bash'` and
+  `ssh host bash <<<'…'` run what was piped in or redirected, as `cmd | bash`
+  does. The walk ran the remote program on a scope that tracked no
+  descriptor: the shell read nothing, and what the command fed it went
+  unjudged, the catastrophic tier included, with the verdict saying
+  `parse=understood`. The input now reaches every command in the remote
+  program, including through an `if`, a `case` arm, a loop or a chain; a
+  redirect on stdin or a pipe inside the program still replaces it. `-n`,
+  and `-f` which implies it, read `/dev/null` instead, so nothing is
+  forwarded: neither to a remote command, nor to the login shell of
+  `ssh -n host <<'EOF'`, whose document the walk read as a program before.
+  `ssh host <<'EOF'` without `-n` stays a program read from stdin. No rule
+  id, mode or tier change. 27 corpus rows.
 - A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
   is a pipeline stage is fed what was piped in
   ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
@@ -239,19 +255,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   counted. Its parentheses do not nest either, unquoted or inside double
   quotes. A `#` right after `))` is part of the word, as in bash, not a
   comment.
-
-### Added
-
-- Test `corpus_agreement` fails when the committed `tests/corpus/REPORT.md`
-  differs from the report the run renders. The failure names the
-  regeneration command, `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`,
-  and the first line that differs
-  ([#83](https://github.com/2AMLogic/loom-guard/issues/83)). Nothing compared
-  the two, so a commit that added corpus rows without a regeneration left the
-  report stating an agreement rate and gap counts its own corpus no longer
-  had: `c54f0f9` added 6 rows, and the committed report still said 4,472
-  judged rows. The committed report now reads 4,185 of 4,500 judged rows
-  (93%), and the test keeps it that way.
+- `tests/corpus/REPORT.md` is checked out with LF line endings
+  (`.gitattributes`), so the byte-for-byte comparison in
+  `committed_report_matches_corpus` does not fail on a checkout that converts
+  line endings ([#83](https://github.com/2AMLogic/loom-guard/issues/83)).
 
 ## [0.1.1] - 2026-12-07
 

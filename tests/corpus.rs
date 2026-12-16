@@ -14,14 +14,12 @@
 //! The test does not require 100% agreement (the bash guard's verdicts are
 //! not the spec for log-mode rules). It fails on:
 //! - an **enforced** ask or deny where the row expects allow (a new false
-//!   block),
-//! - agreement falling below the floor below, and
-//! - a committed `tests/corpus/REPORT.md` that differs from the report the
-//!   run renders.
+//!   block), and
+//! - agreement falling below the floor below.
 //!
 //! `UPDATE_CORPUS_REPORT=1 cargo test --test corpus` rewrites
-//! `tests/corpus/REPORT.md`. After adding or changing corpus rows, commit the
-//! rewritten file.
+//! `tests/corpus/REPORT.md`. Without it, `committed_report_matches_corpus`
+//! fails while the committed report is not the one this tree generates.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -36,6 +34,10 @@ const HOME: &str = "/home/agent";
 /// Rows that must agree (decision, or `would` for a log-mode rule). Raise it
 /// as the guard improves; never lower it without saying why in the PR.
 const AGREEMENT_FLOOR_PERCENT: usize = 60;
+/// The committed report: what `corpus_agreement` rewrites under
+/// `UPDATE_CORPUS_REPORT`, and what `committed_report_matches_corpus` compares
+/// the rendered report against.
+const REPORT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
 
 fn plain() -> String {
     format!("{FIX}/plain")
@@ -388,40 +390,48 @@ fn run(row: &Row, command: String, probe: &Fixture) -> Verdict {
     evaluate_with(&req, &cfg, probe)
 }
 
+/// Every row run through the fixture and classified, with the agreed and the
+/// judged count: what [`render`] reports.
+fn evaluate<'a>(rows: &'a [Row], probe: &Fixture) -> (Vec<Outcome<'a>>, usize, usize) {
+    let outcomes = rows
+        .iter()
+        .map(|row| {
+            let cmd =
+                decode(&row.cmd_raw).unwrap_or_else(|| panic!("line {}: bad token", row.line));
+            let v = run(row, cmd, probe);
+            let class = classify(row, v.decision, v.would, v.parse);
+            Outcome {
+                row,
+                class,
+                got: v.decision,
+                rule: v.rule,
+                would: v.would,
+                parse: v.parse,
+                unresolved: v.unresolved,
+            }
+        })
+        .collect::<Vec<_>>();
+    let judged = outcomes
+        .iter()
+        .filter(|o| o.class != Class::ReportOnly)
+        .count();
+    let agree = outcomes
+        .iter()
+        .filter(|o| matches!(o.class, Class::Agree | Class::AgreeWould | Class::AgreeWouldFires))
+        .count();
+    (outcomes, agree, judged)
+}
+
 #[test]
 fn corpus_agreement() {
     let probe = Fixture::new();
     let rows = rows();
     assert!(!rows.is_empty(), "corpus is empty");
-    let mut outcomes = Vec::new();
-    for row in &rows {
-        let cmd = decode(&row.cmd_raw).unwrap_or_else(|| panic!("line {}: bad token", row.line));
-        let v = run(row, cmd, &probe);
-        let class = classify(row, v.decision, v.would, v.parse);
-        outcomes.push(Outcome {
-            row,
-            class,
-            got: v.decision,
-            rule: v.rule,
-            would: v.would,
-            parse: v.parse,
-            unresolved: v.unresolved,
-        });
-    }
+    let (outcomes, agree, judged) = evaluate(&rows, &probe);
 
-    let judged: Vec<&Outcome> = outcomes
-        .iter()
-        .filter(|o| o.class != Class::ReportOnly)
-        .collect();
-    let agree = judged
-        .iter()
-        .filter(|o| matches!(o.class, Class::Agree | Class::AgreeWould | Class::AgreeWouldFires))
-        .count();
-    let report = render(&outcomes, agree, judged.len());
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
-    let update = std::env::var_os("UPDATE_CORPUS_REPORT").is_some();
-    if update {
-        std::fs::write(path, &report).expect("write REPORT.md");
+    let report = render(&outcomes, agree, judged);
+    if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
+        std::fs::write(REPORT, &report).expect("write REPORT.md");
     }
     eprintln!("{}", report.lines().take(40).collect::<Vec<_>>().join("\n"));
 
@@ -436,75 +446,9 @@ fn corpus_agreement() {
         false_blocks.join("\n")
     );
     assert!(
-        agree * 100 >= judged.len() * AGREEMENT_FLOOR_PERCENT,
-        "agreement {agree}/{} fell below {AGREEMENT_FLOOR_PERCENT}%",
-        judged.len()
+        agree * 100 >= judged * AGREEMENT_FLOOR_PERCENT,
+        "agreement {agree}/{judged} fell below {AGREEMENT_FLOOR_PERCENT}%"
     );
-    if !update {
-        let committed = std::fs::read_to_string(path).expect("read REPORT.md");
-        if let Some(message) = stale_report(&committed, &report) {
-            panic!("{message}");
-        }
-    }
-}
-
-/// loom-guard#83: the failure for a committed `REPORT.md` that is not what
-/// this run renders, or `None` when the two are equal. A corpus change
-/// without a regeneration leaves the report stating an agreement rate and
-/// gap counts its own corpus no longer has.
-fn stale_report(committed: &str, rendered: &str) -> Option<String> {
-    if committed == rendered {
-        return None;
-    }
-    let (a, b): (Vec<&str>, Vec<&str>) = (committed.lines().collect(), rendered.lines().collect());
-    let n = a
-        .iter()
-        .zip(&b)
-        .position(|(x, y)| x != y)
-        .unwrap_or_else(|| a.len().min(b.len()));
-    let (why, lines) = match (a.get(n).copied(), b.get(n).copied()) {
-        (None, None) => (
-            "they differ only in the line ending after the last line".to_owned(),
-            String::new(),
-        ),
-        (x, y) => (
-            format!("first difference at line {}", n + 1),
-            format!(
-                "\n  committed: {}\n  rendered:  {}",
-                x.unwrap_or("<end of file>"),
-                y.unwrap_or("<end of file>"),
-            ),
-        ),
-    };
-    Some(format!(
-        "tests/corpus/REPORT.md does not match the report this run renders from the corpus \
-         ({why}). Regenerate it and commit the result:\n    UPDATE_CORPUS_REPORT=1 cargo \
-         test --test corpus{lines}"
-    ))
-}
-
-/// The check above catches what it should, and names the way out.
-#[test]
-fn stale_report_check_names_the_regeneration_command() {
-    let rendered = "# Corpus agreement report\n\n**Agreement: 4163 of 4478 judged rows (92%).**\n";
-    assert_eq!(stale_report(rendered, rendered), None);
-    for (committed, line) in [
-        (
-            "# Corpus agreement report\n\n**Agreement: 4157 of 4472 judged rows (92%).**\n",
-            3,
-        ),
-        ("# Corpus agreement report\n", 2),
-        (
-            "# Corpus agreement report\n\n**Agreement: 4163 of 4478 judged rows (92%).**\n\nmore\n",
-            4,
-        ),
-    ] {
-        let message = stale_report(committed, rendered).unwrap();
-        assert!(message.contains(&format!("(first difference at line {line})")), "{message}");
-        assert!(message.contains("UPDATE_CORPUS_REPORT=1 cargo test --test corpus"), "{message}");
-    }
-    let message = stale_report(rendered.trim_end_matches('\n'), rendered).unwrap();
-    assert!(message.contains("only in the line ending"), "{message}");
 }
 
 fn render(outcomes: &[Outcome], agree: usize, judged: usize) -> String {
@@ -651,6 +595,56 @@ fn cell(raw: &str) -> String {
         c = c.chars().take(107).collect::<String>() + "...";
     }
     c
+}
+
+/// loom-guard#84: `REPORT.md` is what a reviewer reads for "no class change
+/// for any existing row", so it has to be the report this tree generates. It
+/// is only ever written, under `UPDATE_CORPUS_REPORT`, so without this check
+/// a corpus change that skips the regeneration leaves every test green behind
+/// a stale report.
+#[test]
+fn committed_report_matches_corpus() {
+    if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
+        eprintln!("UPDATE_CORPUS_REPORT is set: rewriting the report, not comparing it");
+        return;
+    }
+    let probe = Fixture::new();
+    let rows = rows();
+    let (outcomes, agree, judged) = evaluate(&rows, &probe);
+    let generated = render(&outcomes, agree, judged);
+    let committed = std::fs::read_to_string(REPORT).expect("read committed REPORT.md");
+    assert!(
+        committed == generated,
+        "`tests/corpus/REPORT.md` is stale: it is not the report this tree generates. \
+         Regenerate it with `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.\n{}",
+        first_differences(&committed, &generated)
+    );
+}
+
+/// The first lines at which the committed and the generated report differ,
+/// for a failure message. Compared line for line: past an inserted or a
+/// dropped line the pairs are offset, so only the first few are shown.
+fn first_differences(committed: &str, generated: &str) -> String {
+    const LIMIT: usize = 5;
+    let mut s = String::from("first differing lines:\n");
+    let mut shown = 0;
+    for (n, (c, g)) in committed.lines().zip(generated.lines()).enumerate() {
+        if c == g {
+            continue;
+        }
+        let _ = writeln!(s, "  line {}:\n    committed: {c:?}\n    generated: {g:?}", n + 1);
+        shown += 1;
+        if shown == LIMIT {
+            break;
+        }
+    }
+    let (nc, ng) = (committed.lines().count(), generated.lines().count());
+    if nc != ng {
+        let _ = writeln!(s, "  committed has {nc} lines, generated has {ng}");
+    } else if shown == 0 {
+        let _ = writeln!(s, "  none: the difference is a trailing newline or a line ending");
+    }
+    s
 }
 
 /// The committed corpus files, read at run time so the check covers exactly
