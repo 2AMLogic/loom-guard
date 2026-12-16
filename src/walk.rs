@@ -151,24 +151,47 @@ impl Stdin {
     }
 }
 
-/// Stdin on the successful and failed exits of a short-circuit chain.
-/// The outer option represents reachability, the inner one a binding.
-struct ChainStdin {
-    success: Option<Option<Stdin>>,
-    failure: Option<Option<Stdin>>,
+/// Stdin and function definitions that can reach the next command.
+#[derive(Clone)]
+struct FlowState {
+    stdin: Option<Stdin>,
+    functions: FunctionDefs,
 }
 
-impl ChainStdin {
-    fn after(input: Option<Stdin>, success: Option<bool>) -> Self {
+impl FlowState {
+    fn from_scope(sc: &Scope) -> Self {
         Self {
-            success: (success != Some(false)).then(|| input.clone()),
-            failure: (success != Some(true)).then_some(input),
+            stdin: sc.stdin(),
+            functions: sc.functions.clone(),
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            stdin: Stdin::join([self.stdin, other.stdin]),
+            functions: FunctionDefs::join([&self.functions, &other.functions]),
+        }
+    }
+}
+
+/// State on the reachable successful and failed exits of a short-circuit chain.
+struct ChainExits {
+    success: Option<FlowState>,
+    failure: Option<FlowState>,
+}
+
+impl ChainExits {
+    fn after(state: FlowState, success: Option<bool>) -> Self {
+        Self {
+            success: (success != Some(false)).then(|| state.clone()),
+            failure: (success != Some(true)).then_some(state),
         }
     }
 
     fn record(&mut self, join: Join, next: Self) {
-        let combine = |a: Option<Option<Stdin>>, b: Option<Option<Stdin>>| {
-            (a.is_some() || b.is_some()).then(|| Stdin::join(a.into_iter().chain(b)))
+        let combine = |a: Option<FlowState>, b: Option<FlowState>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.join(b)),
+            (a, b) => a.or(b),
         };
         match join {
             Join::And => {
@@ -285,6 +308,44 @@ impl Walk {
     }
 }
 
+/// Possible bodies for each function and the names whose definition can be skipped.
+#[derive(Debug, Clone, Default)]
+struct FunctionDefs {
+    bodies: HashMap<String, Vec<Rc<Node>>>,
+    optional: HashSet<String>,
+}
+
+impl FunctionDefs {
+    /// A name is definite only when every incoming path defines it.
+    fn join<'a>(paths: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut paths = paths.into_iter();
+        let Some(first) = paths.next() else {
+            return Self::default();
+        };
+        let mut joined = first.clone();
+        for path in paths {
+            for name in joined.bodies.keys() {
+                if !path.bodies.contains_key(name) {
+                    joined.optional.insert(name.clone());
+                }
+            }
+            joined.optional.extend(path.optional.iter().cloned());
+            for (name, bodies) in &path.bodies {
+                if !joined.bodies.contains_key(name) {
+                    joined.optional.insert(name.clone());
+                }
+                let combined = joined.bodies.entry(name.clone()).or_default();
+                for body in bodies {
+                    if !combined.iter().any(|other| Rc::ptr_eq(other, body)) {
+                        combined.push(Rc::clone(body));
+                    }
+                }
+            }
+        }
+        joined
+    }
+}
+
 /// What the shell knows at a point in the program.
 #[derive(Debug, Clone, Default)]
 struct Scope {
@@ -298,13 +359,7 @@ struct Scope {
     vars: HashMap<String, String>,
     readonly: HashSet<String>,
     dirstack: Vec<Option<String>>,
-    /// Each function's possible bodies (more than one after a definition in
-    /// a branch that may not have run).
-    funcs: HashMap<String, Vec<Rc<Node>>>,
-    /// Functions in `funcs` whose definition may not have run (it sat in a
-    /// branch that may be skipped), so the command of that name may still be
-    /// the builtin or an external one.
-    maybe_funcs: HashSet<String>,
+    functions: FunctionDefs,
     /// Files this command wrote with known content (`cat > x.sh <<EOF`).
     files: HashMap<String, String>,
     /// After a chain whose `cd` has a missing target: `(entry, target)`. The
@@ -372,42 +427,18 @@ impl Scope {
         }
     }
 
-    /// Merge outcomes that between them cover every path (an `if` with both
-    /// arms, a `case` with a default): a function is definite when every
-    /// outcome has it, not only when it was there before.
-    fn merge_exhaustive(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
-        let mut keys: HashSet<String> = self.funcs.keys().cloned().collect();
-        for o in &outcomes {
-            keys.extend(o.funcs.keys().cloned());
-        }
-        let maybe: HashSet<String> = keys
-            .into_iter()
-            .filter(|k| {
-                outcomes
-                    .iter()
-                    .any(|o| !o.funcs.contains_key(k) || o.maybe_funcs.contains(k))
-            })
-            .collect();
-        self.merge(outcomes, stdin);
-        self.maybe_funcs = maybe;
+    /// Merge outcomes that can leave the entry scope unchanged.
+    fn merge(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
+        self.functions = FunctionDefs::join(
+            std::iter::once(&self.functions).chain(outcomes.iter().map(|o| &o.functions)),
+        );
+        self.merge_effects(outcomes, stdin);
     }
 
-    /// Keep the prior conservative treatment of other state. Stdin is joined
-    /// separately because callers know which paths can reach the next reader.
-    fn merge(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
-        let before: HashSet<String> = self.funcs.keys().cloned().collect();
+    /// Keep the conservative treatment of other state. Stdin and function
+    /// definitions are joined by the caller using the reachable exits.
+    fn merge_effects(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
         for o in outcomes {
-            for k in o.funcs.keys() {
-                if !before.contains(k) {
-                    self.maybe_funcs.insert(k.clone());
-                }
-            }
-            for k in &before {
-                if !o.funcs.contains_key(k) {
-                    self.maybe_funcs.insert(k.clone());
-                }
-            }
-            self.maybe_funcs.extend(o.maybe_funcs.iter().cloned());
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
                 // definite in another is unknown.
@@ -420,14 +451,6 @@ impl Scope {
             self.fds.retain(|k, v| *k == 0 || o.fds.get(k) == Some(v));
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
-            }
-            for (k, bodies) in o.funcs {
-                let mine = self.funcs.entry(k).or_default();
-                for b in bodies {
-                    if !mine.iter().any(|m| Rc::ptr_eq(m, &b)) {
-                        mine.push(b);
-                    }
-                }
             }
             for (k, f) in o.files {
                 self.files.entry(k).or_insert(f);
@@ -478,11 +501,12 @@ fn known_status(node: &Node, sc: &Scope) -> Option<bool> {
     match node {
         Node::Seq(nodes) if nodes.len() == 1 => known_status(&nodes[0], sc),
         Node::Negated(node) => known_status(node, sc).map(|success| !success),
+        Node::Function(..) => Some(true),
         Node::Simple(s)
             if s.assigns.is_empty() && s.redirects.is_empty() && s.procsubs.is_empty() =>
         {
             match s.words.as_slice() {
-                [word] if !sc.funcs.contains_key(&word.raw) => match word.raw.as_str() {
+                [word] if !sc.functions.bodies.contains_key(&word.raw) => match word.raw.as_str() {
                     ":" | "true" => Some(true),
                     "false" => Some(false),
                     _ => None,
@@ -631,33 +655,54 @@ impl Walker<'_> {
                 let first_status = known_status(first, sc);
                 let mut last = self.node(first, sc, from);
                 self.cd_chained = false;
-                let mut input = ChainStdin::after(sc.stdin(), first_status);
+                let first_status = if last.is_some() && !self.missing_cd {
+                    Some(false)
+                } else {
+                    first_status
+                };
+                let mut exits = ChainExits::after(FlowState::from_scope(sc), first_status);
                 let mut path = sc.clone();
                 let mut as_if = Self::as_if(&path, last.clone());
                 for (i, (join, c)) in rest.iter().enumerate() {
                     self.cd_chained = i + 1 < rest.len() && matches!(c, Node::Simple(_));
-                    if let Some(mut s) = as_if.take() {
-                        if *join == Join::And {
-                            // Joined by `&&` to a cd that cannot succeed, it
-                            // never runs: judged as if the cd had worked.
-                            self.node(c, &mut s, from);
-                            self.cd_chained = false;
-                            as_if = Some(s);
-                            continue;
-                        }
-                        // Joined by `||`, it runs: the chain has failed.
-                    }
                     let reachable = match join {
-                        Join::And => &input.success,
-                        Join::Or => &input.failure,
+                        Join::And => &exits.success,
+                        Join::Or => &exits.failure,
                     };
-                    if let Some(stdin) = reachable {
-                        path.set_stdin(stdin.clone());
+                    if let Some(mut speculative) = as_if.take().filter(|_| *join == Join::And) {
+                        // Still judge a command gated by a failed cd from the
+                        // target. If the target is missing it may be created,
+                        // in which case these definitions can reach later calls.
+                        if let Some(before) = reachable {
+                            speculative.functions = before.functions.clone();
+                        }
+                        let status = known_status(c, &speculative);
+                        self.node(c, &mut speculative, from);
+                        if let Some(before) = reachable {
+                            let state = FlowState {
+                                stdin: before.stdin.clone(),
+                                functions: speculative.functions.clone(),
+                            };
+                            exits.record(*join, ChainExits::after(state, status));
+                        }
+                        self.cd_chained = false;
+                        as_if = Some(speculative);
+                        continue;
+                    }
+                    if let Some(before) = reachable {
+                        path.set_stdin(before.stdin.clone());
+                        path.functions = before.functions.clone();
                     }
                     let status = known_status(c, &path);
                     last = self.node(c, &mut path, from);
                     if reachable.is_some() {
-                        input.record(*join, ChainStdin::after(path.stdin(), status));
+                        let status = if last.is_some() && !self.missing_cd {
+                            Some(false)
+                        } else {
+                            status
+                        };
+                        exits
+                            .record(*join, ChainExits::after(FlowState::from_scope(&path), status));
                     }
                     self.cd_chained = false;
                     as_if = Self::as_if(&path, last.clone());
@@ -676,56 +721,69 @@ impl Walker<'_> {
                             path.maybe_cwd = None;
                         }
                     }
-                    // A function the chain defines directly after the cd is
-                    // there to be called afterwards, if the cd did work.
-                    for (join, c) in rest {
-                        if let (Join::And, Node::Function(name, body)) = (join, c) {
-                            path.funcs
-                                .entry(name.clone())
-                                .or_default()
-                                .push(Rc::new((**body).clone()));
-                        }
-                    }
                 }
-                // The chain's own outcome stands (a later `cd` inside it may
-                // have cleared it): let `merge` see it as agreed.
+                // Keep the existing cwd analysis separately from the reachable
+                // exits used for stdin and function definitions.
                 sc.maybe_cwd = path.maybe_cwd.clone();
-                let stdin = Stdin::join(input.success.into_iter().chain(input.failure));
-                sc.merge(vec![path], stdin);
+                let flow = exits
+                    .success
+                    .into_iter()
+                    .chain(exits.failure)
+                    .reduce(FlowState::join)
+                    .expect("a chain has at least one reachable exit");
+                sc.functions = flow.functions;
+                sc.merge_effects(vec![path], flow.stdin);
                 last
             }
             Node::Cond { arms, may_skip } => {
                 let mut outcomes = Vec::new();
                 let mut inputs = Vec::new();
+                let mut definitions = Vec::new();
                 if *may_skip {
                     inputs.push(sc.stdin());
+                    definitions.push(sc.functions.clone());
                 }
                 let entry = sc.stdin();
                 // A falling arm's outgoing fd 0 reaches the next arm, which a
                 // matching pattern can also enter directly.
-                let mut carried = None;
+                let mut carried: Option<FlowState> = None;
+                let mut retesting = None;
                 for (i, (a, reachable, fall)) in arms.iter().enumerate() {
                     let mut inner = sc.clone();
-                    if let Some(prev) = carried.take() {
-                        inner.set_stdin(Stdin::join([entry.clone(), prev]));
+                    let inherited = carried.take();
+                    if let Some(prev) = &inherited {
+                        inner.set_stdin(Stdin::join([entry.clone(), prev.stdin.clone()]));
+                    }
+                    let can_run = *reachable || inherited.is_some();
+                    if can_run {
+                        inner.functions = FunctionDefs::join(
+                            reachable
+                                .then_some(&sc.functions)
+                                .into_iter()
+                                .chain(inherited.iter().map(|prev| &prev.functions))
+                                .chain(retesting.iter().filter(|_| *reachable)),
+                        );
                     }
                     self.node(a, &mut inner, from);
                     let falls = *fall != Fall::No && i + 1 < arms.len();
-                    if falls {
-                        carried = Some(inner.stdin());
+                    if can_run && falls {
+                        carried = Some(FlowState::from_scope(&inner));
+                        if *fall == Fall::Test {
+                            retesting = Some(FunctionDefs::join(
+                                retesting.iter().chain(std::iter::once(&inner.functions)),
+                            ));
+                        }
                     }
-                    // `;&` always continues into the next body, so its own
-                    // outgoing stdin is not where the case ends.
-                    if *reachable && !(falls && *fall == Fall::Always) {
+                    // An unconditional fall-through reaches the exit only
+                    // through a later arm.
+                    if can_run && !(falls && *fall == Fall::Always) {
                         inputs.push(inner.stdin());
+                        definitions.push(inner.functions.clone());
                     }
                     outcomes.push(inner);
                 }
-                if *may_skip {
-                    sc.merge(outcomes, Stdin::join(inputs));
-                } else {
-                    sc.merge_exhaustive(outcomes, Stdin::join(inputs));
-                }
+                sc.functions = FunctionDefs::join(&definitions);
+                sc.merge_effects(outcomes, Stdin::join(inputs));
                 None
             }
             Node::If {
@@ -746,18 +804,15 @@ impl Walker<'_> {
                     Some(false) => no.stdin(),
                     None => Stdin::join([yes.stdin(), no.stdin()]),
                 };
-                // A definition in an arm that cannot run is not there.
-                let taken = match status {
-                    Some(true) => Some(&yes),
-                    Some(false) => Some(&no),
-                    None => None,
+                sc.functions = match status {
+                    Some(true) => yes.functions.clone(),
+                    Some(false) => no.functions.clone(),
+                    None if otherwise.is_none() => {
+                        FunctionDefs::join([&no.functions, &yes.functions])
+                    }
+                    None => FunctionDefs::join([&yes.functions, &no.functions]),
                 };
-                let known = taken.map(|t| (t.funcs.clone(), t.maybe_funcs.clone()));
-                sc.merge_exhaustive(vec![yes, no], stdin);
-                if let Some((funcs, maybe)) = known {
-                    sc.funcs = funcs;
-                    sc.maybe_funcs = maybe;
-                }
+                sc.merge_effects(vec![yes, no], stdin);
                 None
             }
             Node::Loop {
@@ -842,9 +897,10 @@ impl Walker<'_> {
                 last
             }
             Node::Function(name, body) => {
-                sc.funcs
+                sc.functions
+                    .bodies
                     .insert(name.clone(), vec![Rc::new((**body).clone())]);
-                sc.maybe_funcs.remove(name);
+                sc.functions.optional.remove(name);
                 None
             }
             Node::Opaque {
@@ -1331,7 +1387,7 @@ impl Walker<'_> {
         } else {
             &mut *sc
         };
-        let r = self.redirects(&s.redirects, redirect_scope, piped.clone());
+        let mut r = self.redirects(&s.redirects, redirect_scope, piped.clone());
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
@@ -1350,8 +1406,8 @@ impl Walker<'_> {
         let local_stdin = r.fds.contains_key(&0) || piped.is_some();
         let mut inv = Invocation::new(argv, sc.cwd.clone());
         inv.assigns = assigns;
-        inv.writes = r.writes;
-        inv.stdin = r.stdin.or(piped).or_else(|| sc.fds.get(&0).cloned());
+        inv.writes = std::mem::take(&mut r.writes);
+        inv.stdin = r.stdin.take().or(piped).or_else(|| sc.fds.get(&0).cloned());
         inv.piped_from = from;
         let mut extra = Vec::new();
         // A function of that name runs before any launcher or builtin does,
@@ -1361,11 +1417,11 @@ impl Walker<'_> {
             .argv
             .first()
             .and_then(Arg::as_str)
-            .filter(|n| sc.funcs.contains_key(*n))
+            .filter(|n| sc.functions.bodies.contains_key(*n))
             .map(str::to_owned);
         let mut alternative: Option<(Invocation, Scope)> = None;
         if let Some(n) = &direct {
-            if sc.maybe_funcs.contains(n) {
+            if sc.functions.optional.contains(n) {
                 let mut alt = inv.clone();
                 self.peel(&mut alt, &mut extra);
                 self.out.invocations.push(alt.clone());
@@ -1384,71 +1440,23 @@ impl Walker<'_> {
             .first()
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
-            .and_then(|n| sc.funcs.get(n).cloned());
-        // `exec 3<<EOF` with no command to run: its redirections stay open
-        // in this shell, so a later `bash <&3` reads the document. (Behind
-        // `builtin`, bash restores the descriptors afterwards.) A function
-        // named `exec` is not the builtin: its call's redirections last for
-        // the call only.
-        // If the definition of such a function may not have run, the
-        // builtin may be what the call reaches: fd 0 and the others are then
-        // the redirect or what they were.
-        let may_be_builtin = func.is_none() || sc.maybe_funcs.contains("exec");
-        if may_be_builtin && inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
-            for (n, t) in &r.fds {
-                if func.is_none() {
-                    sc.fds.insert(*n, t.clone());
-                } else if let Some(j) = Stdin::join([sc.fds.get(n).cloned(), Some(t.clone())]) {
-                    sc.fds.insert(*n, j);
-                }
-            }
-        }
-        let is_function = func.is_some();
-        let run = |sc: &mut Scope| {
-            if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
-                // A redirect that cannot be opened stops the command, if the
-                // filesystem is as it looks now: the cwd is uncertain.
-                self.out.note("cd-target");
-                sc.cwd = None;
-                (None, None)
-            } else if let Some(bodies) = func {
-                (None, self.call(&bodies, sc))
-            } else {
-                let feed = self.semantics(&inv, sc);
-                // A `cd` that cannot enter its target reports it through the
-                // walker, as does `eval` or `source` for a payload ending in one.
-                (feed, self.failed_cd.take())
-            }
-        };
-        // A function's body runs with the stdin of its call: a pipe or a
-        // redirect on it, else the shell's fd 0. The first is the call's
-        // only, so the caller's fd 0 is back when it returns, tracked or
-        // not. Any other command shadows tracked stdin only when it
-        // replaces it. A peeled xargs has already taken stdin for its
-        // arguments.
-        let shadows_stdin = if is_function {
-            local_stdin
-        } else {
-            sc.fds.contains_key(&0) && (local_stdin || inv.via.contains(&"xargs"))
-        };
-        let (feed, failed_cd) = if shadows_stdin {
-            sc.with_stdin(inv.stdin.clone(), run)
-        } else {
-            run(sc)
-        };
-        // The other way the call can go, from the same entry scope: its
-        // effects and the function's are merged before the next command.
+            .and_then(|n| sc.functions.bodies.get(n).cloned());
+        let (feed, failed_cd) = self.invoke(&inv, sc, &r, local_stdin, func.as_deref());
+        // Apply both dispatch outcomes from the same starting scope, then
+        // join their descriptor bindings before walking the next command.
         if let Some((alt, mut alt_sc)) = alternative {
-            let alt_shadows =
-                alt_sc.fds.contains_key(&0) && (local_stdin || alt.via.contains(&"xargs"));
-            if alt_shadows {
-                alt_sc.with_stdin(alt.stdin.clone(), |a| self.semantics(&alt, a));
-            } else {
-                self.semantics(&alt, &mut alt_sc);
-            }
-            self.failed_cd.take();
-            let stdin = Stdin::join([sc.stdin(), alt_sc.stdin()]);
-            sc.merge(vec![alt_sc], stdin);
+            self.invoke(&alt, &mut alt_sc, &r, local_stdin, None);
+            let fds = sc
+                .fds
+                .keys()
+                .chain(alt_sc.fds.keys())
+                .filter_map(|fd| {
+                    Stdin::join([sc.fds.get(fd).cloned(), alt_sc.fds.get(fd).cloned()])
+                        .map(|input| (*fd, input))
+                })
+                .collect();
+            sc.merge(vec![alt_sc], None);
+            sc.fds = fds;
         }
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
@@ -1476,6 +1484,53 @@ impl Walker<'_> {
             self.node(&p, &mut inner, None);
         }
         (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), failed_cd)
+    }
+
+    fn invoke(
+        &mut self,
+        inv: &Invocation,
+        sc: &mut Scope,
+        redirects: &Redirs,
+        local_stdin: bool,
+        function: Option<&[Rc<Node>]>,
+    ) -> (Option<Stdin>, Option<String>) {
+        let mut run = |sc: &mut Scope| {
+            if redirects.fails && matches!(inv.name(), Some("cd" | "pushd" | "popd")) {
+                // An unavailable redirect stops the command. Its cwd effect
+                // is uncertain if the redirect becomes available.
+                self.out.note("cd-target");
+                sc.cwd = None;
+                (None, None)
+            } else if let Some(bodies) = function {
+                (None, self.call(bodies, sc))
+            } else {
+                let feed = self.semantics(inv, sc);
+                (feed, self.failed_cd.take())
+            }
+        };
+        // A function receives the call's pipe or redirect for the duration of
+        // the call, even with no enclosing binding. Other commands shadow an
+        // enclosing binding when redirecting it or after xargs consumes it.
+        let temporary_stdin = if function.is_some() {
+            local_stdin
+        } else {
+            sc.fds.contains_key(&0) && (local_stdin || inv.via.contains(&"xargs"))
+        };
+        let outcome = if temporary_stdin {
+            sc.with_stdin(inv.stdin.clone(), run)
+        } else {
+            run(sc)
+        };
+        // A bare exec builtin keeps redirects in this shell, including when
+        // dispatched through `command`. `builtin` restores them afterwards.
+        if function.is_none()
+            && inv.argv.first().and_then(Arg::as_str) == Some("exec")
+            && inv.via.iter().all(|v| *v == "command")
+        {
+            sc.fds
+                .extend(redirects.fds.iter().map(|(fd, input)| (*fd, input.clone())));
+        }
+        outcome
     }
 
     /// Run a shell function's body in the caller's shell. Returns what
@@ -3781,6 +3836,62 @@ mod tests {
         };
         assert_eq!(cwd("command() { :; }; command cd /tmp; touch a"), Some("/".to_owned()));
         assert_eq!(cwd("if [ -e /x ]; then command() { :; }; fi; command cd /tmp; touch a"), None);
+    }
+
+    #[test]
+    fn an_optional_command_function_keeps_the_builtins_redirect() {
+        let w = run(
+            "exec <<<caller; if condition; then command() { :; }; fi; command exec <<<feed; read after",
+            "/s",
+        );
+        let read = w
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("read"))
+            .unwrap();
+        let input = read.stdin.as_ref().unwrap();
+        assert_eq!(input.texts(), ["caller", "feed"]);
+        assert!(!input.has_unknown());
+    }
+
+    #[test]
+    fn only_reachable_paths_determine_whether_a_function_is_defined() {
+        for (definition, expected) in [
+            ("case x in y) :;; x) exec() { :; };; *) :;; esac", "caller"),
+            ("case x in y) exec() { :; };; *) :;; esac", "feed"),
+            ("true && exec() { :; }", "caller"),
+            ("false && exec() { :; }", "feed"),
+            ("false || exec() { :; }", "caller"),
+            ("true || exec() { :; }", "feed"),
+            ("true && exec() { :; } || :", "caller"),
+            ("false && exec() { :; } || :", "feed"),
+        ] {
+            let w = run(&format!("exec <<<caller; {definition}; exec <<<feed; read after"), "/s");
+            let read = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("read"))
+                .unwrap();
+            assert_eq!(read.stdin, Some(Stdin::Text(expected.into())), "{definition}");
+        }
+    }
+
+    #[test]
+    fn uncertain_short_circuit_and_case_definitions_keep_both_inputs() {
+        for definition in [
+            "condition && exec() { :; }",
+            "case $value in x) exec() { :; };; esac",
+        ] {
+            let w = run(&format!("exec <<<caller; {definition}; exec <<<feed; read after"), "/s");
+            let read = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("read"))
+                .unwrap();
+            let input = read.stdin.as_ref().unwrap();
+            assert_eq!(input.texts(), ["caller", "feed"], "{definition}");
+            assert!(!input.has_unknown(), "{definition}");
+        }
     }
 
     /// A function defined by every arm of a conditional is definite after it.
