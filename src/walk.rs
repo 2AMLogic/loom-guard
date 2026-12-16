@@ -839,8 +839,8 @@ impl Walker<'_> {
                             .map(|from| (from, *move_source));
                         if dup.is_none() && *output && !move_source {
                             self.record_redirect_write(&mut r, &target, sc);
-                            if fd.is_none() && var.is_none() {
-                                // Without a descriptor prefix, `>&file` also opens stderr.
+                            if matches!(fd, None | Some(1)) && var.is_none() {
+                                // `>&file` and `1>&file` both redirect stdout and stderr.
                                 r.fds.insert(2, Stdin::Unknown);
                             }
                         }
@@ -2858,6 +2858,8 @@ mod tests {
             ("{zero}</dev/null <&\"$zero\"", &Stdin::Unknown),
             ("3<<<replacement 0>&\"$fd\"", &replacement),
             ("2<&0 &>/dev/null <&2", &Stdin::Unknown),
+            ("2<&0 >&/dev/null <&2", &Stdin::Unknown),
+            ("2<&0 1>&/dev/null <&2", &Stdin::Unknown),
             ("3<&0 <>/dev/null <&3", &pipe),
             ("3</dev/null <&\"$fd\"", &Stdin::Unknown),
             ("3<<<replacement <&\"$fd\"", &replacement),
