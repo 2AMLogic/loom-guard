@@ -4434,3 +4434,27 @@ allow	write-confinement	touch /tmp/{foo}		main-checkout			loom-guard#57	control:
 allow	write-confinement	cp /tmp/a /tmp/{foo}		main-checkout			loom-guard#57	control: the destination is outside the checkout	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	catastrophic	{f}>/dev/null d{{}}d count=0 conv=nocreat,notrunc of=/dev/mapper/loom-test		worktree			loom-guard#57	the output operand reaches the disk-device rule
 deny	write-confinement	{f}>/dev/null touch a=b		main-checkout			loom-guard#57	an assignment-shaped filename is a write operand	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+#
+# --- loom-guard#63: a named-fd heredoc duped onto stdin (source = loom-guard#63) ---
+# `{f}<<'EOF' bash <&$f` (also `0<&$f`) dupes the fd `{f}` names onto stdin, so bash
+# reads the heredoc body. After loom-guard#57 the walk kept that body off stdin (right,
+# without the dup) and never reconnected the two: `<&$f` is a dup of a word, not a file,
+# and `$f` is unknown once the words are expanded. The match is now made on the command's
+# own redirect list: a `<<` or `<<<` on `{var}` (or `{var[0]}`), then a later `<&$var` on
+# fd 0, feeds the body to the command. Without the dup the `loom-guard#57` rows above
+# (the body feeds fd $f and nothing of it runs) still hold.
+deny	heredoc	{f}<<'EOF' bash <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	the heredoc fd is duped onto stdin: bash reads the body	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	{f}<<'EOF' bash 0<&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	same with fd 0 named	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	bash {f}<<'EOF' <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	the named fd after the interpreter word, the dup after it	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	{f}<<EOF bash <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	an unquoted delimiter: the body still runs	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	{f[0]}<<'EOF' bash <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	`$f` reads element 0	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	{f}<<<'cp /tmp/a {{REPO}}/b' bash <&$f		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	a here-string the same way	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	bash {f}<<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: no dup, so the body feeds fd $f and nothing of it runs	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	{f}<<'EOF' bash <&$g{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: another variable is duped; bash fails the redirect and the body stays unread	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	bash <&$f {f}<<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: the dup comes first, so `$f` is still its old value	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	{f}<<'EOF' {f}>/dev/null bash <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: a later redirection on the same variable replaces what `$f` names	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	{f}<<'EOF' bash 3<&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: duped onto fd 3, not stdin	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	{f}<<'EOF' bash <&$f </dev/null{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: a later stdin redirect wins	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	{f[1]}<<'EOF' bash <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: `$f` does not read element 1; bash fails the redirect	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	readonly f=5; {f}<<'EOF' bash <&$f{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	control: bash cannot assign a readonly variable and the command fails	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	catastrophic	{f}<<'EOF' bash <&$f{{NL}}r{{}}m -rf $HOME{{NL}}EOF		worktree			loom-guard#63	a catastrophic command in the body fires at the tier mode

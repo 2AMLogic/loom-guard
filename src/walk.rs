@@ -772,15 +772,23 @@ impl Walker<'_> {
             // `{var}>out`: an fd bash allocates (10 or above) and stores in
             // `var`. The subscript's substitutions run now; the variable
             // changes once the command's words are expanded.
-            let (named, red) = match red {
+            let (named, var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
                         self.word_subs(sub, sc);
                     }
                     r.fd_vars.push(var.name.clone());
-                    (true, inner.as_ref())
+                    // `$var` names what this redirection opens, until another
+                    // on the same variable replaces it. Bash cannot assign a
+                    // readonly variable, and `$var` does not read an element
+                    // other than 0.
+                    let readable = reads_scalar(var) && !sc.readonly.contains(&var.name);
+                    if readable {
+                        r.fd_text.retain(|(v, _)| v != &var.name);
+                    }
+                    (true, readable.then_some(var), inner.as_ref())
                 }
-                red => (false, red),
+                red => (false, None, red),
             };
             match red {
                 Redirect::File { fd, op, target } => {
@@ -817,6 +825,20 @@ impl Walker<'_> {
                             }
                             r.stdin = Some(Stdin::Unknown);
                         }
+                        // `{f}<<'EOF' bash <&$f`: the fd is duped onto stdin,
+                        // so the command reads what `$f` names.
+                        RedirectOp::Dup if fd.is_none() || *fd == Some(0) => {
+                            if let Some([Part::Var(n, _)]) = target.parts.as_deref() {
+                                let text = r
+                                    .fd_text
+                                    .iter()
+                                    .find(|(v, _)| v == n)
+                                    .map(|(_, t)| t.clone());
+                                if let Some(text) = text {
+                                    r.stdin = Some(text);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -827,43 +849,44 @@ impl Walker<'_> {
                     expand,
                     body_parts,
                 } => {
-                    // On a named fd it is not stdin: only what its body
-                    // runs is seen.
-                    if named {
-                        if *expand {
-                            match body_parts {
-                                Some(parts) => self.parts_subs(parts, sc),
-                                None => self.out.note("nested-parse-error"),
-                            }
-                        }
-                        continue;
-                    }
                     if fd.is_some() && *fd != Some(0) {
                         continue;
                     }
-                    if *expand {
+                    // An unquoted delimiter: its substitutions run, whatever
+                    // reads the body.
+                    let text = if *expand {
                         match body_parts {
                             Some(parts) => {
                                 self.parts_subs(parts, sc);
-                                r.stdin = Some(Stdin::Text(body.clone()));
+                                Stdin::Text(body.clone())
                             }
                             None => {
                                 self.out.note("nested-parse-error");
-                                r.stdin = Some(Stdin::Unknown);
+                                Stdin::Unknown
                             }
                         }
                     } else {
-                        r.stdin = Some(Stdin::Text(body.clone()));
+                        Stdin::Text(body.clone())
+                    };
+                    if let Some(var) = var {
+                        // `{f}<<EOF bash` feeds fd $f, not stdin: only what
+                        // its body runs is seen, until a `<&$f` dupes it there.
+                        r.fd_text.push((var.name.clone(), text));
+                    } else if !named {
+                        r.stdin = Some(text);
                     }
                 }
                 Redirect::HereString(w) => {
                     self.word_subs(w, sc);
-                    if !named {
-                        let a = self.resolve(w, sc);
-                        r.stdin = Some(match a.text {
-                            Some(t) => Stdin::Text(t),
-                            None => Stdin::Unknown,
-                        });
+                    let text = |a: Arg| match a.text {
+                        Some(t) => Stdin::Text(t),
+                        None => Stdin::Unknown,
+                    };
+                    if let Some(var) = var {
+                        r.fd_text
+                            .push((var.name.clone(), text(self.resolve(w, sc))));
+                    } else if !named {
+                        r.stdin = Some(text(self.resolve(w, sc)));
                     }
                 }
                 Redirect::ProcSub { node, output } => {
@@ -1906,6 +1929,17 @@ struct Redirs {
     /// Variables `{var}>out` stores its fd in: bash overwrites each with an
     /// fd number once the redirection is done.
     fd_vars: Vec<String>,
+    /// What each `{var}` reads from a `<<` or `<<<` on it, for a later
+    /// `<&$var`: bash dupes that fd onto stdin, and the command reads it.
+    fd_text: Vec<(String, Stdin)>,
+}
+
+/// Whether `$name` reads what `{name}` or `{name[subscript]}` names: bash
+/// keeps a scalar in element 0.
+fn reads_scalar(var: &parse::FdVar) -> bool {
+    var.subscript
+        .as_ref()
+        .is_none_or(|s| matches!(s.parts.as_deref(), Some([Part::Lit { text, .. }]) if text == "0"))
 }
 
 /// Most words one brace list may expand to.
@@ -2358,6 +2392,51 @@ mod tests {
         let w = run("{f}</s/f cat", "/s");
         assert_eq!(names(&w), ["cat"]);
         assert!(w.invocations[0].stdin.is_none());
+    }
+
+    /// loom-guard#63: `{f}<<'EOF' bash <&$f` dupes the heredoc's fd onto
+    /// stdin, so bash reads the body.
+    #[test]
+    fn a_named_fd_heredoc_duped_onto_stdin_feeds_the_shell() {
+        let fed = |src: &str, body: &str| {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), [body.trim_end(), "bash"], "{src:?}");
+            let sh = &w.invocations[1];
+            assert_eq!(sh.stdin, Some(Stdin::Text(body.to_owned())), "{src:?}");
+        };
+        let not_fed = |src: &str| {
+            let w = run(src, "/s");
+            assert!(!names(&w).iter().any(|n| n.starts_with("rm ")), "{src:?}: {:?}", names(&w));
+            let sh = w.invocations.iter().find(|i| i.name() == Some("bash"));
+            assert!(
+                !matches!(sh.map(|i| &i.stdin), Some(Some(Stdin::Text(_)))),
+                "{src:?}: {:?}",
+                sh.map(|i| i.stdin.clone())
+            );
+        };
+        for dup in ["<&$f", "0<&$f", "<&\"$f\"", "<&${f}"] {
+            fed(&format!("{{f}}<<'EOF' bash {dup}\nrm -rf a\nEOF\n"), "rm -rf a\n");
+        }
+        // Behind the interpreter word, another variable in between, and an
+        // element `$f` reads.
+        fed("bash {f}<<'EOF' <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' {g}>/dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f[0]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // A here-string the same way, and an unquoted delimiter.
+        fed("{f}<<<'rm -rf a' bash <&$f\n", "rm -rf a");
+        fed("{f}<<EOF bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // No dup, another variable, or the dup first: `$f` is then its old value.
+        not_fed("{f}<<'EOF' bash\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$g\nrm -rf a\nEOF\n");
+        not_fed("bash <&$f {f}<<'EOF'\nrm -rf a\nEOF\n");
+        // Not onto stdin.
+        not_fed("{f}<<'EOF' bash 3<&$f\nrm -rf a\nEOF\n");
+        // A later redirection on the same variable, or on stdin.
+        not_fed("{f}<<'EOF' {f}>/dev/null bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f </dev/null\nrm -rf a\nEOF\n");
+        // An element `$f` does not read, or a variable bash cannot assign.
+        not_fed("{f[1]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("readonly f=5; {f}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
     }
 
     #[test]

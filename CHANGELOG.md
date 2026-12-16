@@ -9,6 +9,20 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
+  leaves its body unjudged
+  ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
+  an fd for `{f}<<'EOF'` and stores its number in `f`; a later `<&$f` (or
+  `0<&$f`) in the same command dupes it onto stdin, so bash reads the body.
+  The walk kept that body off stdin, as it must without the dup, and never
+  reconnected the two: the verdict was a confident allow with the payload
+  unjudged. The redirects of a command are now matched on their own list: a
+  `<<` here-document or `<<<` here-string on `{var}` (or `{var[0]}`, which
+  `$var` reads), followed by a `<&$var` onto fd 0, feeds its text to the
+  command. A dup that comes first, names another variable or another fd, a
+  later redirection on the same variable or on stdin, an element `$var` does
+  not read, and a readonly variable all leave the body unread, as in bash.
+  15 corpus rows.
 - A `{var}>file` redirection (bash's named file descriptor) no longer shifts
   the command or feeds a shell's stdin
   ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+
