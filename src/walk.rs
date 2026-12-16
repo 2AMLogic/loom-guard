@@ -310,6 +310,12 @@ struct Scope {
     /// `target` the chain moved there, so later commands are judged from both.
     /// Counts only while `cwd` still equals `entry`.
     maybe_cwd: Option<(String, String)>,
+    /// A bare `exec` replaced fd 0 in this shell: the pipe the enclosing
+    /// stage fed it no longer reaches the commands that follow.
+    stdin_replaced: bool,
+    /// Walking the program of an `ssh` command. A shell there carries the
+    /// producer of the pipe ssh forwarded only while fd 0 is still that pipe.
+    remote: bool,
     /// Open descriptors with tracked input: a compound command's stdin
     /// and bindings a bare `exec` keeps for the rest of the shell.
     fds: HashMap<i32, Stdin>,
@@ -746,12 +752,14 @@ impl Walker<'_> {
             }
             Node::Pipeline(stages) => {
                 let mut feed: Feed = None;
+                // The first stage reads what the pipeline itself is fed.
+                let entry = from.map(str::to_owned);
                 for (i, st) in stages.iter().enumerate() {
                     let mut inner = sc.clone();
                     let (stdin, from) = match feed.take() {
                         Some((s, f)) => (Some(s), Some(f)),
                         None if i > 0 => (Some(Stdin::Unknown), None),
-                        None => (None, None),
+                        None => (None, entry.clone()),
                     };
                     feed = match st {
                         Node::Simple(s) => self.simple(s, &mut inner, stdin, from).0,
@@ -760,6 +768,7 @@ impl Walker<'_> {
                             // replace fd 0 for the commands that follow it.
                             if let Some(stdin) = stdin {
                                 inner.fds.insert(0, stdin);
+                                inner.stdin_replaced = false;
                             }
                             self.node(other, &mut inner, from.as_deref());
                             None
@@ -772,7 +781,11 @@ impl Walker<'_> {
                 let r = self.redirects(redirs, sc, None);
                 let start = self.out.invocations.len();
                 let last = if r.fds.contains_key(&0) {
-                    sc.with_stdin(r.stdin, |sc| self.node(body, sc, from))
+                    // Its own input, not the stage's pipe.
+                    sc.with_stdin(r.stdin, |sc| {
+                        let from = if sc.remote { None } else { from };
+                        self.node(body, sc, from)
+                    })
                 } else {
                     self.node(body, sc, from)
                 };
@@ -1300,14 +1313,22 @@ impl Walker<'_> {
             return (None, None);
         }
 
-        let local_stdin = r.fds.contains_key(&0) || piped.is_some();
+        let piped_in = piped.is_some();
+        let local_stdin = r.fds.contains_key(&0) || piped_in;
         let mut inv = Invocation::new(argv, sc.cwd.clone());
         inv.assigns = assigns;
         inv.writes = r.writes;
         inv.stdin = r.stdin.or(piped).or_else(|| sc.fds.get(&0).cloned());
-        inv.piped_from = from;
+        // In an ssh program the producer follows fd 0: not once a redirect on
+        // this command, or an earlier `exec`, replaced the pipe.
+        let replaced = sc.remote && (r.fds.contains_key(&0) || (sc.stdin_replaced && !piped_in));
+        inv.piped_from = if replaced { None } else { from };
         let mut extra = Vec::new();
         self.peel(&mut inv, &mut extra);
+        // Nor behind a launcher that takes the pipe for itself.
+        if sc.remote && inv.via.contains(&"xargs") {
+            inv.piped_from = None;
+        }
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
@@ -1317,6 +1338,9 @@ impl Walker<'_> {
         // `builtin`, bash restores the descriptors afterwards.)
         if inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
             sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
+            if r.fds.contains_key(&0) {
+                sc.stdin_replaced = true;
+            }
         }
         let name = inv.name().map(str::to_owned);
         let func = inv
@@ -1925,9 +1949,19 @@ impl Walker<'_> {
         while i < args.len() {
             let Some(t) = args[i].as_str() else { break };
             if with_arg.contains(&t) {
+                // `-o StdinNull=yes` is `-n`.
+                if t == "-o"
+                    && args
+                        .get(i + 1)
+                        .and_then(Arg::as_str)
+                        .is_some_and(option_nulls_stdin)
+                {
+                    forwards = false;
+                }
                 i += 2;
             } else if t.starts_with('-') && t.len() > 1 {
-                if nulls_stdin(t, &with_arg) {
+                if t.strip_prefix("-o").is_some_and(option_nulls_stdin) || nulls_stdin(t, &with_arg)
+                {
                     forwards = false;
                 }
                 i += 1;
@@ -1936,7 +1970,10 @@ impl Walker<'_> {
             }
         }
         let rest = args.get(i + 1..).unwrap_or(&[]);
-        let mut remote = Scope::default();
+        let mut remote = Scope {
+            remote: true,
+            ..Scope::default()
+        };
         if rest.is_empty() {
             // `ssh h <<EOF`: a login shell reading its program from stdin.
             if forwards {
@@ -2482,6 +2519,15 @@ fn skip_opts(
 /// Whether an ssh option word is `-n` or `-f`, which stop it forwarding its
 /// stdin: a lone flag, or a letter of a cluster (`-nq`) before the first
 /// one that takes an operand (`-o`, the rest of the word being that operand).
+/// An ssh `-o` value that makes it read /dev/null (`StdinNull=yes`, as `-n`).
+fn option_nulls_stdin(opt: &str) -> bool {
+    let Some((key, value)) = opt.split_once(['=', ' ']) else {
+        return false;
+    };
+    key.trim().eq_ignore_ascii_case("StdinNull")
+        && matches!(value.trim().to_ascii_lowercase().as_str(), "yes" | "true")
+}
+
 fn nulls_stdin(word: &str, with_arg: &[&str]) -> bool {
     let Some(short) = word.strip_prefix('-') else {
         return false;
@@ -4016,6 +4062,28 @@ mod tests {
         assert_eq!(bash("echo hi | ssh h 'bash'"), [Some("echo".into())]);
         assert_eq!(bash(&curl("ssh h 'echo hi | bash'")), [Some("echo".into())]);
         assert_eq!(bash(&curl("true && ssh h 'bash'")), [None]);
+        // The first stage of a pipeline in the remote program reads the pipe
+        // as it does with no second stage.
+        assert_eq!(producers("printf hello | ssh h 'cat'", "cat"), [Some("printf".into())]);
+        assert_eq!(producers("printf hello | ssh h 'cat | wc'", "cat"), [Some("printf".into())]);
+        assert_eq!(producers("printf hello | ssh h 'cat | wc'", "wc"), [Some("cat".into())]);
+        assert_eq!(bash(&curl("ssh h 'bash | cat'")), [Some("curl".into())]);
+        // fd 0 replaced inside the program: the shell no longer reads the pipe.
+        for in_program in [
+            "bash </dev/null",
+            "{ bash; } </dev/null",
+            "f() { bash; }; f </dev/null",
+            "exec </dev/null; bash",
+            "exec </dev/null; { bash; }",
+            "xargs bash",
+        ] {
+            assert_eq!(bash(&curl(&format!("ssh h '{in_program}'"))), [None], "{in_program}");
+        }
+        // ssh's own `StdinNull` is `-n`.
+        for opts in ["-o StdinNull=yes", "-oStdinNull=true", "-o stdinnull=yes"] {
+            assert_eq!(bash(&curl(&format!("ssh {opts} h 'bash'"))), [None], "{opts}");
+        }
+        assert_eq!(bash(&curl("ssh -o StdinNull=no h 'bash'")), [Some("curl".into())]);
         assert_eq!(bash(&curl("ssh h 'bash'; bash")), [Some("curl".into()), None]);
         assert_eq!(bash("ssh h 'bash'"), [None]);
         assert_eq!(bash("ssh h 'bash' <<< 'echo safe'"), [None]);
