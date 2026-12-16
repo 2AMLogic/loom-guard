@@ -232,6 +232,8 @@ fn without_named_fds(
     opts: &ParserOptions,
 ) -> Result<(ast::Program, Vec<NamedFd>), String> {
     let first = || Err(err.to_string());
+    // A `{var}` word ends with `}`, and its operator follows at once (or
+    // after a `\<newline>`): without one of these there is nothing to blank.
     if !src.contains("}>") && !src.contains("}<") && !src.contains("}\\\n") {
         return first();
     }
