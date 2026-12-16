@@ -372,6 +372,26 @@ impl Scope {
         }
     }
 
+    /// Merge outcomes that between them cover every path (an `if` with both
+    /// arms, a `case` with a default): a function is definite when every
+    /// outcome has it, not only when it was there before.
+    fn merge_exhaustive(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
+        let mut keys: HashSet<String> = self.funcs.keys().cloned().collect();
+        for o in &outcomes {
+            keys.extend(o.funcs.keys().cloned());
+        }
+        let maybe: HashSet<String> = keys
+            .into_iter()
+            .filter(|k| {
+                outcomes
+                    .iter()
+                    .any(|o| !o.funcs.contains_key(k) || o.maybe_funcs.contains(k))
+            })
+            .collect();
+        self.merge(outcomes, stdin);
+        self.maybe_funcs = maybe;
+    }
+
     /// Keep the prior conservative treatment of other state. Stdin is joined
     /// separately because callers know which paths can reach the next reader.
     fn merge(&mut self, outcomes: Vec<Scope>, stdin: Option<Stdin>) {
@@ -701,7 +721,11 @@ impl Walker<'_> {
                     }
                     outcomes.push(inner);
                 }
-                sc.merge(outcomes, Stdin::join(inputs));
+                if *may_skip {
+                    sc.merge(outcomes, Stdin::join(inputs));
+                } else {
+                    sc.merge_exhaustive(outcomes, Stdin::join(inputs));
+                }
                 None
             }
             Node::If {
@@ -729,7 +753,7 @@ impl Walker<'_> {
                     None => None,
                 };
                 let known = taken.map(|t| (t.funcs.clone(), t.maybe_funcs.clone()));
-                sc.merge(vec![yes, no], stdin);
+                sc.merge_exhaustive(vec![yes, no], stdin);
                 if let Some((funcs, maybe)) = known {
                     sc.funcs = funcs;
                     sc.maybe_funcs = maybe;
@@ -1334,14 +1358,18 @@ impl Walker<'_> {
         // with its arguments as they are. If its definition may not have run,
         // the peeled command is the other way the call can go.
         let direct = inv
-            .name()
+            .argv
+            .first()
+            .and_then(Arg::as_str)
             .filter(|n| sc.funcs.contains_key(*n))
             .map(str::to_owned);
+        let mut alternative: Option<(Invocation, Scope)> = None;
         if let Some(n) = &direct {
             if sc.maybe_funcs.contains(n) {
                 let mut alt = inv.clone();
                 self.peel(&mut alt, &mut extra);
-                self.out.invocations.push(alt);
+                self.out.invocations.push(alt.clone());
+                alternative = Some((alt, sc.clone()));
             }
         } else {
             self.peel(&mut inv, &mut extra);
@@ -1408,6 +1436,20 @@ impl Walker<'_> {
         } else {
             run(sc)
         };
+        // The other way the call can go, from the same entry scope: its
+        // effects and the function's are merged before the next command.
+        if let Some((alt, mut alt_sc)) = alternative {
+            let alt_shadows =
+                alt_sc.fds.contains_key(&0) && (local_stdin || alt.via.contains(&"xargs"));
+            if alt_shadows {
+                alt_sc.with_stdin(alt.stdin.clone(), |a| self.semantics(&alt, a));
+            } else {
+                self.semantics(&alt, &mut alt_sc);
+            }
+            self.failed_cd.take();
+            let stdin = Stdin::join([sc.stdin(), alt_sc.stdin()]);
+            sc.merge(vec![alt_sc], stdin);
+        }
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
             for w in &inv.writes {
@@ -3707,5 +3749,60 @@ mod tests {
         );
         let w = run("exec() { :; }; builtin exec touch a", "/s");
         assert!(w.invocations.iter().any(|i| i.name() == Some("touch")));
+    }
+
+    /// A function is looked up by the exact command word, so a path-qualified
+    /// launcher with a defined function's basename is still peeled.
+    #[test]
+    fn a_path_qualified_launcher_is_not_the_function_of_its_basename() {
+        let shells = |w: &Walk| {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .count()
+        };
+        let w = run("env() { :; }; env bash", "/s");
+        assert_eq!(shells(&w), 0, "{:?}", names(&w));
+        let w = run("env() { :; }; /usr/bin/env bash", "/s");
+        assert_eq!(shells(&w), 1, "{:?}", names(&w));
+    }
+
+    /// A function that may not be defined leaves both ways of the call
+    /// open: the next command's cwd is not the function's alone.
+    #[test]
+    fn an_optional_function_definition_keeps_both_calls_effects() {
+        let cwd = |src: &str| {
+            let w = run(src, "/");
+            w.invocations
+                .iter()
+                .rev()
+                .find(|i| i.name() == Some("touch"))
+                .and_then(|i| i.cwd.clone())
+        };
+        assert_eq!(cwd("command() { :; }; command cd /tmp; touch a"), Some("/".to_owned()));
+        assert_eq!(cwd("if [ -e /x ]; then command() { :; }; fi; command cd /tmp; touch a"), None);
+    }
+
+    /// A function defined by every arm of a conditional is definite after it.
+    #[test]
+    fn a_function_defined_in_every_arm_is_definite() {
+        let inputs = |w: &Walk| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        let defs = "if [ -e /x ]; then exec() { :; }; else exec() { :; }; fi";
+        let w = run(&format!("{defs}; exec <<<'touch feed'; bash"), "/s");
+        assert_eq!(inputs(&w), [None]);
+        let w = run(&format!("exec <<<'touch caller'; {defs}; exec <<<'touch feed'; bash"), "/s");
+        assert_eq!(inputs(&w), [text("touch caller")]);
+        let w = run(
+            "case $x in a) exec() { :; };; *) exec() { :; };; esac; exec <<<'touch feed'; bash",
+            "/s",
+        );
+        assert_eq!(inputs(&w), [None]);
     }
 }

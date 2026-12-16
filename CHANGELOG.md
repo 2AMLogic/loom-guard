@@ -24,8 +24,11 @@ its GitHub Release notes, so a tag cannot be released without one.
   back after the call, tracked or not. Corpus row 849, the bash guard's own
   `cat() { bash; }` here-document row, moves from a missed gap to agreement.
   A function named `exec` is called before launcher peeling, and a skipped
-  definition of one leaves the builtin's redirect. No rule id, mode or tier
-  change. 20 corpus rows.
+  definition of one leaves the builtin's redirect. A function is looked up by
+  the exact command word, so `/usr/bin/env` is still a launcher when `env` is
+  a function. A function that may not be defined keeps the other way the call
+  can go, and one that every arm of a conditional defines is definite. No rule
+  id, mode or tier change. 20 corpus rows.
 - A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
   is a pipeline stage is fed what was piped in
   ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
