@@ -4503,3 +4503,8 @@ allow	catastrophic	cat 3<<'EOF'{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard
 deny	catastrophic	{f}<<EOF bash{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: a named fd is not stdin either, and its body is still expanded	
 deny	write-confinement	cp /tmp/a /tmp/outside.txt 3<<EOF{{NL}}$(cp /tmp/a {{REPO}}/b){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the substitution runs from the cwd, and its own write is confined	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	write-confinement	bash 3<<<"$(cp /tmp/a {{REPO}}/b)"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	same from the word of a here-string on fd 3	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	catastrophic	{ bash; } 3<<<'r{{}}m -rf {{}}/' 0<&3					loom-guard#67	a here-string on fd 3 copied to stdin is bash's stdin: its text runs	
+deny	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' <&3					loom-guard#67	same with `<&3`	
+deny	catastrophic	bash 3<<'EOF' 0<&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	a here-document on fd 3 copied to stdin runs	
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' 3<&- 0<&3					loom-guard#67	control: fd 3 closed before the copy, so nothing is fed	
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' 0<&4					loom-guard#67	control: fd 4 holds no text	

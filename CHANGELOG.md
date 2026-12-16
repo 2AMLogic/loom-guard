@@ -25,7 +25,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   `Redirect::HereString` carries its fd. On fd 1 or above, as on a `{var}`
   fd, a here-string or here-document never sets stdin, and its
   substitutions are still visited (a body that does not parse is still
-  recorded, and allowed). 16 corpus rows.
+  recorded, and allowed). A numbered here-string or here-document later
+  copied to stdin (`bash 3<<<'…' 0<&3`) is bash's stdin again: `FdDup`
+  carries its fds and the walk keeps what each numbered fd holds. 21
+  corpus rows.
 - A `{var}>file` redirection after a compound command no longer makes the
   whole line a syntax error
   ([#59](https://github.com/2AMLogic/loom-guard/issues/59)). `brush-parser`

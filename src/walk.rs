@@ -820,7 +820,22 @@ impl Walker<'_> {
                         _ => {}
                     }
                 }
-                Redirect::FdDup => {}
+                Redirect::FdDup { fd, src } => {
+                    if !named {
+                        match src {
+                            // A copy makes stdin what the source holds.
+                            Some(s) if *fd == 0 => {
+                                if let Some(t) = r.fd_text.get(s) {
+                                    r.stdin = Some(t.clone());
+                                }
+                            }
+                            // Any other change to the fd drops what it held.
+                            _ => {
+                                r.fd_text.remove(fd);
+                            }
+                        }
+                    }
+                }
                 Redirect::HereDoc {
                     fd,
                     body,
@@ -830,11 +845,20 @@ impl Walker<'_> {
                     // Not stdin on a named fd, or any fd but 0: only what its
                     // body runs is seen.
                     if named || fd.is_some_and(|n| n != 0) {
+                        let mut held = Stdin::Unknown;
                         if *expand {
                             match body_parts {
-                                Some(parts) => self.parts_subs(parts, sc),
+                                Some(parts) => {
+                                    self.parts_subs(parts, sc);
+                                    held = Stdin::Text(body.clone());
+                                }
                                 None => self.out.note("nested-parse-error"),
                             }
+                        } else {
+                            held = Stdin::Text(body.clone());
+                        }
+                        if let (false, Some(n)) = (named, fd) {
+                            r.fd_text.insert(*n, held);
                         }
                         continue;
                     }
@@ -855,12 +879,15 @@ impl Walker<'_> {
                 }
                 Redirect::HereString { fd, word: w } => {
                     self.word_subs(w, sc);
+                    let a = self.resolve(w, sc);
+                    let held = match a.text {
+                        Some(t) => Stdin::Text(t),
+                        None => Stdin::Unknown,
+                    };
                     if !named && !fd.is_some_and(|n| n != 0) {
-                        let a = self.resolve(w, sc);
-                        r.stdin = Some(match a.text {
-                            Some(t) => Stdin::Text(t),
-                            None => Stdin::Unknown,
-                        });
+                        r.stdin = Some(held);
+                    } else if let (false, Some(n)) = (named, fd) {
+                        r.fd_text.insert(*n, held);
                     }
                 }
                 Redirect::ProcSub { node, output } => {
@@ -1903,6 +1930,9 @@ struct Redirs {
     /// Variables `{var}>out` stores its fd in: bash overwrites each with an
     /// fd number once the redirection is done.
     fd_vars: Vec<String>,
+    /// What a here-string or here-document on fd 1 or above holds, for a
+    /// later `0<&N` that copies it to stdin.
+    fd_text: HashMap<i32, Stdin>,
 }
 
 /// Most words one brace list may expand to.
@@ -2382,6 +2412,24 @@ mod tests {
         assert!(w.invocations[0].stdin.is_none());
         let w = run("bash 0<<EOF\nrm -rf d\nEOF\n", "/s");
         assert_eq!(names(&w), ["rm -rf d", "bash"]);
+    }
+
+    #[test]
+    fn a_numbered_fd_copied_to_stdin_feeds_stdin() {
+        // Left alone, fd 3 is not stdin; copied to it, it is.
+        let w = run("bash 3<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        let w = run("bash 3<<<'rm -rf a' 0<&3", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("bash 3<<<'rm -rf a' <&3", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("bash 3<<EOF 0<&3\nrm -rf a\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        // Closed, or copied from another fd, it is not.
+        let w = run("bash 3<<<'rm -rf a' 3<&- 0<&3", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        let w = run("bash 3<<<'rm -rf a' 0<&4", "/s");
+        assert_eq!(names(&w), ["bash"]);
     }
 
     #[test]

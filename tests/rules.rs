@@ -1961,6 +1961,24 @@ fn a_numbered_fd_does_not_feed_stdin() {
 }
 
 #[test]
+fn a_numbered_fd_copied_to_stdin_feeds_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let v = eval(&format!("bash 3<<<'{cp}'"));
+    assert!(v.matches.is_empty(), "{v:?}");
+    for cmd in [
+        format!("bash 3<<<'{cp}' 0<&3"),
+        format!("bash 3<<<'{cp}' <&3"),
+        format!("bash 3<<'EOF' 0<&3\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    let root = cat(&["rm -r", "f /"]);
+    denied_by(&format!("bash 3<<<'{root}' 0<&3"), "catastrophic:rm-root");
+}
+
+#[test]
 fn a_numbered_fd_does_not_feed_stdin_the_root_remove() {
     let root = cat(&["rm -r", "f /"]);
     for cmd in [

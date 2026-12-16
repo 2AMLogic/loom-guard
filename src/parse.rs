@@ -143,8 +143,10 @@ pub enum Redirect {
         op: RedirectOp,
         target: Word,
     },
-    /// `>&2`, `2>&1`, `<&-`: fd plumbing, no file.
-    FdDup,
+    /// `>&2`, `2>&1`, `<&-`: fd plumbing, no file. `fd` is the fd it sets
+    /// (the explicit one, else 0 for `<&`, 1 for `>&`); `src` is the fd it
+    /// copies, `None` for a close (`-`) or a moved fd (`3-`).
+    FdDup { fd: i32, src: Option<i32> },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
         fd: Option<i32>,
@@ -521,6 +523,15 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
     }
 }
 
+/// The fd a `<&`/`>&` sets: the explicit one, else its operator's default.
+fn dup_target(fd: Option<i32>, kind: &K) -> i32 {
+    fd.unwrap_or(if matches!(kind, K::DuplicateInput) {
+        0
+    } else {
+        1
+    })
+}
+
 fn is_fd_word(s: &str) -> bool {
     s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
 }
@@ -638,7 +649,10 @@ fn operand_offset(io: &R) -> Option<usize> {
 fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     match io {
         R::File(fd, kind, target) => match target {
-            T::Fd(_) => Redirect::FdDup,
+            T::Fd(n) => Redirect::FdDup {
+                fd: dup_target(*fd, kind),
+                src: Some(*n),
+            },
             T::ProcessSubstitution(kind, sub) => Redirect::ProcSub {
                 node: Box::new(list(&sub.list, src, blanked)),
                 output: matches!(kind, ast::ProcessSubstitutionKind::Write),
@@ -651,7 +665,10 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
                         if is_fd_word(&w.value) {
-                            return Redirect::FdDup;
+                            return Redirect::FdDup {
+                                fd: dup_target(*fd, kind),
+                                src: w.value.trim_end_matches('-').parse().ok(),
+                            };
                         }
                         // `>&file` writes stdout and stderr to the file.
                         if matches!(kind, K::DuplicateOutput) {
@@ -889,7 +906,7 @@ mod tests {
                 format!("{{{}{sub}}}{}", var.name, show(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup => "dup".into(),
+            Redirect::FdDup { .. } => "dup".into(),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => {
@@ -1100,7 +1117,7 @@ mod named_fd_tests {
                 format!("{{{}{sub}}}{}", var.name, redir(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup => "dup".into(),
+            Redirect::FdDup { .. } => "dup".into(),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => format!("{fd:?}<<{expand:?}:{:?}", body.trim_end()),
