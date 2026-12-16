@@ -9,6 +9,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- Here-strings and here-documents on numbered file descriptors keep their
+  input available to commands inside a redirected group. A command reads
+  that input when it copies the descriptor to stdin. Substitutions in a
+  here-string or an unquoted here-document are checked on every descriptor.
+  [#67](https://github.com/2AMLogic/loom-guard/issues/67)
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged

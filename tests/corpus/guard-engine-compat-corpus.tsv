@@ -4505,3 +4505,49 @@ allow	catastrophic	while false; do :; done{f}>out; r{{}}m -rf {{}}/		worktree			
 deny	write-confinement	{ :; } {f}>out.txt; echo hi		main-checkout			loom-guard#59	the named fd's own target is a write	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	{ :; } {f}>/dev/null; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	a simple command later on the line is judged	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	its own `{var}` word is a redirection too, not a `cp` operand	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+#
+# --- loom-guard#67: a here-string or here-document on a numbered fd (source = loom-guard#67) ---
+# `N<<<word` and `N<<EOF` feed fd N, which is the command's stdin only when N is 0 or absent.
+# The word, and the body of a document with an unquoted delimiter, are expanded before they are
+# written, wherever they go, so a command substitution in them runs. The parser dropped a
+# here-string's fd, so `{ bash; } 10<<<...` fed bash's stdin; the walk skipped a here-document on
+# fd 1 or above whole, so a substitution in its body was never judged.
+allow	catastrophic	{ bash; } 10<<<'r{{}}m -rf {{}}/'					loom-guard#67	a here-string on fd 10 is not bash's stdin: nothing of it runs	
+allow	catastrophic	{ bash; } 1<<<'r{{}}m -rf {{}}/'					loom-guard#67	same on fd 1	
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	same for a simple command	
+allow	catastrophic	xargs -I{} sh -c {} 10<<<'r{{}}m -rf {{}}/'					loom-guard#67	same for a command that reads its stdin: xargs reads its own, not fd 10	
+deny	catastrophic	{ bash; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	control: with no fd, the here-string is bash's stdin and its text runs	
+deny	catastrophic	{ bash; } 0<<<'r{{}}m -rf {{}}/'					loom-guard#67	control: fd 0 is stdin	
+deny	catastrophic	{ bash; } 3<<<"$(r{{}}m -rf {{}}/)"					loom-guard#67	the word of a here-string is expanded before it is written: the substitution runs	
+deny	catastrophic	{ :; } 3<<EOF{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	a here-document on fd 3 is expanded before it is written: the substitution runs	
+deny	catastrophic	cat 3<<EOF{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	same for cat	
+allow	catastrophic	{ bash; } 3<<EOF{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	the body is expanded and written to fd 3: bash still reads its own stdin	
+deny	catastrophic	bash <<EOF{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	control: an unquoted here-document on stdin runs its body	
+allow	catastrophic	{ :; } 3<<'EOF'{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: a quoted delimiter is not expanded	
+allow	catastrophic	cat 3<<'EOF'{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: same for cat	
+deny	catastrophic	{f}<<EOF bash{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: a named fd is not stdin either, and its body is still expanded	
+deny	write-confinement	cp /tmp/a /tmp/outside.txt 3<<EOF{{NL}}$(cp /tmp/a {{REPO}}/b){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the substitution runs from the cwd, and its own write is confined	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	write-confinement	bash 3<<<"$(cp /tmp/a {{REPO}}/b)"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	same from the word of a here-string on fd 3	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	catastrophic	{ bash; } 3<<<'r{{}}m -rf {{}}/' 0<&3					loom-guard#67	a here-string on fd 3 copied to stdin is bash's stdin: its text runs	
+deny	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' <&3					loom-guard#67	same with `<&3`	
+deny	catastrophic	bash 3<<'EOF' 0<&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	a here-document on fd 3 copied to stdin runs	
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' 3<&- 0<&3					loom-guard#67	control: fd 3 closed before the copy, so nothing is fed	
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' 0<&4					loom-guard#67	control: fd 4 holds no text	
+deny	heredoc	bash 3<<<'touch {{REPO}}/marker' 4<&3- <&4		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	moving fd 3 to fd 4 preserves the text copied to stdin	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	heredoc	{ bash <&3; } 3<<<'touch {{REPO}}/marker'		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the command explicitly reads the group's descriptor	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	{ bash; } 3<<<'touch {{REPO}}/marker'		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the group's numbered descriptor leaves ordinary stdin alone	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	{ :; } 3<<<'touch {{REPO}}/marker'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the group's binding expires before the next command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	bash 3<<<'touch {{REPO}}/marker' 4</dev/null 3<&4 <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	an unknown source replaces the known text on fd 3	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+# Compound commands pass redirected stdin to their bodies and retain pipe input through stderr redirects.
+deny	catastrophic	for i in 1; do bash; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	a for loop passes the here-string to bash
+deny	catastrophic	while [ -z "$d" ]; do d=1; bash; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	a while loop passes the here-string to bash
+deny	catastrophic	until false; do bash; break; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	an until loop passes the here-string to bash
+deny	catastrophic	case x in x) bash;; esac <<<'r{{}}m -rf {{}}/'					loom-guard#67	the matching case arm inherits stdin
+deny	catastrophic	if :; then bash; fi 0<<<'r{{}}m -rf {{}}/'					loom-guard#67	the then branch inherits the here-string on fd 0
+allow	catastrophic	if :; then bash; fi 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	the here-string on fd 3 leaves the then branch's stdin alone
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } 2>/dev/null					loom-guard#67	the brace group retains pipe input when stderr is redirected
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash; done 2>/dev/null					loom-guard#67	the for loop also retains pipe input when stderr is redirected
+any	core	bash < <(echo 'printf marker')					loom-guard#67	input from a process substitution is unresolved with shell-stdin
+deny	catastrophic	{ bash -c 'bash <&3'; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a nested shell inherits the group's descriptor
+allow	catastrophic	{ bash -c 'bash <&3' 3</dev/null; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a descriptor replaced on the command is what the nested shell reads
+allow	catastrophic	f() { bash <&3; }; { f 3</dev/null; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a descriptor replaced on a function call is what its body reads

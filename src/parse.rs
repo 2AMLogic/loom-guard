@@ -123,10 +123,14 @@ pub enum Part {
 
 #[derive(Debug, Clone)]
 pub enum RedirectOp {
-    /// `>`, `>|`, `&>`.
+    /// `>`, `>|`.
     Write,
-    /// `>>`, `&>>`.
+    /// `>>`.
     Append,
+    /// `&>file` or `>&file`: both standard output descriptors.
+    WriteBoth,
+    /// `&>>file`.
+    AppendBoth,
     /// `<>`.
     ReadWrite,
     /// `<`.
@@ -162,7 +166,11 @@ pub enum Redirect {
     HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
-    ProcSub { node: Box<Node>, output: bool },
+    ProcSub {
+        fd: i32,
+        node: Box<Node>,
+        output: bool,
+    },
     /// `{var}>out`: `inner` on an fd bash allocates (10 or above) and stores
     /// in `var` once the redirection succeeds. It is never fd 0.
     NamedFd { var: FdVar, inner: Box<Redirect> },
@@ -531,11 +539,10 @@ fn is_fd_word(s: &str) -> bool {
     s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
 }
 
-/// The descriptor a `>&` / `<&` copies onto: the left-hand number, or
-/// stdin for `<&` and stdout for `>&`.
-fn dup_to(fd: Option<i32>, kind: &K) -> i32 {
+/// The explicit descriptor, or the default for this redirection operator.
+fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     fd.unwrap_or(match kind {
-        K::DuplicateInput => 0,
+        K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
         _ => 1,
     })
 }
@@ -664,13 +671,14 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     match io {
         R::File(fd, kind, target) => match target {
             T::Fd(n) => Redirect::FdDup {
-                to: dup_to(*fd, kind),
+                to: redirect_fd(*fd, kind),
                 from: Some(*n),
                 close_from: false,
             },
-            T::ProcessSubstitution(kind, sub) => Redirect::ProcSub {
+            T::ProcessSubstitution(direction, sub) => Redirect::ProcSub {
+                fd: redirect_fd(*fd, kind),
                 node: Box::new(list(&sub.list, src, blanked)),
-                output: matches!(kind, ast::ProcessSubstitutionKind::Write),
+                output: matches!(direction, ast::ProcessSubstitutionKind::Write),
             },
             T::Filename(w) | T::Duplicate(w) => {
                 let op = match kind {
@@ -682,13 +690,15 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                         if is_fd_word(&w.value) {
                             let (from, close_from) = dup_from(&w.value);
                             return Redirect::FdDup {
-                                to: dup_to(*fd, kind),
+                                to: redirect_fd(*fd, kind),
                                 from,
                                 close_from,
                             };
                         }
                         // `>&file` writes stdout and stderr to the file.
-                        if matches!(kind, K::DuplicateOutput) {
+                        if matches!(kind, K::DuplicateOutput) && fd.is_none() {
+                            RedirectOp::WriteBoth
+                        } else if matches!(kind, K::DuplicateOutput) {
                             RedirectOp::Write
                         } else {
                             RedirectOp::Dup
@@ -705,9 +715,9 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
         R::OutputAndError(w, append) => Redirect::File {
             fd: None,
             op: if *append {
-                RedirectOp::Append
+                RedirectOp::AppendBoth
             } else {
-                RedirectOp::Write
+                RedirectOp::WriteBoth
             },
             target: mk_word(&w.value),
         },
@@ -1044,6 +1054,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_here_string_keeps_its_fd() {
+        for (src, want) in [
+            ("bash 10<<<word", &["Some(10)<<<word"][..]),
+            ("bash 0<<<word", &["Some(0)<<<word"][..]),
+            ("bash <<<word", &["None<<<word"][..]),
+            ("10<<<'a b' cmd arg", &["Some(10)<<<'a b'"][..]),
+            ("cmd 1<<<word 2<<<other", &["Some(1)<<<word", "Some(2)<<<other"][..]),
+        ] {
+            let (_, _, r) = shape(src);
+            assert_eq!(r, *want, "{src:?}");
+        }
+    }
+
     /// loom-guard#65: a dup names the descriptor it copies and the one it
     /// copies onto, and a here-string may feed a descriptor other than stdin.
     #[test]
@@ -1135,9 +1159,9 @@ mod tests {
             (
                 "{f}&>/dev/null git checkout main",
                 &["{f}", "git", "checkout", "main"],
-                &["NoneWrite/dev/null"],
+                &["NoneWriteBoth/dev/null"],
             ),
-            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppend/dev/null"]),
+            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppendBoth/dev/null"]),
             ("{f}2>out cmd", &["{f}2", "cmd"], &["NoneWriteout"]),
             ("{f} 2>out cmd", &["{f}", "cmd"], &["Some(2)Writeout"]),
             // A word that is no `{var}` at all.
