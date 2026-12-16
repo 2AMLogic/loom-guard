@@ -32,7 +32,7 @@ pub enum Node {
     AndOr(Box<Node>, Vec<(Join, Node)>),
     /// Alternatives whose bodies are walked independently, as in `case`.
     Cond {
-        arms: Vec<(Node, bool)>,
+        arms: Vec<(Node, bool, Fall)>,
         may_skip: bool,
     },
     If {
@@ -71,6 +71,18 @@ pub enum Node {
         construct: &'static str,
         words: Vec<Word>,
     },
+}
+
+/// What a `case` arm does after its body. Only an arm that falls through hands
+/// its stdin to the next arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fall {
+    /// `;;`, or the last arm.
+    No,
+    /// `;&`: the next arm's body runs next.
+    Always,
+    /// `;;&`: the remaining patterns are tested next.
+    Test,
 }
 
 /// How a later command of an `&&`/`||` chain is joined to what precedes it.
@@ -436,7 +448,7 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
             words: vec![],
         },
         CC::ArithmeticForClause(f) => Node::Cond {
-            arms: vec![(list(&f.body.list, src, blanked), true)],
+            arms: vec![(list(&f.body.list, src, blanked), true, Fall::No)],
             may_skip: true,
         },
         CC::BraceGroup(b) => list(&b.list, src, blanked),
@@ -471,7 +483,12 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
                         .cmd
                         .as_ref()
                         .map_or(Node::Seq(vec![]), |cmd| list(cmd, src, blanked));
-                    (body, binding_reachable)
+                    let fall = match item.post_action {
+                        ast::CaseItemPostAction::ExitCase => Fall::No,
+                        ast::CaseItemPostAction::UnconditionallyExecuteNextCaseItem => Fall::Always,
+                        ast::CaseItemPostAction::ContinueEvaluatingCases => Fall::Test,
+                    };
+                    (body, binding_reachable, fall)
                 })
                 .collect();
             v.push(Node::Cond { arms, may_skip });
@@ -1298,7 +1315,7 @@ mod named_fd_tests {
             Node::Cond { arms, .. } => format!(
                 "cond({})",
                 arms.iter()
-                    .map(|(arm, _)| render(arm))
+                    .map(|(arm, ..)| render(arm))
                     .collect::<Vec<_>>()
                     .join("; ")
             ),

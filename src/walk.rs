@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::parse::{self, Join, Node, Part, Redirect, RedirectOp, Simple, Word};
+use crate::parse::{self, Fall, Join, Node, Part, Redirect, RedirectOp, Simple, Word};
 use crate::repo;
 
 /// Deepest nesting of re-parsed payloads and function calls.
@@ -402,6 +402,40 @@ impl Scope {
     }
 }
 
+/// Whether a loop body names `break` or `continue`, so that the loop can end
+/// or restart with fd 0 as it was before the body's last redirect.
+fn leaves_loop_early(node: &Node) -> bool {
+    match node {
+        Node::Simple(s) => s
+            .words
+            .first()
+            .is_some_and(|w| matches!(w.raw.as_str(), "break" | "continue")),
+        Node::Seq(v) | Node::Pipeline(v) => v.iter().any(leaves_loop_early),
+        Node::AndOr(first, rest) => {
+            leaves_loop_early(first) || rest.iter().any(|(_, n)| leaves_loop_early(n))
+        }
+        Node::Cond { arms, .. } => arms.iter().any(|(n, ..)| leaves_loop_early(n)),
+        Node::If {
+            condition,
+            then,
+            otherwise,
+        } => {
+            leaves_loop_early(condition)
+                || leaves_loop_early(then)
+                || otherwise.as_deref().is_some_and(leaves_loop_early)
+        }
+        Node::Loop {
+            condition, body, ..
+        } => leaves_loop_early(condition) || leaves_loop_early(body),
+        Node::For { body, .. } => leaves_loop_early(body),
+        Node::Negated(n) | Node::Async(n) | Node::Child(n) | Node::Function(_, n) => {
+            leaves_loop_early(n)
+        }
+        Node::Redirected(n, _) => leaves_loop_early(n),
+        Node::Opaque { .. } => false,
+    }
+}
+
 /// Only recognize status when the syntax names one of these builtins without
 /// expansions or redirects, and a function does not shadow it.
 fn known_status(node: &Node, sc: &Scope) -> Option<bool> {
@@ -630,10 +664,23 @@ impl Walker<'_> {
                 if *may_skip {
                     inputs.push(sc.stdin());
                 }
-                for (a, reachable) in arms {
+                let entry = sc.stdin();
+                // A falling arm's outgoing fd 0 reaches the next arm, which a
+                // matching pattern can also enter directly.
+                let mut carried = None;
+                for (i, (a, reachable, fall)) in arms.iter().enumerate() {
                     let mut inner = sc.clone();
+                    if let Some(prev) = carried.take() {
+                        inner.set_stdin(Stdin::join([entry.clone(), prev]));
+                    }
                     self.node(a, &mut inner, from);
-                    if *reachable {
+                    let falls = *fall != Fall::No && i + 1 < arms.len();
+                    if falls {
+                        carried = Some(inner.stdin());
+                    }
+                    // `;&` always continues into the next body, so its own
+                    // outgoing stdin is not where the case ends.
+                    if *reachable && !(falls && *fall == Fall::Always) {
                         inputs.push(inner.stdin());
                     }
                     outcomes.push(inner);
@@ -671,10 +718,11 @@ impl Walker<'_> {
                 self.node(condition, sc, from);
                 let mut inner = sc.clone();
                 self.node(body, &mut inner, from);
+                let early = leaves_loop_early(body);
                 let stdin = match runs {
-                    Some(true) => inner.stdin(),
+                    Some(true) if !early => inner.stdin(),
                     Some(false) => sc.stdin(),
-                    None => Stdin::join([sc.stdin(), inner.stdin()]),
+                    _ => Stdin::join([sc.stdin(), inner.stdin()]),
                 };
                 sc.merge(vec![inner], stdin);
                 None
@@ -786,14 +834,22 @@ impl Walker<'_> {
         match values {
             Some(vals) if !vals.is_empty() && vals.len() <= MAX_FOR_VALUES => {
                 let mut outcomes = Vec::new();
+                let early = leaves_loop_early(body);
                 let mut stdin = sc.stdin();
+                // A `break` or `continue` can leave with fd 0 as it was
+                // before any iteration's redirect: keep each possible one.
+                let mut exits = vec![stdin.clone()];
                 for v in &vals {
                     let mut inner = sc.clone();
                     inner.set_stdin(stdin);
                     inner.set(var, Some(v.clone()));
                     self.node(body, &mut inner, from);
                     stdin = inner.stdin();
+                    exits.push(stdin.clone());
                     outcomes.push(inner);
+                }
+                if early {
+                    stdin = Stdin::join(exits);
                 }
                 sc.merge(outcomes, stdin);
                 sc.set(var, vals.last().cloned());
@@ -803,7 +859,7 @@ impl Walker<'_> {
                 sc.set(var, None);
                 let mut inner = sc.clone();
                 self.node(body, &mut inner, from);
-                let stdin = if values.is_some() {
+                let stdin = if values.is_some() && !leaves_loop_early(body) {
                     inner.stdin()
                 } else {
                     Stdin::join([sc.stdin(), inner.stdin()])
@@ -3243,6 +3299,57 @@ mod tests {
             .find(|i| i.name() == Some("bash") && i.args().is_empty())
             .unwrap();
         assert_eq!(reader.stdin, None);
+    }
+
+    /// A reader after a loop that left early, or inside a falling-through
+    /// `case` arm, sees the fd 0 bash gives it (loom-guard#73).
+    #[test]
+    fn stdin_survives_early_loop_exits_and_case_fall_through() {
+        let readers = |src: &str| -> Vec<Stdin> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .filter_map(|i| i.stdin.clone())
+                .collect()
+        };
+        let reads = |src: &str, want: &str| {
+            let got = readers(src);
+            assert!(
+                got.iter()
+                    .any(|s| s.texts().iter().any(|t| t.trim_end() == want)),
+                "{src:?} should read {want:?}, got {got:?}"
+            );
+        };
+        // Bash reads `first`: redirect, then break on the first iteration.
+        reads(
+            "echo original | { for i in first second; do exec <<<$i; break; done; bash; }",
+            "first",
+        );
+        // Bash reads `original`: the redirect is never reached.
+        reads(
+            "echo original | { for i in first second; do continue; exec <<<$i; done; bash; }",
+            "original",
+        );
+        reads(
+            "echo original | { while true; do break; exec <<<replacement; done; bash; }",
+            "original",
+        );
+        reads(
+            "echo original | { until false; do break; exec <<<replacement; done; bash; }",
+            "original",
+        );
+        // Normal completion still reads the last iteration's input.
+        let normal =
+            readers("echo original | { for i in first second; do exec <<<$i; done; bash; }");
+        assert_eq!(normal, [Stdin::Text("second".into())]);
+        // A `;&` or `;;&` arm hands its fd 0 to the next arm's reader.
+        for term in [";&", ";;&"] {
+            reads(&format!("echo original | {{ case x in x) exec <<<replacement {term} x) bash ;; esac; }}"), "replacement");
+        }
+        let plain =
+            readers("echo original | { case x in x) exec <<<replacement ;; x) bash ;; esac; }");
+        assert_eq!(plain, [Stdin::Text("original\n".into())]);
     }
 
     /// loom-guard#73: bash runs a compound command that is a pipeline stage
