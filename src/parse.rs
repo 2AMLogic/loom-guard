@@ -143,8 +143,14 @@ pub enum Redirect {
         op: RedirectOp,
         target: Word,
     },
-    /// `>&2`, `2>&1`, `<&-`: fd plumbing, no file.
-    FdDup,
+    /// `>&2`, `2>&1`, `<&-`: descriptor `to` is made a copy of descriptor
+    /// `from`, or closed when `from` is `None`. `close_from` is bash's
+    /// `2>&1-`, which also closes `from`.
+    FdDup {
+        to: i32,
+        from: Option<i32>,
+        close_from: bool,
+    },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
         fd: Option<i32>,
@@ -152,8 +158,8 @@ pub enum Redirect {
         expand: bool,
         body_parts: Option<Vec<Part>>,
     },
-    /// `<<< word`.
-    HereString(Word),
+    /// `<<< word`: `fd` is the explicit left-hand fd, if any.
+    HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
     ProcSub { node: Box<Node>, output: bool },
@@ -525,6 +531,25 @@ fn is_fd_word(s: &str) -> bool {
     s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
 }
 
+/// The descriptor a `>&` / `<&` copies onto: the left-hand number, or
+/// stdin for `<&` and stdout for `>&`.
+fn dup_to(fd: Option<i32>, kind: &K) -> i32 {
+    fd.unwrap_or(match kind {
+        K::DuplicateInput => 0,
+        _ => 1,
+    })
+}
+
+/// The descriptor a `>&word` / `<&word` copies, for a word bash reads as
+/// one: `-` closes, `N-` copies `N` and then closes it.
+fn dup_from(s: &str) -> (Option<i32>, bool) {
+    match s.strip_suffix('-') {
+        None => (s.parse().ok(), false),
+        Some("") => (None, false),
+        Some(n) => (n.parse().ok(), true),
+    }
+}
+
 /// `{f}>out`: the redirection `io` with the variable its fd goes to, when
 /// `w` is bash's `{var}` word for it. `None` when `w` is an ordinary word.
 fn named_fd(w: &ast::Word, io: &R, src: &str, blanked: &[NamedFd]) -> Option<Redirect> {
@@ -638,7 +663,11 @@ fn operand_offset(io: &R) -> Option<usize> {
 fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     match io {
         R::File(fd, kind, target) => match target {
-            T::Fd(_) => Redirect::FdDup,
+            T::Fd(n) => Redirect::FdDup {
+                to: dup_to(*fd, kind),
+                from: Some(*n),
+                close_from: false,
+            },
             T::ProcessSubstitution(kind, sub) => Redirect::ProcSub {
                 node: Box::new(list(&sub.list, src, blanked)),
                 output: matches!(kind, ast::ProcessSubstitutionKind::Write),
@@ -651,7 +680,12 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
                         if is_fd_word(&w.value) {
-                            return Redirect::FdDup;
+                            let (from, close_from) = dup_from(&w.value);
+                            return Redirect::FdDup {
+                                to: dup_to(*fd, kind),
+                                from,
+                                close_from,
+                            };
                         }
                         // `>&file` writes stdout and stderr to the file.
                         if matches!(kind, K::DuplicateOutput) {
@@ -677,7 +711,10 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
             },
             target: mk_word(&w.value),
         },
-        R::HereString(_, w) => Redirect::HereString(mk_word(&w.value)),
+        R::HereString(fd, w) => Redirect::HereString {
+            fd: *fd,
+            word: mk_word(&w.value),
+        },
         R::HereDocument(fd, h) => {
             let body_parts = if h.requires_expansion {
                 word::parse_heredoc(&h.doc.value, &options())
@@ -886,13 +923,21 @@ mod tests {
                 format!("{{{}{sub}}}{}", var.name, show(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup => "dup".into(),
+            Redirect::FdDup {
+                to,
+                from,
+                close_from,
+            } => format!(
+                "{to}>&{}{}",
+                from.map_or("-".to_owned(), |n| n.to_string()),
+                if *close_from { "-" } else { "" }
+            ),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => {
                 format!("{fd:?}<<{expand:?}{:?}", body.trim_end())
             }
-            Redirect::HereString(w) => format!("<<<{}", w.raw),
+            Redirect::HereString { fd, word } => format!("{fd:?}<<<{}", word.raw),
             Redirect::ProcSub { output, .. } => format!("procsub({output})"),
         }
     }
@@ -985,8 +1030,8 @@ mod tests {
             ("{f}>>out cmd", "{f}NoneAppendout"),
             ("{f}<>out cmd", "{f}NoneReadWriteout"),
             ("{f}>|out cmd", "{f}NoneWriteout"),
-            ("{f}>&2 cmd", "{f}dup"),
-            ("{f}<<<word cmd", "{f}<<<word"),
+            ("{f}>&2 cmd", "{f}1>&2"),
+            ("{f}<<<word cmd", "{f}None<<<word"),
             ("{f}<<'EOF' cmd\nbody\nEOF\n", "{f}None<<false\"body\""),
             ("{f}> >(cat) cmd", "{f}procsub(true)"),
             ("{f}< <(cat) cmd", "{f}procsub(false)"),
@@ -997,6 +1042,55 @@ mod tests {
             assert_eq!(w, ["cmd"], "{src:?}");
             assert_eq!(r, [want], "{src:?}");
         }
+    }
+
+    /// loom-guard#65: a dup names the descriptor it copies and the one it
+    /// copies onto, and a here-string may feed a descriptor other than stdin.
+    #[test]
+    fn fd_dups_carry_both_descriptors() {
+        for (src, want) in [
+            // Implicit stdin, explicit stdin, and another descriptor.
+            ("bash <&3", "0>&3"),
+            ("bash 0<&3", "0>&3"),
+            ("bash 4<&3", "4>&3"),
+            ("cmd >&2", "1>&2"),
+            ("cmd 1>&2", "1>&2"),
+            ("cmd 2>&1", "2>&1"),
+            ("exec 3>&1", "3>&1"),
+            // Closing, and a copy that closes its source.
+            ("bash <&-", "0>&-"),
+            ("exec 3<&-", "3>&-"),
+            ("cmd 2>&3-", "2>&3-"),
+            // A here-string on a descriptor.
+            ("cmd 3<<<'x'", "Some(3)<<<'x'"),
+        ] {
+            let (_, _, r) = shape(src);
+            assert_eq!(r, [want], "{src:?}");
+        }
+        // The same command's list keeps the document before the dup.
+        let (w, _, r) = shape("bash 3<<'EOF' <&3\ncat a\nEOF\n");
+        assert_eq!(w, ["bash"]);
+        assert_eq!(r, ["Some(3)<<false\"cat a\"", "0>&3"]);
+        let s = simple_of("bash 2>&3- <&1");
+        let [Redirect::FdDup {
+            to,
+            from,
+            close_from,
+        }, Redirect::FdDup {
+            to: to2,
+            from: from2,
+            close_from: close2,
+        }] = s.redirects.as_slice()
+        else {
+            panic!("{:?}", s.redirects)
+        };
+        assert_eq!((*to, *from, *close_from), (2, Some(3), true));
+        assert_eq!((*to2, *from2, *close2), (0, Some(1), false));
+        // A word the guard cannot follow is still a word dup, not a descriptor.
+        let (_, _, r) = shape("bash <&$f");
+        assert_eq!(r, ["NoneDup$f"]);
+        let (_, _, r) = shape("bash <&3x");
+        assert_eq!(r, ["NoneDup3x"]);
     }
 
     /// loom-guard#57: bash reads `{var}` as a named fd only when the braces
@@ -1083,11 +1177,11 @@ mod named_fd_tests {
                 format!("{{{}{sub}}}{}", var.name, redir(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup => "dup".into(),
+            Redirect::FdDup { .. } => "dup".into(),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => format!("{fd:?}<<{expand:?}:{:?}", body.trim_end()),
-            Redirect::HereString(w) => format!("<<<{}", w.raw),
+            Redirect::HereString { word, .. } => format!("<<<{}", word.raw),
             Redirect::ProcSub { output, .. } => format!("procsub({output})"),
         }
     }

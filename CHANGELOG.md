@@ -9,6 +9,23 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
+  or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
+  longer leaves its body unjudged
+  ([#65](https://github.com/2AMLogic/loom-guard/issues/65)). Bash copies fd
+  3 onto stdin with `<&3` (also `0<&3`), so the shell reads the document; a
+  bare `exec 3<<'EOF'` keeps the fd open for the rest of the shell. The
+  parser kept neither descriptor of a `<&N` (nor the fd of a `<<<`), and the
+  walk skipped the dup and every document on an fd other than 0: the verdict
+  was a confident allow with the body unjudged, and `bash <&3` recorded not
+  even `shell-stdin` where `bash </file` does. A dup is now resolved in
+  redirect order: it copies what an earlier redirect of the same command, or
+  a bare `exec` in this shell, bound its source to (the text of a `<<` or
+  `<<<`), else stdin is unknown and `shell-stdin` is recorded. A later
+  redirect on the same fd or on stdin, a dup that comes first, a descriptor
+  moved away (`<&3-`), and a binding made in a child shell, behind `builtin
+  exec`, or in a branch that may not have run all leave stdin unread.
+  17 corpus rows.
 - A `{var}>file` redirection after a compound command no longer makes the
   whole line a syntax error
   ([#59](https://github.com/2AMLogic/loom-guard/issues/59)). `brush-parser`
