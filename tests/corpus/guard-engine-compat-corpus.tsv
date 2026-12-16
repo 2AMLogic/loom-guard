@@ -4538,3 +4538,13 @@ deny	heredoc	{ bash <&3; } 3<<<'touch {{REPO}}/marker'		worktree	LOOM_WORKTREE_P
 allow	heredoc	{ bash; } 3<<<'touch {{REPO}}/marker'		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the group's numbered descriptor leaves ordinary stdin alone	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	heredoc	{ :; } 3<<<'touch {{REPO}}/marker'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the group's binding expires before the next command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	heredoc	bash 3<<<'touch {{REPO}}/marker' 4</dev/null 3<&4 <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	an unknown source replaces the known text on fd 3	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+# Compound commands pass redirected stdin to their bodies and retain pipe input through stderr redirects.
+deny	catastrophic	for i in 1; do bash; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	a for loop passes the here-string to bash
+deny	catastrophic	while [ -z "$d" ]; do d=1; bash; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	a while loop passes the here-string to bash
+deny	catastrophic	until false; do bash; break; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	an until loop passes the here-string to bash
+deny	catastrophic	case x in x) bash;; esac <<<'r{{}}m -rf {{}}/'					loom-guard#67	the matching case arm inherits stdin
+deny	catastrophic	if :; then bash; fi 0<<<'r{{}}m -rf {{}}/'					loom-guard#67	the then branch inherits the here-string on fd 0
+allow	catastrophic	if :; then bash; fi 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	the here-string on fd 3 leaves the then branch's stdin alone
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } 2>/dev/null					loom-guard#67	the brace group retains pipe input when stderr is redirected
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash; done 2>/dev/null					loom-guard#67	the for loop also retains pipe input when stderr is redirected
+any	core	bash < <(echo 'printf marker')					loom-guard#67	input from a process substitution is unresolved with shell-stdin

@@ -2005,6 +2005,34 @@ fn a_numbered_fd_does_not_feed_stdin_the_root_remove() {
     }
 }
 
+#[test]
+fn compound_commands_pass_stdin_to_their_bodies() {
+    let root = cat(&["rm -r", "f /"]);
+    for cmd in [
+        format!("for i in 1; do bash; done <<<'{root}'"),
+        format!("while [ -z \"$d\" ]; do d=1; bash; done <<<'{root}'"),
+        format!("until false; do bash; break; done <<<'{root}'"),
+        format!("case x in x) bash;; esac <<<'{root}'"),
+        format!("if :; then bash; fi 0<<<'{root}'"),
+        format!("echo '{root}' | {{ bash; }} 2>/dev/null"),
+        format!("echo '{root}' | for i in 1; do bash; done 2>/dev/null"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+
+    let v = eval(&format!("if :; then bash; fi 3<<<'{root}'"));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}
+
+#[test]
+fn process_substitution_on_shell_stdin_is_unresolved() {
+    let v = eval("bash < <(echo 'printf marker')");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert_eq!(v.unresolved, ["shell-stdin"], "{v:?}");
+}
+
 /// loom-guard#65: a here-document on a numbered descriptor, copied onto
 /// stdin (`3<<'EOF' bash <&3`) or bound by `exec` for a later command, is the
 /// shell's program. It must be judged, not left behind a confident allow; a
