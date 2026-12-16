@@ -1885,7 +1885,8 @@ impl Walker<'_> {
     }
 
     /// `ssh host 'cmd'` / `ssh host <<EOF`: a shell on another machine. Its
-    /// cwd and variables are unknown.
+    /// cwd and variables are unknown. ssh forwards its stdin to the remote
+    /// side, unless `-n`, or `-f` which implies it, reads `/dev/null`.
     fn ssh(&mut self, inv: &Invocation, _sc: &mut Scope) {
         let args = inv.args();
         let with_arg = [
@@ -1893,11 +1894,15 @@ impl Walker<'_> {
             "-p", "-Q", "-R", "-S", "-W", "-w", "-B",
         ];
         let mut i = 0;
+        let mut forwards = true;
         while i < args.len() {
             let Some(t) = args[i].as_str() else { break };
             if with_arg.contains(&t) {
                 i += 2;
             } else if t.starts_with('-') && t.len() > 1 {
+                if nulls_stdin(t, &with_arg) {
+                    forwards = false;
+                }
                 i += 1;
             } else {
                 break;
@@ -1906,8 +1911,15 @@ impl Walker<'_> {
         let rest = args.get(i + 1..).unwrap_or(&[]);
         let mut remote = Scope::default();
         if rest.is_empty() {
-            self.stdin_payload(inv, &mut remote);
+            // `ssh h <<EOF`: a login shell reading its program from stdin.
+            if forwards {
+                self.stdin_payload(inv, &mut remote);
+            }
             return;
+        }
+        // The remote command reads what this one does.
+        if forwards {
+            remote.set_stdin(inv.stdin.clone());
         }
         let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
         match words {
@@ -2437,6 +2449,23 @@ fn skip_opts(
         return None;
     }
     Some(i + positional)
+}
+
+/// Whether an ssh option word is `-n` or `-f`, which stop it forwarding its
+/// stdin: a lone flag, or a letter of a cluster (`-nq`) before the first
+/// one that takes an operand (`-o`, the rest of the word being that operand).
+fn nulls_stdin(word: &str, with_arg: &[&str]) -> bool {
+    let Some(short) = word.strip_prefix('-') else {
+        return false;
+    };
+    for c in short.chars() {
+        match c {
+            'n' | 'f' => return true,
+            c if with_arg.iter().any(|o| o.len() == 2 && o.ends_with(c)) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -3528,6 +3557,175 @@ mod tests {
             let w = run(src, "/s");
             assert_eq!(bash(&w).stdin, Some(Stdin::Unknown), "{src:?}");
             assert_eq!(w.unresolved, ["shell-stdin"], "{src:?}: {:?}", w.unresolved);
+        }
+    }
+
+    /// loom-guard#85: ssh hands its stdin to the remote command, so a shell
+    /// in `ssh h 'bash'` reads what was piped in or redirected, as a shell in
+    /// `bash -c 'bash'` does. The walk walked the remote program on a scope
+    /// that tracked no descriptor: the shell read nothing, and what the
+    /// command fed it went unjudged.
+    #[test]
+    fn a_shell_in_an_ssh_program_reads_the_stdin_of_its_command() {
+        // A shell on the remote side: the walk knows no cwd there.
+        let shells = |w: &Walk| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.cwd.is_none() && i.name().is_some_and(|n| SHELLS.contains(&n)))
+                .filter(|i| i.args().is_empty())
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        let fed = |src: &str, body: &str| {
+            let w = run(src, "/s");
+            assert_eq!(shells(&w), [text(body)], "{src:?}: {:?}", names(&w));
+            assert!(names(&w).contains(&body.trim_end().to_owned()), "{src:?}: {:?}", names(&w));
+            assert!(!w.unresolved.contains(&"shell-stdin"), "{src:?}: {:?}", w.unresolved);
+        };
+        // What the command reads: a pipe, a here-string, a here-document,
+        // the shell's own fd 0, and all of it past options and launchers.
+        for (src, body) in [
+            ("echo 'touch a' | ssh h 'bash'", "touch a\n"),
+            ("ssh h 'bash' <<< 'touch a'", "touch a"),
+            ("ssh h bash <<< 'touch a'", "touch a"),
+            ("ssh h 'bash' <<'EOF'\ntouch a\nEOF\n", "touch a\n"),
+            ("exec <<<'touch a'; ssh h 'bash'", "touch a"),
+            ("exec 3<<<'touch a'; ssh h 'bash' <&3", "touch a"),
+            ("ssh -i key -p 2222 user@h 'bash' <<< 'touch a'", "touch a"),
+            ("ssh -o BatchMode=no -tT -4 h 'bash' <<< 'touch a'", "touch a"),
+            ("sudo ssh h 'bash' <<< 'touch a'", "touch a"),
+            ("timeout 5 ssh h 'bash' <<< 'touch a'", "touch a"),
+        ] {
+            fed(src, body);
+        }
+        // An operand is not a cluster: its letter ends the flags.
+        fed("ssh -i./id_f h 'bash' <<< 'touch a'", "touch a");
+        fed("ssh -oUser=none h 'bash' <<< 'touch a'", "touch a");
+        // A consumer inside a conditional, a loop or a chain in the program.
+        for in_program in [
+            "if true; then bash; fi",
+            "if false; then :; else bash; fi",
+            "case x in x) bash ;; esac",
+            "for i in 1; do bash; done",
+            "true && bash",
+            "{ bash; }",
+        ] {
+            fed(&format!("echo 'touch a' | ssh h '{in_program}'"), "touch a\n");
+            fed(&format!("ssh h '{in_program}' <<< 'touch a'"), "touch a");
+        }
+        // Through a second hop.
+        fed("ssh h \"ssh h2 'bash'\" <<< 'touch a'", "touch a");
+        // `-n`, also inside a cluster, and `-f`, which implies it: ssh reads
+        // /dev/null, so nothing reaches the remote side.
+        let unfed = |src: &str| {
+            let w = run(src, "/s");
+            assert!(!names(&w).iter().any(|n| n.starts_with("touch")), "{src:?}: {:?}", names(&w));
+            assert_eq!(shells(&w), [None], "{src:?}: {:?}", names(&w));
+            assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
+        };
+        for (opts, feed) in [
+            ("-n", "<<< 'touch a'"),
+            ("-f", "<<< 'touch a'"),
+            ("-nf", "<<< 'touch a'"),
+            ("-fnq", "<<< 'touch a'"),
+            ("-qn", "<<< 'touch a'"),
+            ("-n", "<<'EOF'\ntouch a\nEOF\n"),
+        ] {
+            unfed(&format!("ssh {opts} h 'bash' {feed}"));
+        }
+        unfed("echo 'touch a' | ssh -n h 'bash'");
+        unfed("ssh -n -i key h 'bash' <<< 'touch a'");
+        // What a command in the program reads itself wins there.
+        for (program, stdin) in [
+            ("bash <<< \"touch inner\"", text("touch inner")),
+            ("bash </dev/null", Some(Stdin::Unknown)),
+            ("echo \"touch inner\" | bash", text("touch inner\n")),
+        ] {
+            let src = format!("ssh h '{program}' <<< 'touch outer'");
+            let w = run(&src, "/s");
+            assert_eq!(shells(&w), [stdin], "{src}");
+            assert!(!names(&w).contains(&"touch outer".to_owned()), "{src}: {:?}", names(&w));
+        }
+        // A reader after a join in the program reads the join's input.
+        let reader = |src: &str| {
+            run(src, "/s")
+                .invocations
+                .into_iter()
+                .find(|i| i.name() == Some("cat") && i.cwd.is_none())
+                .map(|i| i.stdin)
+        };
+        for (program, stdin) in [
+            ("cat", text("touch outer")),
+            ("if true; then exec <<< \"touch inner\"; fi; cat", text("touch inner")),
+            ("if false; then exec <<< \"touch inner\"; fi; cat", text("touch outer")),
+            ("for i in 1; do exec <<< \"touch inner\"; done; cat", text("touch inner")),
+            ("false && exec <<< \"touch inner\"; cat", text("touch outer")),
+        ] {
+            let src = format!("ssh h '{program}' <<< 'touch outer'");
+            assert_eq!(reader(&src), Some(stdin), "{src}");
+        }
+        let got = reader(
+            "ssh h 'if condition; then exec <<< \"touch inner\"; fi; cat' <<< 'touch outer'",
+        );
+        let Some(Some(Stdin::Alternatives { mut texts, unknown })) = got else {
+            panic!("expected two possible inputs: {got:?}");
+        };
+        texts.sort();
+        assert_eq!(texts, ["touch inner", "touch outer"]);
+        assert!(!unknown);
+        // The program's fd 0 is the remote side's own: a bare `exec` in it
+        // does not reach the next local reader, which reads what it read
+        // before.
+        let local = |src: &str| {
+            run(src, "/s")
+                .invocations
+                .into_iter()
+                .find(|i| i.name() == Some("cat") && i.cwd.is_some())
+                .map(|i| i.stdin)
+        };
+        let program = "ssh h \"exec <<<'touch inner'; cat\" <<< 'touch outer'; cat";
+        assert_eq!(local(program), Some(None));
+        let src = format!("exec <<<'touch own'; {program}");
+        assert_eq!(local(&src), Some(text("touch own")));
+        // A feed the guard cannot read is the shell's unknown stdin.
+        let w = run("cat /s/f | ssh h 'bash'", "/s");
+        assert_eq!(shells(&w), [Some(Stdin::Unknown)]);
+        assert_eq!(w.unresolved, ["shell-stdin"], "{:?}", w.unresolved);
+    }
+
+    /// loom-guard#85: with no remote command, `ssh h <<'EOF'` is a login
+    /// shell reading its program from stdin, whose commands read nothing;
+    /// with `-n` it reads nothing either.
+    #[test]
+    fn an_ssh_login_shell_reads_its_program_from_stdin() {
+        for (src, before) in [
+            ("ssh h <<'EOF'\ntouch a\nEOF\n", 0),
+            ("ssh h <<< 'touch a'", 0),
+            ("echo 'touch a' | ssh h", 1),
+        ] {
+            let w = run(src, "/s");
+            let n = names(&w);
+            assert!(n.contains(&"touch a".to_owned()), "{src:?}: {n:?}");
+            assert!(n.contains(&"ssh h".to_owned()), "{src:?}: {n:?}");
+            assert_eq!(n.len(), before + 2, "{src:?}: {n:?}");
+            let touch = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("touch"))
+                .unwrap();
+            assert_eq!(touch.cwd, None, "{src:?}");
+            assert!(touch.stdin.is_none(), "{src:?}");
+            assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
+        }
+        for src in [
+            "ssh -n h <<'EOF'\ntouch a\nEOF\n",
+            "ssh -nf h <<< 'touch a'",
+            "echo 'touch a' | ssh -f h",
+        ] {
+            let w = run(src, "/s");
+            assert!(!names(&w).iter().any(|n| n.starts_with("touch")), "{src:?}: {:?}", names(&w));
+            assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
         }
     }
 }
