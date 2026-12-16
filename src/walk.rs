@@ -226,6 +226,10 @@ struct Scope {
     /// `target` the chain moved there, so later commands are judged from both.
     /// Counts only while `cwd` still equals `entry`.
     maybe_cwd: Option<(String, String)>,
+    /// Descriptors a bare `exec` bound, and what each holds: the text of a
+    /// `<<` or `<<<` on it (`exec 3<<EOF`), or unknown. They stay open for
+    /// the rest of the shell, and a later `bash <&3` reads them.
+    fds: HashMap<i32, Stdin>,
 }
 
 impl Scope {
@@ -274,6 +278,7 @@ impl Scope {
                 self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
+            self.fds.retain(|k, v| o.fds.get(k) == Some(v));
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
             }
@@ -523,7 +528,7 @@ impl Walker<'_> {
                 None
             }
             Node::Redirected(body, redirs) => {
-                let r = self.redirects(redirs, sc);
+                let r = self.redirects(redirs, sc, None);
                 // The compound command runs with the `{var}` redirections
                 // done.
                 for v in &r.fd_vars {
@@ -765,45 +770,31 @@ impl Walker<'_> {
         }
     }
 
-    /// Resolve redirects.
-    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope) -> Redirs {
+    /// Resolve redirects. `stdin` is what the command reads before them: a
+    /// pipe, or an enclosing group's document.
+    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope, stdin: Option<Stdin>) -> Redirs {
         let mut r = Redirs::default();
+        // Bash assigns named descriptors in redirect order on this command.
+        let mut named_inputs = HashMap::new();
         for red in rs {
             // `{var}>out`: an fd bash allocates (10 or above) and stores in
             // `var`. The subscript's substitutions run now; the variable
             // changes once the command's words are expanded.
-            let (named, var, red) = match red {
+            let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
                         self.word_subs(sub, sc);
                     }
                     r.fd_vars.push(var.name.clone());
-                    // Bash cannot assign a readonly variable, and `$var`
-                    // reads only element 0. A subscript that might be 0 may
-                    // replace it, so the old binding goes.
-                    let writable =
-                        writes_scalar(var) != Some(false) && !sc.readonly.contains(&var.name);
-                    (true, writable.then_some(var), inner.as_ref())
+                    (Some(var), inner.as_ref())
                 }
-                red => (false, None, red),
+                red => (None, red),
             };
-            let mut input = None;
-            // Whether this redirect replaces the command's stdin, whatever it
-            // reads: an earlier body no longer reaches it.
-            let mut hits_stdin = false;
-            let is_stdin = |fd: &Option<i32>| fd.is_none() || *fd == Some(0);
-            match red {
+            let (to, input) = match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc);
                     let a = self.resolve(target, sc);
                     let path = self.abs(&a, sc);
-                    hits_stdin = !named
-                        && match op {
-                            RedirectOp::Read | RedirectOp::ReadWrite | RedirectOp::Dup => {
-                                is_stdin(fd)
-                            }
-                            RedirectOp::Write | RedirectOp::Append => *fd == Some(0),
-                        };
                     match op {
                         RedirectOp::Write | RedirectOp::Append | RedirectOp::ReadWrite => {
                             match &path {
@@ -826,38 +817,40 @@ impl Walker<'_> {
                                 raw: target.raw.clone(),
                             });
                         }
-                        RedirectOp::Read if !named && (fd.is_none() || *fd == Some(0)) => {
+                        RedirectOp::Read if var.is_none() && (fd.is_none() || *fd == Some(0)) => {
                             if let Some(p) = &path {
                                 if !(self.exists)(p) && !sc.files.contains_key(p) {
                                     r.fails = true;
                                 }
                             }
-                            input = Some(Stdin::Unknown);
-                        }
-                        // A dup reads from the fd that the target variable names.
-                        RedirectOp::Dup if fd.is_none() || *fd == Some(0) => {
-                            if let Some([Part::Var(n, _)]) = target.parts.as_deref() {
-                                input = r
-                                    .fd_text
-                                    .iter()
-                                    .find(|(v, _)| v == n)
-                                    .map(|(_, t)| t.clone());
-                            }
                         }
                         _ => {}
                     }
+                    let to = fd.unwrap_or(match op {
+                        RedirectOp::Write | RedirectOp::Append => 1,
+                        _ => 0,
+                    });
+                    let input = match (op, target.parts.as_deref()) {
+                        (RedirectOp::Dup, Some([Part::Var(name, _)])) => named_inputs
+                            .get(name.as_str())
+                            .cloned()
+                            .unwrap_or(Stdin::Unknown),
+                        _ => Stdin::Unknown,
+                    };
+                    (to, input)
                 }
-                // Copying fd 0 onto itself leaves its input alone.
-                Redirect::FdDup { fd, from } => hits_stdin = !named && *fd == 0 && *from != Some(0),
+                Redirect::FdDup { to, from, .. } => {
+                    (*to, from.map_or(Stdin::Unknown, |n| held(&r, sc, &stdin, n)))
+                }
                 Redirect::HereDoc {
                     fd,
                     body,
                     expand,
                     body_parts,
-                } if fd.is_none() || *fd == Some(0) => {
-                    // An unquoted delimiter: its substitutions run, whatever
-                    // reads the body.
-                    input = Some(if *expand {
+                } => {
+                    // An unquoted delimiter: its substitutions run when the
+                    // document is read, whatever descriptor it feeds.
+                    let text = if *expand {
                         match body_parts {
                             Some(parts) => {
                                 self.parts_subs(parts, sc);
@@ -870,44 +863,57 @@ impl Walker<'_> {
                         }
                     } else {
                         Stdin::Text(body.clone())
-                    });
+                    };
+                    (fd.unwrap_or(0), text)
                 }
-                Redirect::HereDoc { .. } => {}
-                Redirect::HereString(w) => {
-                    self.word_subs(w, sc);
-                    if !named || var.is_some() {
-                        input = Some(match self.resolve(w, sc).text {
-                            Some(t) => Stdin::Text(t),
-                            None => Stdin::Unknown,
-                        });
+                Redirect::HereString { fd, word } => {
+                    self.word_subs(word, sc);
+                    if var.is_some_and(|v| {
+                        writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
+                    }) {
+                        continue;
                     }
+                    let text = self
+                        .resolve(word, sc)
+                        .text
+                        .map_or(Stdin::Unknown, Stdin::Text);
+                    (fd.unwrap_or(0), text)
                 }
                 Redirect::ProcSub { fd, node, output } => {
-                    hits_stdin = !named && *fd == Some(0);
                     if *output {
                         r.out_procsubs.push((**node).clone());
                     } else {
                         let mut inner = sc.clone();
                         self.node(node, &mut inner, None);
                     }
+                    (*fd, Stdin::Unknown)
                 }
-                Redirect::NamedFd { .. } => {} // unwrapped above
-            }
+                Redirect::NamedFd { .. } => continue, // unwrapped above
+            };
+
+            // Read the source before rebinding the destination (including `{f}<&$f`).
             if let Some(var) = var {
-                // Replace the binding after resolving the source. In
-                // `{f}<&$f`, the source is the fd that `f` named before the dup.
-                r.fd_text.retain(|(v, _)| v != &var.name);
-                if let Some(input) = input {
-                    if reads_scalar(var) {
-                        r.fd_text.push((var.name.clone(), input));
+                if !sc.readonly.contains(&var.name) {
+                    match writes_scalar(var) {
+                        Some(true) => {
+                            named_inputs.insert(var.name.as_str(), input);
+                        }
+                        None => {
+                            named_inputs.remove(var.name.as_str());
+                        }
+                        Some(false) => {}
                     }
                 }
-            } else if !named {
-                if input.is_some() {
-                    r.stdin = input;
-                } else if hits_stdin {
-                    r.stdin = Some(Stdin::Unknown);
-                }
+            } else {
+                bind(&mut r, to, input);
+            }
+            if let Redirect::FdDup {
+                from: Some(n),
+                close_from: true,
+                ..
+            } = red
+            {
+                bind(&mut r, *n, Stdin::Unknown);
             }
         }
         r
@@ -965,9 +971,11 @@ impl Walker<'_> {
             let mut inner = sc.clone();
             self.node(p, &mut inner, None);
         }
-        let mut r = self.redirects(&s.redirects, sc);
+        let mut r = self.redirects(&s.redirects, sc, piped.clone());
         if r.stdin.is_none() {
-            r.stdin = piped;
+            // With no redirect of its own, a command reads what encloses
+            // it, else what a bare `exec` put on this shell's stdin.
+            r.stdin = piped.or_else(|| sc.fds.get(&0).cloned());
         }
 
         let assigns: Vec<(String, Arg)> = s
@@ -1023,6 +1031,12 @@ impl Walker<'_> {
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
+        }
+        // `exec 3<<EOF` with no command to run: its redirections stay open
+        // in this shell, so a later `bash <&3` reads the document. (Behind
+        // `builtin`, bash restores the descriptors afterwards.)
+        if inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
+            sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
         }
         let name = inv.name().map(str::to_owned);
         let func = inv
@@ -1939,15 +1953,31 @@ struct Redirs {
     /// Variables `{var}>out` stores its fd in: bash overwrites each with an
     /// fd number once the redirection is done.
     fd_vars: Vec<String>,
-    /// Here-document or here-string input each `{var}` currently names,
-    /// including input copied by an earlier dup.
-    fd_text: Vec<(String, Stdin)>,
+    /// What each descriptor a redirect binds holds: the text of a `<<` or
+    /// `<<<` on it, or unknown. A later `<&N` on the same command copies
+    /// it, and a bare `exec` keeps it for the rest of the shell.
+    fds: HashMap<i32, Stdin>,
 }
 
-/// Whether `$name` reads what `{name}` or `{name[subscript]}` names: bash
-/// keeps a scalar in element 0.
-fn reads_scalar(var: &parse::FdVar) -> bool {
-    writes_scalar(var) == Some(true)
+/// Descriptor `n` comes to hold `text`: the command's stdin when `n` is 0.
+fn bind(r: &mut Redirs, n: i32, text: Stdin) {
+    r.fds.insert(n, text.clone());
+    if n == 0 {
+        r.stdin = Some(text);
+    }
+}
+
+/// What descriptor `n` holds when a redirect copies it (`<&N`): what an
+/// earlier redirect of the same command bound it to, else what the command
+/// reads (for descriptor 0), else what a bare `exec` bound it to in this
+/// shell. A descriptor the guard cannot follow holds text it cannot read.
+fn held(r: &Redirs, sc: &Scope, stdin: &Option<Stdin>, n: i32) -> Stdin {
+    r.fds
+        .get(&n)
+        .cloned()
+        .or_else(|| if n == 0 { stdin.clone() } else { None })
+        .or_else(|| sc.fds.get(&n).cloned())
+        .unwrap_or(Stdin::Unknown)
 }
 
 /// Whether `{name[subscript]}` assigns element 0, which `$name` reads: `Some`
@@ -2459,6 +2489,20 @@ mod tests {
         // A here-string the same way, and an unquoted delimiter.
         fed("{f}<<<'rm -rf a' bash <&$f\n", "rm -rf a");
         fed("{f}<<EOF bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // Named and numbered descriptors can copy each other's current input.
+        for src in [
+            "{f}<<<'echo marker' bash 3<&$f <&3",
+            "3<<<'echo marker' bash {f}<&3 <&$f",
+            "exec 3<<<'echo marker'; bash {f}<&3 <&$f",
+        ] {
+            let w = run(src, "/s");
+            let sh = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap();
+            assert_eq!(sh.stdin, Some(Stdin::Text("echo marker".into())), "{src:?}");
+        }
         // No dup, another variable, or the dup first: `$f` is then its old value.
         not_fed("{f}<<'EOF' bash\nrm -rf a\nEOF\n");
         not_fed("{f}<<'EOF' bash <&$g\nrm -rf a\nEOF\n");
@@ -2506,6 +2550,136 @@ mod tests {
         // An element `$f` does not read, or a variable bash cannot assign.
         not_fed("{f[1]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
         not_fed("readonly f=5; {f}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
+    }
+
+    /// loom-guard#65: a document on a numbered descriptor feeds a shell once
+    /// a `<&N` copies that descriptor onto stdin, on the same command or
+    /// after a bare `exec` bound it for the rest of the shell.
+    #[test]
+    fn a_numbered_fd_document_duped_onto_stdin_feeds_the_shell() {
+        fn bash(w: &Walk) -> &Invocation {
+            w.invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .expect("bash")
+        }
+        let fed = |src: &str, body: &str, cmds: &[&str]| {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), cmds, "{src:?}");
+            assert_eq!(bash(&w).stdin, Some(Stdin::Text(body.to_owned())), "{src:?}");
+            assert!(!w.unresolved.contains(&"shell-stdin"), "{src:?}: {:?}", w.unresolved);
+        };
+        let unknown = |src: &str| {
+            let w = run(src, "/s");
+            assert!(!names(&w).iter().any(|n| n.starts_with("touch")), "{src:?}: {:?}", names(&w));
+            assert_eq!(bash(&w).stdin, Some(Stdin::Unknown), "{src:?}");
+            assert!(w.unresolved.contains(&"shell-stdin"), "{src:?}: {:?}", w.unresolved);
+        };
+        // The same command: the descriptor is the command's stdin, spelled
+        // or not, wherever the document stands in the list.
+        for redirs in [
+            "3<<'EOF' <&3",
+            "3<<'EOF' 0<&3",
+            "</dev/null 3<<'EOF' <&3",
+            "3<<'EOF' 4<&3 <&4",
+            "3<<'EOF' <&3-",
+        ] {
+            fed(&format!("bash {redirs}\ntouch a\nEOF\n"), "touch a\n", &["touch a", "bash"]);
+        }
+        fed("3<<'EOF' bash <&3\ntouch a\nEOF\n", "touch a\n", &["touch a", "bash"]);
+        fed("bash <<'EOF' 3<&0 <&3\ntouch a\nEOF\n", "touch a\n", &["touch a", "bash"]);
+        fed("bash 3<<<'touch a' <&3", "touch a", &["touch a", "bash"]);
+        // An unquoted delimiter walks as a document on stdin does: its
+        // substitutions run too.
+        let on_stdin = run("bash <<EOF\n$(touch b)\ntouch a\nEOF\n", "/s");
+        let numbered = run("bash 3<<EOF <&3\n$(touch b)\ntouch a\nEOF\n", "/s");
+        assert!(names(&on_stdin).contains(&"touch a".to_string()));
+        assert_eq!(names(&numbered), names(&on_stdin));
+        assert_eq!(bash(&numbered).stdin, bash(&on_stdin).stdin);
+        // A bare `exec` binds the descriptor for the rest of the shell.
+        fed(
+            "exec 3<<'EOF'\ntouch a\nEOF\nbash <&3\n",
+            "touch a\n",
+            &["exec", "touch a", "bash"],
+        );
+        for rest in [
+            "bash 0<&3",
+            "cat <&3 | bash",
+            "exec 4<&3; bash <&4",
+            "(bash <&3)",
+            "exec <&3; bash",
+            "for i in 1; do :; done; bash <&3",
+        ] {
+            let w = run(&format!("exec 3<<<'touch a'; {rest}"), "/s");
+            assert_eq!(names(&w).last().map(String::as_str), Some("bash"), "{rest:?}");
+            assert!(names(&w).contains(&"touch a".to_string()), "{rest:?}: {:?}", names(&w));
+            assert_eq!(bash(&w).stdin, Some(Stdin::Text("touch a".into())), "{rest:?}");
+        }
+        for (src, cmds) in [
+            // Through `command`, and with an option of its own.
+            ("command exec 3<<<'touch a'; bash <&3", &["exec", "touch a", "bash"][..]),
+            ("exec -c 3<<<'touch a'; bash <&3", &["exec -c", "touch a", "bash"][..]),
+            // In a function body, which runs in this shell.
+            (
+                "f() { exec 3<<<'touch a'; }; f; bash <&3",
+                &["exec", "f", "touch a", "bash"][..],
+            ),
+            // The latest binding wins.
+            (
+                "exec 3<<<'touch b'; exec 3<<<'touch a'; bash <&3",
+                &["exec", "exec", "touch a", "bash"][..],
+            ),
+        ] {
+            fed(src, "touch a", cmds);
+        }
+        // A pipe the command reads is copied too (`<&0`).
+        fed("echo 'touch a' | bash <&0", "touch a\n", &["echo touch a", "touch a", "bash"]);
+        // A descriptor nothing bound, or bound after the dup.
+        for src in [
+            "bash <&3",
+            "bash <&1",
+            "bash <&0",
+            "bash <&3 3<<'EOF'\ntouch a\nEOF\n",
+            "exec 3</dev/null; bash <&3",
+            "exec 4<&3 3<<<'touch a'; bash <&4",
+        ] {
+            unknown(src);
+        }
+        // Rebound to something else, closed, or moved away first.
+        for redirs in ["3</dev/null <&3", "3<&- <&3", "4<&3- <&3", "<&3 </dev/null"] {
+            unknown(&format!("bash 3<<'EOF' {redirs}\ntouch a\nEOF\n"));
+        }
+        for rest in [
+            "exec 3</dev/null; bash <&3",
+            "exec 3<&-; bash <&3",
+            "exec 4<&3-; bash <&3",
+        ] {
+            unknown(&format!("exec 3<<<'touch a'; {rest}"));
+        }
+        // Not bound for what follows: no `exec`, `builtin exec`, a child
+        // shell, a body not called, or a branch or chain that may not have run.
+        for src in [
+            "3<<<'touch a'; bash <&3",
+            "builtin exec 3<<<'touch a'; bash <&3",
+            "(exec 3<<<'touch a'); bash <&3",
+            "exec 3<<<'touch a' & bash <&3",
+            "f() { exec 3<<<'touch a'; }; bash <&3",
+            "if true; then exec 3<<<'touch a'; fi; bash <&3",
+            "true && exec 3<<<'touch a'; bash <&3",
+        ] {
+            unknown(src);
+        }
+        // A redirect on another descriptor leaves stdin alone.
+        for src in [
+            "bash 4<&3",
+            "bash 3<<<'touch a'",
+            "bash 3<<'EOF' 4<&3\ntouch a\nEOF\n",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["bash"], "{src:?}");
+            assert_eq!(bash(&w).stdin, None, "{src:?}");
+            assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
+        }
     }
 
     #[test]
