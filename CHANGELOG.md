@@ -227,6 +227,18 @@ its GitHub Release notes, so a tag cannot be released without one.
   quotes. A `#` right after `))` is part of the word, as in bash, not a
   comment.
 
+### Added
+
+- Test `corpus_agreement` fails when the committed `tests/corpus/REPORT.md`
+  differs from the report the run renders. The failure names the
+  regeneration command, `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`,
+  and the first line that differs
+  ([#83](https://github.com/2AMLogic/loom-guard/issues/83)). Nothing compared
+  the two, so a commit that added corpus rows without a regeneration left the
+  report stating an agreement rate and gap counts its own corpus no longer
+  had: `c54f0f9` added 6 rows, and the committed report still said 4,472
+  judged rows. `REPORT.md` is regenerated: 4,163 of 4,478 judged rows (92%).
+
 ## [0.1.1] - 2026-12-07
 
 ### Fixed

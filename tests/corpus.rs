@@ -14,11 +14,14 @@
 //! The test does not require 100% agreement (the bash guard's verdicts are
 //! not the spec for log-mode rules). It fails on:
 //! - an **enforced** ask or deny where the row expects allow (a new false
-//!   block), and
-//! - agreement falling below the floor below.
+//!   block),
+//! - agreement falling below the floor below, and
+//! - a committed `tests/corpus/REPORT.md` that differs from the report the
+//!   run renders.
 //!
 //! `UPDATE_CORPUS_REPORT=1 cargo test --test corpus` rewrites
-//! `tests/corpus/REPORT.md`.
+//! `tests/corpus/REPORT.md`. After adding or changing corpus rows, commit the
+//! rewritten file.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -415,8 +418,9 @@ fn corpus_agreement() {
         .filter(|o| matches!(o.class, Class::Agree | Class::AgreeWould | Class::AgreeWouldFires))
         .count();
     let report = render(&outcomes, agree, judged.len());
-    if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
+    let update = std::env::var_os("UPDATE_CORPUS_REPORT").is_some();
+    if update {
         std::fs::write(path, &report).expect("write REPORT.md");
     }
     eprintln!("{}", report.lines().take(40).collect::<Vec<_>>().join("\n"));
@@ -436,6 +440,71 @@ fn corpus_agreement() {
         "agreement {agree}/{} fell below {AGREEMENT_FLOOR_PERCENT}%",
         judged.len()
     );
+    if !update {
+        let committed = std::fs::read_to_string(path).expect("read REPORT.md");
+        if let Some(message) = stale_report(&committed, &report) {
+            panic!("{message}");
+        }
+    }
+}
+
+/// loom-guard#83: the failure for a committed `REPORT.md` that is not what
+/// this run renders, or `None` when the two are equal. A corpus change
+/// without a regeneration leaves the report stating an agreement rate and
+/// gap counts its own corpus no longer has.
+fn stale_report(committed: &str, rendered: &str) -> Option<String> {
+    if committed == rendered {
+        return None;
+    }
+    let (a, b): (Vec<&str>, Vec<&str>) = (committed.lines().collect(), rendered.lines().collect());
+    let n = a
+        .iter()
+        .zip(&b)
+        .position(|(x, y)| x != y)
+        .unwrap_or_else(|| a.len().min(b.len()));
+    let (why, lines) = match (a.get(n).copied(), b.get(n).copied()) {
+        (None, None) => (
+            "they differ only in the line ending after the last line".to_owned(),
+            String::new(),
+        ),
+        (x, y) => (
+            format!("first difference at line {}", n + 1),
+            format!(
+                "\n  committed: {}\n  rendered:  {}",
+                x.unwrap_or("<end of file>"),
+                y.unwrap_or("<end of file>"),
+            ),
+        ),
+    };
+    Some(format!(
+        "tests/corpus/REPORT.md does not match the report this run renders from the corpus \
+         ({why}). Regenerate it and commit the result:\n    UPDATE_CORPUS_REPORT=1 cargo \
+         test --test corpus{lines}"
+    ))
+}
+
+/// The check above catches what it should, and names the way out.
+#[test]
+fn stale_report_check_names_the_regeneration_command() {
+    let rendered = "# Corpus agreement report\n\n**Agreement: 4163 of 4478 judged rows (92%).**\n";
+    assert_eq!(stale_report(rendered, rendered), None);
+    for (committed, line) in [
+        (
+            "# Corpus agreement report\n\n**Agreement: 4157 of 4472 judged rows (92%).**\n",
+            3,
+        ),
+        ("# Corpus agreement report\n", 2),
+        (
+            "# Corpus agreement report\n\n**Agreement: 4163 of 4478 judged rows (92%).**\n\nmore\n",
+            4,
+        ),
+    ] {
+        let message = stale_report(committed, rendered).unwrap();
+        assert!(message.contains(&format!("(first difference at line {line})")), "{message}");
+        assert!(message.contains("UPDATE_CORPUS_REPORT=1 cargo test --test corpus"), "{message}");
+    }
+    let message = stale_report(rendered.trim_end_matches('\n'), rendered).unwrap();
+    assert!(message.contains("only in the line ending"), "{message}");
 }
 
 fn render(outcomes: &[Outcome], agree: usize, judged: usize) -> String {
