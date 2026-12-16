@@ -1776,3 +1776,247 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
         assert!(v.unresolved.is_empty(), "{delim:?}: {v:?}");
     }
 }
+
+/// loom-guard#59: `{var}>file` after a compound command. `brush-parser` takes
+/// only a number before a redirection operator, so the `{var}` word after
+/// `}`, `done`, `fi`, `esac`, `)` or a function body was a syntax error and
+/// nothing on the line was judged, the catastrophic tier included.
+#[test]
+fn a_named_fd_redirect_after_a_compound_command_does_not_hide_the_line() {
+    let rf = cat(&["rm -r", "f /"]);
+    for compound in [
+        "{ :; }",
+        "while false; do :; done",
+        "until true; do :; done",
+        "for i in 1; do :; done",
+        "if true; then :; fi",
+        "case x in x) : ;; esac",
+        "( :; )",
+        "f() { :; }",
+        "function f { :; }",
+        "[[ 1 ]]",
+        "(( 1 ))",
+    ] {
+        let cmd = format!("{compound} {{f}}>/dev/null; {rf}");
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{compound}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{compound}");
+        // The whole line is judged, not only its catastrophic tier.
+        assert_eq!(v.parse, ParseStatus::Understood, "{compound}: {v:?}");
+        assert!(v.unresolved.is_empty(), "{compound}: {:?}", v.unresolved);
+    }
+    // Every operator that takes a `{var}` takes it there.
+    for redir in [
+        "{f}</dev/null; ",
+        "{f}>>/dev/null; ",
+        "{f}<>/dev/null; ",
+        "{f}>|/dev/null; ",
+        "{f}>&2; ",
+        "{f}<<<word; ",
+        "{f}>/dev/null {g}</dev/null; ",
+        "{f}> >(cat); ",
+        "{f}< <(cat); ",
+        "{f}> \\\n/dev/null; ",
+    ] {
+        let cmd = cat(&["{ :; } ", redir, &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{redir:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{redir:?}: {v:?}");
+        assert!(v.unresolved.is_empty(), "{redir:?}: {:?}", v.unresolved);
+    }
+    // A here-document on the named fd, then the next command.
+    for redir in ["{f}<<'EOF'\nbody\nEOF", "{f}<<-EOF\n\tbody\n\tEOF"] {
+        let cmd = cat(&["{ :; } ", redir, "\n", &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{redir:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{redir:?}: {v:?}");
+    }
+    // `)` is a metacharacter: the word may follow it directly. A
+    // `\<newline>` between the braces and the operator is nothing.
+    for cmd in [
+        cat(&["( :; ){f}>out; ", &rf]),
+        cat(&["{ :; } {f}\\\n>/dev/null; ", &rf]),
+        cat(&["{ :; } {f}>\\\n/dev/null; ", &rf]),
+        cat(&["{ :; } {f}>\t/dev/null; ", &rf]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+    // Bash rejects `[[ {f}>x ]]` too: `{f}>` is a redirection there. The
+    // blanked test still parses, so the line is judged; nothing bash would
+    // have run is lost.
+    let v = eval(&cat(&["[[ {f}>x ]]; ", &rf]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    // What comes before still holds: a `cd`, a failed chain.
+    assert_eq!(
+        eval(&cat(&["cd / && { :; } {f}>/dev/null; rm -r", "f *"])).decision,
+        Decision::Deny
+    );
+    assert_eq!(eval(&cat(&["false || { :; } {f}>/dev/null || ", &rf])).decision, Decision::Deny);
+    // The `{var}` word of a simple command on the same line is read as
+    // bash reads it too: a redirection, not an argument.
+    let v = eval(&cat(&["{ :; } {g}>/dev/null; bash {f}<<'EOF'\n", "echo hi\nEOF"]));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}
+
+/// loom-guard#59: the common `while read … done {fd}<file` shape is judged
+/// like the same loop with a plain redirect.
+#[test]
+fn a_while_read_loop_with_a_named_fd_is_judged_like_its_plain_redirect() {
+    let rf = cat(&["rm -r", "f /"]);
+    let body = "while read -r line; do echo \"$line\"; done";
+    let v = eval(&format!("{body} {{fd}}</dev/null; {rf}"));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:rm-root"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    assert_eq!(eval(&format!("{body} </dev/null; {rf}")).rule, Some("catastrophic:rm-root"));
+    // The loop itself and what follows are judged as on the plain form.
+    for (a, b) in [
+        (
+            format!("{body} {{fd}}</dev/null; echo after"),
+            format!("{body} </dev/null; echo after"),
+        ),
+        (
+            format!("{body} {{fd}}</dev/null; git checkout -- ."),
+            format!("{body} </dev/null; git checkout -- ."),
+        ),
+    ] {
+        let (a, b) = (eval_in(&a, REPO), eval_in(&b, REPO));
+        assert_eq!(a.decision, b.decision, "{a:?} vs {b:?}");
+        assert_eq!(a.rule, b.rule, "{a:?} vs {b:?}");
+        assert_eq!(a.parse, b.parse, "{a:?} vs {b:?}");
+        assert_eq!(a.parse, ParseStatus::Understood, "{a:?}");
+    }
+}
+
+/// loom-guard#59: bash stores the fd number in the variable, so a value it
+/// held before is gone once the redirection is done, and a stale one must
+/// not be judged in its place.
+#[test]
+fn a_named_fd_redirect_after_a_compound_command_overwrites_its_variable() {
+    let rf = cat(&["rm -r", "f \"$f\""]);
+    // Allowed because `$f` is unresolved: judged, not skipped.
+    let allow = |cmd: &str| {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+        assert_eq!(v.unresolved, ["rm-target"], "{cmd:?}: {v:?}");
+    };
+    // After the command.
+    allow(&cat(&["f=/; { :; } {f}>/dev/null; ", &rf]));
+    allow(&cat(&["f=/; { :; } {f[$(printf 0)]}>/dev/null; ", &rf]));
+    assert_eq!(
+        eval(&cat(&["f=/; { :; } >/dev/null; ", &rf])).decision,
+        Decision::Deny,
+        "the plain redirect leaves the value"
+    );
+    // Inside the group: the redirection is done before the group runs.
+    allow(&cat(&["f=/; { ", &rf, "; } {f}>/dev/null"]));
+    assert_eq!(eval(&cat(&["f=/; { ", &rf, "; } >/dev/null"])).decision, Decision::Deny);
+    // A subshell does the redirection in its own shell: outside, the value
+    // is unchanged, and inside, it is the fd number.
+    allow(&cat(&["f=/; ( ", &rf, " ) {f}>/dev/null"]));
+    assert_eq!(
+        eval(&cat(&["f=/; ( :; ) {f}>/dev/null; ", &rf])).decision,
+        Decision::Deny,
+        "a subshell's named fd does not escape"
+    );
+    assert_eq!(
+        eval(&cat(&["f=/; { :; } {f}>/dev/null | cat; ", &rf])).decision,
+        Decision::Deny,
+        "a pipeline stage is a subshell too"
+    );
+    assert_eq!(
+        eval(&cat(&["f=/; { :; } {f}>/dev/null & ", &rf])).decision,
+        Decision::Deny,
+        "a background command runs in a child shell"
+    );
+    assert_eq!(
+        eval(&cat(&["f=/; g() { :; } {f}>/dev/null; ", &rf])).decision,
+        Decision::Deny,
+        "a function's redirection waits for a call"
+    );
+}
+
+/// loom-guard#59: the named fd is never stdin. A document or string on it
+/// is not what a shell in the group reads, and what its body substitutes
+/// runs all the same.
+#[test]
+fn a_named_fd_after_a_compound_command_is_never_stdin() {
+    let rf = cat(&["rm -r", "f /"]);
+    for (named, plain) in [
+        (
+            cat(&["{ bash; } {f}<<'EOF'\n", &rf, "\nEOF\n"]),
+            cat(&["{ bash; } <<'EOF'\n", &rf, "\nEOF\n"]),
+        ),
+        (cat(&["{ sh; } {f}<<<'", &rf, "'"]), cat(&["{ sh; } <<<'", &rf, "'"])),
+    ] {
+        let v = eval(&named);
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+        assert_eq!(eval(&plain).decision, Decision::Deny, "the plain form feeds stdin");
+    }
+    // An unquoted document is expanded wherever it goes.
+    let v = eval(&cat(&["{ :; } {f}<<EOF\n$(", &rf, ")\nEOF\n"]));
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    // The target of the named fd is still a write.
+    let req = Request {
+        command: "{ :; } {f}>notes.txt; echo hi".into(),
+        cwd: Some(REPO.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let j = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&j)), &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    // The rest of the line is judged in full: other rules are not set to log.
+    let req = Request {
+        command: "{ :; } {f}>/dev/null; git checkout -- .".into(),
+        cwd: Some(WT.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let j = serde_json::json!({"guards": {"modes": {"ask:git-checkout-dot": "ask"}}});
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&j)), &Probe);
+    assert_eq!(v.decision, Decision::Ask, "{v:?}");
+}
+
+/// loom-guard#59: bash rejects these lines itself (checked on bash 5.2.21),
+/// so nothing runs and nothing is judged.
+#[test]
+fn brace_words_bash_rejects_after_a_compound_command_stay_a_parse_error() {
+    let rf = cat(&["rm -r", "f /"]);
+    for head in [
+        "{ :; } {f} >out; ",
+        "{ :; } {f}\t>/dev/null; ",
+        "{ :; } {f}\n>/dev/null; ",
+        "{ :; } {f}&>/dev/null; ",
+        "{ :; } {f}&>>/dev/null; ",
+        "{ :; } \"{f}\">out; ",
+        "{ :; } {\"f\"}>out; ",
+        "{ :; } {'f'}>out; ",
+        "{ :; } \\{f\\}>out; ",
+        "{ :; } {f}2>out; ",
+        "{fd}</dev/null while true; do :; done; ",
+        "{fd}</dev/null { echo hi; }; ",
+        "{ :; } {f}<<'EOF' bash\nbody\nEOF\n",
+        "{ :; } {1}>out; ",
+        "{ :; } {}>out; ",
+        "{ :; } {a,b}>out; ",
+        "{ :; } {f[]}>out; ",
+        "{ :; } {f}> {g}>out; ",
+        "{ :; } {f}>(cat); ",
+        "while false; do :; done{f}>out; ",
+        "{ :; } {f}<<{g}>x\nbody\n{g}>x\n",
+    ] {
+        let cmd = cat(&[head, &rf]);
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{head:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed, "{head:?}: {v:?}");
+        assert!(v.rule.is_none(), "{head:?}: {v:?}");
+    }
+}

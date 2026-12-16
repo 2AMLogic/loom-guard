@@ -524,6 +524,11 @@ impl Walker<'_> {
             }
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc);
+                // The compound command runs with the `{var}` redirections
+                // done.
+                for v in &r.fd_vars {
+                    sc.set(v, None);
+                }
                 let start = self.out.invocations.len();
                 let last = self.node(body, sc, r.stdin);
                 for p in r.out_procsubs {
@@ -764,6 +769,19 @@ impl Walker<'_> {
     fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope) -> Redirs {
         let mut r = Redirs::default();
         for red in rs {
+            // `{var}>out`: an fd bash allocates (10 or above) and stores in
+            // `var`. The subscript's substitutions run now; the variable
+            // changes once the command's words are expanded.
+            let (named, red) = match red {
+                Redirect::NamedFd { var, inner } => {
+                    if let Some(sub) = &var.subscript {
+                        self.word_subs(sub, sc);
+                    }
+                    r.fd_vars.push(var.name.clone());
+                    (true, inner.as_ref())
+                }
+                red => (false, red),
+            };
             match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc);
@@ -791,7 +809,7 @@ impl Walker<'_> {
                                 raw: target.raw.clone(),
                             });
                         }
-                        RedirectOp::Read if fd.is_none() || *fd == Some(0) => {
+                        RedirectOp::Read if !named && (fd.is_none() || *fd == Some(0)) => {
                             if let Some(p) = &path {
                                 if !(self.exists)(p) && !sc.files.contains_key(p) {
                                     r.fails = true;
@@ -809,6 +827,17 @@ impl Walker<'_> {
                     expand,
                     body_parts,
                 } => {
+                    // On a named fd it is not stdin: only what its body
+                    // runs is seen.
+                    if named {
+                        if *expand {
+                            match body_parts {
+                                Some(parts) => self.parts_subs(parts, sc),
+                                None => self.out.note("nested-parse-error"),
+                            }
+                        }
+                        continue;
+                    }
                     if fd.is_some() && *fd != Some(0) {
                         continue;
                     }
@@ -829,11 +858,13 @@ impl Walker<'_> {
                 }
                 Redirect::HereString(w) => {
                     self.word_subs(w, sc);
-                    let a = self.resolve(w, sc);
-                    r.stdin = Some(match a.text {
-                        Some(t) => Stdin::Text(t),
-                        None => Stdin::Unknown,
-                    });
+                    if !named {
+                        let a = self.resolve(w, sc);
+                        r.stdin = Some(match a.text {
+                            Some(t) => Stdin::Text(t),
+                            None => Stdin::Unknown,
+                        });
+                    }
                 }
                 Redirect::ProcSub { node, output } => {
                     if *output {
@@ -843,6 +874,7 @@ impl Walker<'_> {
                         self.node(node, &mut inner, None);
                     }
                 }
+                Redirect::NamedFd { .. } => {} // unwrapped above
             }
         }
         r
@@ -932,12 +964,20 @@ impl Walker<'_> {
             for (n, v) in assigns {
                 sc.set(&n, v.text);
             }
+            // A redirection on its own opens and closes its fd: bash stores
+            // nothing in a `{var}` it names.
             if !r.writes.is_empty() {
                 let mut inv = Invocation::new(vec![Arg::lit(":")], sc.cwd.clone());
                 inv.writes = r.writes;
                 self.out.invocations.push(inv);
             }
             return (None, None);
+        }
+
+        // Words are expanded before redirections are done, so `"$f"` above
+        // still read the old value of a `{f}>out` variable.
+        for v in &r.fd_vars {
+            sc.set(v, None);
         }
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
@@ -1863,6 +1903,9 @@ struct Redirs {
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
     out_procsubs: Vec<Node>,
+    /// Variables `{var}>out` stores its fd in: bash overwrites each with an
+    /// fd number once the redirection is done.
+    fd_vars: Vec<String>,
 }
 
 /// Most words one brace list may expand to.
@@ -2278,5 +2321,46 @@ mod tests {
             .invocations
             .iter()
             .any(|i| i.argv.get(1).is_some_and(|a| a.is("x"))));
+    }
+
+    /// loom-guard#59: `{var}>out` after a compound command (brush-parser cannot
+    /// read it; the parser adapter blanks the word and gives the redirection its
+    /// variable back). Bash does the redirection before the compound command
+    /// runs, in the shell that runs it.
+    #[test]
+    fn a_named_fd_after_a_compound_command_belongs_to_the_shell_that_runs_it() {
+        // Inside the group, `$f` is already the fd number.
+        let w = run("f=/tmp/a; { rm -rf \"$f\"; } {f}>/s/o", "/s");
+        assert_eq!(names(&w), ["rm -rf ?"]);
+        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        // After it.
+        let w = run("f=/tmp/a; { :; } {f}>/s/o; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), [":", "rm -rf ?"]);
+        // A subshell does the redirection in its own shell: outside it, before
+        // and after, the value is the old one.
+        let w = run("f=/tmp/a; ( rm -rf \"$f\"; ) {f}>/s/o; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["rm -rf ?", "rm -rf /tmp/a"]);
+        // The subscript's substitution runs first, once.
+        let w = run("{ :; } {arr[$(printf 0)]}>/s/o; echo after", "/s");
+        assert_eq!(names(&w), ["printf 0", ":", "echo after"]);
+    }
+
+    /// loom-guard#59: the named fd is never stdin, and an unquoted document on
+    /// it is expanded all the same.
+    #[test]
+    fn a_named_fd_after_a_compound_command_is_not_stdin() {
+        for src in [
+            "{ cat; } {f}<<'EOF'\nrm -rf a\nEOF\n",
+            "{ cat; } {f}<<<'rm -rf a'",
+            "{ cat; } {f}</s/f",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["cat"], "{src:?}");
+            assert!(w.invocations[0].stdin.is_none(), "{src:?}");
+        }
+        let w = run("{ cat; } <<'EOF'\nrm -rf a\nEOF\n", "/s");
+        assert!(w.invocations[0].stdin.is_some());
+        let w = run("{ cat; } {f}<<EOF\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", "cat"]);
     }
 }
