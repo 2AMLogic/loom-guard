@@ -2323,6 +2323,62 @@ mod tests {
             .any(|i| i.argv.get(1).is_some_and(|a| a.is("x"))));
     }
 
+    #[test]
+    fn named_fd_redirects_keep_the_command_and_visit_the_subscript_once() {
+        // The subscript's substitution runs once, and the argument slots
+        // before and after the redirection keep their place.
+        let w = run("printf '<%s>\\n' before {arr[$(printf 0)]}>/dev/null after", "/s");
+        assert_eq!(names(&w), ["printf 0", "printf <%s>\\n before after"]);
+        assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
+        // Also through a launcher, and as the first word of the command.
+        let w = run("timeout {fd}>/dev/null 5 rm -f a", "/s");
+        assert_eq!(names(&w), ["rm -f a"]);
+        let w = run("{fd}>/dev/null X=1 rm -f a \"$X\"", "/s");
+        let rm = &w.invocations[0];
+        assert_eq!(rm.name(), Some("rm"));
+        assert!(rm.assign("X").is_some_and(|a| a.is("1")));
+        // The write target is still the command's.
+        let w = run("{fd}>/s/o cmd", "/s");
+        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+    }
+
+    #[test]
+    fn a_named_fd_is_not_stdin() {
+        // `{f}<<EOF bash` feeds fd $f: bash reads its own stdin, so the
+        // body is not what runs. (A payload's commands are recorded before
+        // the shell that runs them.)
+        let w = run("{f}<<'EOF' bash\nrm -rf a\nEOF\n", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        let w = run("{f}<<'EOF' bash\nrm -rf a\nEOF\nbash <<'EOF'\nrm -rf b\nEOF\n", "/s");
+        assert_eq!(names(&w), ["bash", "rm -rf b", "bash"]);
+        // Its substitutions run all the same.
+        let w = run("{f}<<EOF cmd\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", "cmd"]);
+        // `{f}<file` opens a file on the new fd, not on stdin.
+        let w = run("{f}</s/f cat", "/s");
+        assert_eq!(names(&w), ["cat"]);
+        assert!(w.invocations[0].stdin.is_none());
+    }
+
+    #[test]
+    fn a_named_fd_overwrites_its_variable_once_the_command_runs() {
+        // Words expand before the redirection, so `$f` is still the old value.
+        let w = run("f=/tmp/a; {f}>/s/o echo \"$f\"", "/s");
+        assert_eq!(names(&w), ["echo /tmp/a"]);
+        // Afterwards bash has replaced it with an fd number.
+        let w = run("f=/tmp/a; {f}>/s/o cmd; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
+        let w = run("f=/tmp/a; {f[0]}>/s/o cmd; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["cmd", "rm -rf ?"]);
+        let w = run("f=/tmp/a; {f[$(printf 0)]}>/s/o cmd; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w), ["printf 0", "cmd", "rm -rf ?"]);
+        // For a group too, see
+        // `a_named_fd_after_a_compound_command_belongs_to_the_shell_that_runs_it`.
+        // A redirection on its own opens and closes the fd: nothing is assigned.
+        let w = run("f=/tmp/a; {f}>/s/o; rm -rf \"$f\"", "/s");
+        assert_eq!(names(&w).last().map(String::as_str), Some("rm -rf /tmp/a"));
+    }
+
     /// loom-guard#59: `{var}>out` after a compound command (brush-parser cannot
     /// read it; the parser adapter blanks the word and gives the redirection its
     /// variable back). Bash does the redirection before the compound command

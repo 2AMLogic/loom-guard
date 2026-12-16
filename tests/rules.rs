@@ -1777,6 +1777,187 @@ fn non_ascii_unicode_heredoc_delimiter_judges_both_locales() {
     }
 }
 
+/// loom-guard#57: `{var}>file` is bash's named-fd redirection (4.1+). The
+/// parser read `{f}` as a word, so `{f}>out bash <<'EOF'` ran a command named
+/// `{f}` with `bash` for an argument (the body was never judged), and `timeout
+/// {f}>out 5 cp …` peeled `timeout` down to `5`.
+#[test]
+fn named_fd_redirects_do_not_shift_the_command() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let confined = |cmd: &str| {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+        assert!(v.unresolved.is_empty(), "{cmd:?}: {v:?}");
+    };
+    // A heredoc that reaches bash: its body runs.
+    for lead in ["{f}>out ", "{fd}>out ", "{fd[i]}>out "] {
+        confined(&format!("{lead}bash <<'EOF'\n{cp}\nEOF\n"));
+    }
+    // Before the command, among the arguments.
+    for lead in ["", "VAR=1 ", "sudo -u x "] {
+        confined(&format!("{lead}{{f}}>/dev/null {cp}"));
+    }
+    confined(&format!("timeout {{f}}>/dev/null 5 {cp}"));
+    confined(&format!("cp {{f}}>/dev/null /tmp/a {REPO}/b"));
+    // An assignment that follows the redirection is still a prefix.
+    confined(&format!("{{f}}>/dev/null VAR=1 {cp}"));
+    confined(&format!("A=1 {{f[0]}}>/dev/null VAR=2 {cp}"));
+    // Assignment-shaped words after the command are operands.
+    let cmd = cat(&[
+        "{f}>/dev/null dd count=0 conv=nocreat,notrunc of=",
+        "/dev/mapper/loom-test",
+    ]);
+    let v = eval(&cmd);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:disk-wipe"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    let v = eval_in("{f}>/dev/null touch a=b", REPO);
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    // A command-keyed rule sees the real command: a branch switch in the
+    // primary checkout. (The default branch itself is no mutation.)
+    for cmd in [
+        "{f}>/dev/null git checkout feature/y",
+        "timeout {f}>/dev/null 5 git checkout feature/y",
+        "{f}>/dev/null VAR=1 git checkout feature/y",
+        "{arr[0]}>/dev/null git checkout feature/y",
+        "sudo -u x {f}>/dev/null git checkout feature/y",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // A `\<newline>` between `{f}` and the operator is nothing.
+    confined(&format!("{{f}}>\\\n/dev/null {cp}"));
+    confined(&format!("{{f}}\\\n>/dev/null {cp}"));
+    // Every operator but `&>` takes a named fd.
+    for cmd in [
+        format!("{{f}}<missing {cp}"),
+        format!("{{f}}>>/dev/null {cp}"),
+        format!("{{f}}<>/dev/null {cp}"),
+        format!("{{f}}>|/dev/null {cp}"),
+        format!("{{f}}>&2 {cp}"),
+        format!("{{f}}<<<word {cp}"),
+        format!("{{f}}<<'EOF'\ncat\nEOF\n{cp}"),
+        format!("{{f}}> >(cat) {cp}"),
+        format!("{{f}}< <(cat) {cp}"),
+    ] {
+        confined(&cmd);
+    }
+    // Enforced, the verdict is the rule's.
+    let json = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let req = Request {
+        command: format!("{{f}}>/dev/null {cp}"),
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    // `x<y` is not a named fd: `x` is the command and the body never runs.
+    let v = eval(&format!("x<y bash <<'EOF'\n{cp}\nEOF\n"));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+}
+
+/// loom-guard#57: bash reads `{var}` as a named fd only when the braces and
+/// the name are unquoted, the name is an identifier, and the operator follows
+/// the braces directly. Anything else is an ordinary word: the command `{f}`
+/// runs (and fails), and what follows are its arguments.
+#[test]
+fn brace_words_bash_does_not_read_as_a_named_fd_stay_words() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    for cmd in [
+        // Whitespace before the operator.
+        format!("{{f}} >/dev/null {cp}"),
+        format!("{{f}} > /dev/null {cp}"),
+        format!("{{f}}\t>/dev/null {cp}"),
+        format!("{{f}}\\\n >/dev/null {cp}"),
+        // Not an identifier.
+        format!("{{1}}>/dev/null {cp}"),
+        format!("{{}}>/dev/null {cp}"),
+        format!("{{$f}}>/dev/null {cp}"),
+        format!("{{f-g}}>/dev/null {cp}"),
+        // Quoted.
+        format!("\"{{f}}\">/dev/null {cp}"),
+        format!("{{f\"\"}}>/dev/null {cp}"),
+        format!("{{'f'}}>/dev/null {cp}"),
+        // An empty or incomplete subscript, or a brace list.
+        format!("{{f[]}}>/dev/null {cp}"),
+        format!("{{f[}}]}}>/dev/null {cp}"),
+        format!("{{a,b}}>/dev/null {cp}"),
+        format!("{{a..b}}>/dev/null {cp}"),
+        // `&>` is stdout and stderr; an explicit number is that fd.
+        format!("{{f}}&>/dev/null {cp}"),
+        format!("{{f}}&>>/dev/null {cp}"),
+        format!("{{f}}2>/dev/null {cp}"),
+        format!("{{f}} 2>/dev/null {cp}"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+}
+
+/// loom-guard#57: `{f}<<'EOF' bash` feeds the new fd `$f`. Bash reads its own
+/// stdin, so the body is not what runs.
+#[test]
+fn a_named_fd_heredoc_does_not_feed_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    for cmd in [
+        format!("{{f}}<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("{{f}}<<'EOF' sh\n{cp}\nEOF\n"),
+        format!("{{f[0]}}<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("bash {{f}}<<'EOF'\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // The same body on bash's stdin runs.
+    let v = eval(&format!("bash <<'EOF'\n{cp}\nEOF\n"));
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    // An unquoted delimiter is still expanded: its substitutions run.
+    let v = eval(&format!("{{f}}<<EOF bash\n$({cp})\nEOF\n"));
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+}
+
+/// loom-guard#57: `{name}` with no redirection operator after it is a literal
+/// file name. `writer_operands` dropped every `{alnum}` argument to make up for
+/// the parser leaving `{fd}>file` in argv, which hid `touch {foo}` in the
+/// primary checkout; `{1}`, which bash never reads as a named fd, went too.
+#[test]
+fn literal_brace_file_names_are_write_targets() {
+    for cmd in [
+        "touch {foo}",
+        "mkdir {foo}",
+        "tee {foo}",
+        "cp /tmp/a {foo}",
+        "sed -i 's/a/b/' {foo}",
+        "sed -i 's/a/b/' README.md {foo}",
+        "cp /tmp/a {1}",
+        "sed -i 's/a/b/' {fd}",
+    ] {
+        logged_as(cmd, REPO, "worktree-write-confinement", Decision::Deny);
+    }
+    // Outside every checkout they allow.
+    for cmd in [
+        "touch /tmp/{foo}",
+        "mkdir /tmp/{foo}",
+        "cp /tmp/a /tmp/{foo}",
+        "sed -i 's/a/b/' /tmp/{foo}",
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+}
 /// loom-guard#59: `{var}>file` after a compound command. `brush-parser` takes
 /// only a number before a redirection operator, so the `{var}` word after
 /// `}`, `done`, `fi`, `esac`, `)` or a function body was a syntax error and
