@@ -2733,6 +2733,10 @@ fn a_download_piped_into_a_shell_behind_ssh_fires_the_pipe_to_shell_rule() {
             format!("ssh h \"ssh h2 '{shell}'\""),
             // The first stage of a pipeline in the remote program reads the pipe.
             format!("ssh h '{shell} | cat'"),
+            format!("ssh h 'if false; then exec </dev/null; fi; {shell}'"),
+            format!("ssh h 'if condition; then exec </dev/null; fi; {shell}'"),
+            format!("ssh -o 'StdinNull = no' h '{shell}'"),
+            format!("ssh -o 'StdinNull no' -o 'StdinNull = yes' h '{shell}'"),
         ] {
             let cmd = pipe(&stage);
             assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
@@ -2749,6 +2753,8 @@ fn a_download_piped_into_a_shell_behind_ssh_fires_the_pipe_to_shell_rule() {
             pipe(&format!("ssh -qn h '{shell}'")),
             pipe(&format!("ssh h '{shell}' </dev/null")),
             pipe(&format!("ssh h '{shell}' <<< 'echo safe'")),
+            pipe(&format!("{{ ssh h '{shell}'; }} </dev/null")),
+            format!("f() {{ ssh h '{shell}'; }}; {}", pipe("f </dev/null")),
             // fd 0 replaced inside the remote program: a redirect on the
             // shell, on a group or on a function call around it, an `exec`,
             // an `xargs` that takes the pipe, ssh's own `StdinNull`.
@@ -2756,9 +2762,14 @@ fn a_download_piped_into_a_shell_behind_ssh_fires_the_pipe_to_shell_rule() {
             pipe(&format!("ssh h '{{ {shell}; }} </dev/null'")),
             pipe(&format!("ssh h 'f() {{ {shell}; }}; f </dev/null'")),
             pipe(&format!("ssh h 'exec </dev/null; {shell}'")),
+            pipe(&format!("ssh h 'if true; then exec </dev/null; fi; {shell}'")),
+            pipe(&format!(
+                "ssh h 'if condition; then exec </dev/null; else exec </dev/null; fi; {shell}'"
+            )),
             pipe(&format!("ssh h 'xargs {shell}'")),
             pipe(&format!("ssh -o StdinNull=yes h '{shell}'")),
             pipe(&format!("ssh -oStdinNull=yes h '{shell}'")),
+            pipe(&format!("ssh -o 'StdinNull = yes' h '{shell}'")),
             cat(&[
                 "exec 3<<<'echo safe'; ",
                 &pipe(&format!("ssh h '{shell}' <&3")),

