@@ -2005,6 +2005,76 @@ fn a_numbered_fd_does_not_feed_stdin_the_root_remove() {
     }
 }
 
+/// loom-guard#65: a here-document on a numbered descriptor, copied onto
+/// stdin (`3<<'EOF' bash <&3`) or bound by `exec` for a later command, is the
+/// shell's program. It must be judged, not left behind a confident allow; a
+/// descriptor the guard cannot follow is recorded, not assumed empty.
+#[test]
+fn a_numbered_fd_document_duped_onto_stdin_runs_its_body() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    // The same command, implicit and explicit stdin.
+    for cmd in [
+        format!("3<<'EOF' bash <&3\n{cp}\nEOF\n"),
+        format!("3<<'EOF' bash 0<&3\n{cp}\nEOF\n"),
+        format!("bash 3<<<'{cp}' <&3"),
+        // A bare `exec` binds the descriptor for a later command.
+        format!("exec 3<<'EOF'\n{cp}\nEOF\nbash <&3\n"),
+        format!("exec 3<<<'{cp}'; bash <&3"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // A catastrophic command in the body fires at the tier's mode.
+    let rm = cat(&["rm -r", "f $HOME"]);
+    for cmd in [
+        format!("3<<'EOF' bash <&3\n{rm}\nEOF\n"),
+        format!("exec 3<<'EOF'\n{rm}\nEOF\nbash <&3\n"),
+        format!("exec 3<<<'{rm}'; bash <&3"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-home");
+    }
+    // Enforced, the verdict is the rule's.
+    let json = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let req = Request {
+        command: format!("3<<'EOF' bash <&3\n{cp}\nEOF\n"),
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+    // A descriptor the guard cannot follow is the shell's unknown stdin:
+    // unbound, bound only after the dup, reopened from a file, or closed
+    // with the command that opened it.
+    for cmd in [
+        "bash <&3".to_owned(),
+        format!("bash <&3 3<<'EOF'\n{cp}\nEOF\n"),
+        format!("bash 3<<'EOF' <&3 </dev/null\n{cp}\nEOF\n"),
+        format!("3<<'EOF'\n{cp}\nEOF\nbash <&3\n"),
+        format!("exec 3<<<'{cp}'; exec 3</dev/null; bash <&3"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+        assert_eq!(v.unresolved, ["shell-stdin"], "{cmd:?}: {v:?}");
+    }
+    // A redirect on another descriptor leaves stdin alone: nothing runs.
+    for cmd in [
+        format!("bash 3<<'EOF' 4<&3\n{cp}\nEOF\n"),
+        format!("bash 3<<'EOF'\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+}
+
 /// loom-guard#57: `{name}` with no redirection operator after it is a literal
 /// file name. `writer_operands` dropped every `{alnum}` argument to make up for
 /// the parser leaving `{fd}>file` in argv, which hid `touch {foo}` in the
