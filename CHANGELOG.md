@@ -271,6 +271,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   counted. Its parentheses do not nest either, unquoted or inside double
   quotes. A `#` right after `))` is part of the word, as in bash, not a
   comment.
+- `tests/corpus/REPORT.md` is checked out with LF line endings
+  (`.gitattributes`), so the byte-for-byte comparison in
+  `committed_report_matches_corpus` does not fail on a checkout that converts
+  line endings ([#83](https://github.com/2AMLogic/loom-guard/issues/83)).
 
 ## [0.1.1] - 2026-12-07
 
