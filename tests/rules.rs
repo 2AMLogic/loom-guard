@@ -2824,3 +2824,41 @@ fn ssh_configuration_inspection_does_not_walk_a_remote_program() {
         }
     }
 }
+
+#[test]
+fn ssh_session_and_descriptor_settings_control_the_pipe_to_shell_rule() {
+    let json = serde_json::json!({"guards": {"modes": {"catastrophic:curl-pipe-shell": "deny"}}});
+    let enforced = Config::resolve(|_| None, Some(&json));
+    for (stage, decision) in [
+        ("ssh -f h sh", Decision::Allow),
+        ("ssh -o ForkAfterAuthentication=yes h sh", Decision::Allow),
+        ("ssh -n h sh", Decision::Allow),
+        (r#"ssh -o 'StdinNull="yes"' h sh"#, Decision::Allow),
+        ("ssh -o 'StdinNull yes # noninteractive' h sh", Decision::Allow),
+        ("ssh -N h sh", Decision::Allow),
+        ("ssh -o SessionType=none h sh", Decision::Allow),
+        ("ssh -o SessionType=default h sh", Decision::Deny),
+        ("ssh h 'exec 3<&0; if true; then exec 3</dev/null; fi; sh <&3'", Decision::Allow),
+        (
+            "ssh h 'exec 3<&0; if check; then exec 3</dev/null; else exec 3</dev/null; fi; sh <&3'",
+            Decision::Allow,
+        ),
+        ("ssh h 'exec 3<&0; { sh <&3; } 3</dev/null'", Decision::Allow),
+        ("ssh h 'exec 3<&0; if check; then exec 3</dev/null; fi; sh <&3'", Decision::Deny),
+        ("ssh h 'exec 3<&0; { :; } 3</dev/null; sh <&3'", Decision::Deny),
+    ] {
+        let req = Request {
+            command: cat(&["cur", "l --version | ", stage]),
+            cwd: Some(WT.into()),
+            home: Some(HOME.into()),
+            env: BTreeMap::new(),
+        };
+        let v = evaluate_with(&req, &enforced, &Probe);
+        assert_eq!(v.decision, decision, "{stage}: {v:?}");
+        assert_eq!(
+            v.rule,
+            (decision == Decision::Deny).then_some("catastrophic:curl-pipe-shell"),
+            "{stage}: {v:?}"
+        );
+    }
+}

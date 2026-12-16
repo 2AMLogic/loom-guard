@@ -166,10 +166,6 @@ impl InputBinding {
         }
     }
 
-    fn join(inputs: impl IntoIterator<Item = Self>) -> Self {
-        inputs.into_iter().reduce(Self::merge).unwrap_or_default()
-    }
-
     fn merge(self, other: Self) -> Self {
         Self {
             value: Stdin::join([self.value, other.value]),
@@ -179,24 +175,45 @@ impl InputBinding {
     }
 }
 
-/// Stdin on the successful and failed exits of a short-circuit chain.
-/// An absent exit is unreachable.
-struct ChainStdin {
-    success: Option<InputBinding>,
-    failure: Option<InputBinding>,
+type Descriptors = HashMap<i32, InputBinding>;
+
+fn join_descriptors(exits: impl IntoIterator<Item = Descriptors>) -> Descriptors {
+    exits
+        .into_iter()
+        .reduce(|mut left, mut right| {
+            for (fd, input) in &mut left {
+                *input = std::mem::take(input).merge(right.remove(fd).unwrap_or_default());
+            }
+            // A descriptor absent on one path has an untracked input there.
+            left.extend(
+                right
+                    .into_iter()
+                    .map(|(fd, input)| (fd, InputBinding::default().merge(input))),
+            );
+            left
+        })
+        .unwrap_or_default()
 }
 
-impl ChainStdin {
-    fn after(input: InputBinding, success: Option<bool>) -> Self {
+/// Descriptor bindings on the successful and failed exits of a short-circuit chain.
+/// An absent exit is unreachable.
+struct ChainDescriptors {
+    success: Option<Descriptors>,
+    failure: Option<Descriptors>,
+}
+
+impl ChainDescriptors {
+    fn after(fds: &Descriptors, success: Option<bool>) -> Self {
         Self {
-            success: (success != Some(false)).then(|| input.clone()),
-            failure: (success != Some(true)).then_some(input),
+            success: (success != Some(false)).then(|| fds.clone()),
+            failure: (success != Some(true)).then(|| fds.clone()),
         }
     }
 
     fn record(&mut self, join: Join, next: Self) {
-        let combine = |a: Option<InputBinding>, b: Option<InputBinding>| {
-            a.into_iter().chain(b).reduce(InputBinding::merge)
+        let combine = |a: Option<Descriptors>, b: Option<Descriptors>| match (a, b) {
+            (Some(a), Some(b)) => Some(join_descriptors([a, b])),
+            (a, b) => a.or(b),
         };
         match join {
             Join::And => {
@@ -351,7 +368,7 @@ struct Scope {
     pipe_context: PipeContext,
     /// Open descriptors with tracked input: a compound command's stdin
     /// and bindings a bare `exec` keeps for the rest of the shell.
-    fds: HashMap<i32, InputBinding>,
+    fds: Descriptors,
 }
 
 impl Scope {
@@ -397,6 +414,23 @@ impl Scope {
         result
     }
 
+    /// Restore the group's redirected descriptors when it finishes.
+    fn with_redirects<T>(&mut self, fds: Descriptors, run: impl FnOnce(&mut Self) -> T) -> T {
+        let saved: Vec<_> = fds
+            .into_iter()
+            .map(|(fd, input)| (fd, self.fds.insert(fd, input)))
+            .collect();
+        let result = run(self);
+        for (fd, input) in saved {
+            if let Some(input) = input {
+                self.fds.insert(fd, input);
+            } else {
+                self.fds.remove(&fd);
+            }
+        }
+        result
+    }
+
     fn stdin(&self) -> InputBinding {
         self.fds.get(&0).cloned().unwrap_or_default()
     }
@@ -409,9 +443,8 @@ impl Scope {
         }
     }
 
-    /// Keep the prior conservative treatment of other state. Stdin is joined
-    /// separately because callers know which paths can reach the next reader.
-    fn merge(&mut self, outcomes: Vec<Scope>, stdin: InputBinding) {
+    /// Callers join descriptors separately using the reachable exits.
+    fn merge(&mut self, outcomes: Vec<Scope>, fds: Descriptors) {
         for o in outcomes {
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
@@ -422,16 +455,6 @@ impl Scope {
                 self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
-            self.fds.retain(|fd, input| {
-                if *fd == 0 {
-                    return true;
-                }
-                let Some(other) = o.fds.get(fd) else {
-                    return false;
-                };
-                input.reads_pipe |= other.reads_pipe;
-                input.value == other.value
-            });
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
             }
@@ -448,12 +471,12 @@ impl Scope {
             }
             self.readonly.extend(o.readonly);
         }
-        self.set_stdin(stdin);
+        self.fds = fds;
     }
 }
 
 /// Whether a loop body names `break` or `continue`, so that the loop can end
-/// or restart with fd 0 as it was before the body's last redirect.
+/// or restart with descriptors as they were before the body's last redirect.
 fn leaves_loop_early(node: &Node) -> bool {
     match node {
         Node::Simple(s) => s
@@ -645,7 +668,7 @@ impl Walker<'_> {
                 let first_status = known_status(first, sc);
                 let mut last = self.node(first, sc, from);
                 self.cd_chained = false;
-                let mut input = ChainStdin::after(sc.stdin(), first_status);
+                let mut input = ChainDescriptors::after(&sc.fds, first_status);
                 let mut path = sc.clone();
                 let mut as_if = Self::as_if(&path, last.clone());
                 for (i, (join, c)) in rest.iter().enumerate() {
@@ -665,13 +688,13 @@ impl Walker<'_> {
                         Join::And => &input.success,
                         Join::Or => &input.failure,
                     };
-                    if let Some(stdin) = reachable {
-                        path.set_stdin(stdin.clone());
+                    if let Some(fds) = reachable {
+                        path.fds.clone_from(fds);
                     }
                     let status = known_status(c, &path);
                     last = self.node(c, &mut path, from);
                     if reachable.is_some() {
-                        input.record(*join, ChainStdin::after(path.stdin(), status));
+                        input.record(*join, ChainDescriptors::after(&path.fds, status));
                     }
                     self.cd_chained = false;
                     as_if = Self::as_if(&path, last.clone());
@@ -704,38 +727,37 @@ impl Walker<'_> {
                 // The chain's own outcome stands (a later `cd` inside it may
                 // have cleared it): let `merge` see it as agreed.
                 sc.maybe_cwd = path.maybe_cwd.clone();
-                let stdin = InputBinding::join(input.success.into_iter().chain(input.failure));
-                sc.merge(vec![path], stdin);
+                let fds = join_descriptors(input.success.into_iter().chain(input.failure));
+                sc.merge(vec![path], fds);
                 last
             }
             Node::Cond { arms, may_skip } => {
                 let mut outcomes = Vec::new();
                 let mut inputs = Vec::new();
                 if *may_skip {
-                    inputs.push(sc.stdin());
+                    inputs.push(sc.fds.clone());
                 }
-                let entry = sc.stdin();
-                // A falling arm's outgoing fd 0 reaches the next arm, which a
+                // A falling arm's descriptors reach the next arm, which a
                 // matching pattern can also enter directly.
                 let mut carried = None;
                 for (i, (a, reachable, fall)) in arms.iter().enumerate() {
                     let mut inner = sc.clone();
                     if let Some(prev) = carried.take() {
-                        inner.set_stdin(InputBinding::join([entry.clone(), prev]));
+                        inner.fds = join_descriptors([sc.fds.clone(), prev]);
                     }
                     self.node(a, &mut inner, from);
                     let falls = *fall != Fall::No && i + 1 < arms.len();
                     if falls {
-                        carried = Some(inner.stdin());
+                        carried = Some(inner.fds.clone());
                     }
                     // `;&` always continues into the next body, so its own
-                    // outgoing stdin is not where the case ends.
+                    // outgoing descriptors belong to the next arm.
                     if *reachable && !(falls && *fall == Fall::Always) {
-                        inputs.push(inner.stdin());
+                        inputs.push(inner.fds.clone());
                     }
                     outcomes.push(inner);
                 }
-                sc.merge(outcomes, InputBinding::join(inputs));
+                sc.merge(outcomes, join_descriptors(inputs));
                 None
             }
             Node::If {
@@ -751,12 +773,15 @@ impl Walker<'_> {
                 if let Some(otherwise) = otherwise {
                     self.node(otherwise, &mut no, from);
                 }
-                let stdin = match status {
-                    Some(true) => yes.stdin(),
-                    Some(false) => no.stdin(),
-                    None => InputBinding::join([yes.stdin(), no.stdin()]),
+                let fds = match status {
+                    Some(true) => std::mem::take(&mut yes.fds),
+                    Some(false) => std::mem::take(&mut no.fds),
+                    None => join_descriptors([
+                        std::mem::take(&mut yes.fds),
+                        std::mem::take(&mut no.fds),
+                    ]),
                 };
-                sc.merge(vec![yes, no], stdin);
+                sc.merge(vec![yes, no], fds);
                 None
             }
             Node::Loop {
@@ -769,12 +794,15 @@ impl Walker<'_> {
                 let mut inner = sc.clone();
                 self.node(body, &mut inner, from);
                 let early = leaves_loop_early(body);
-                let stdin = match runs {
-                    Some(true) if !early => inner.stdin(),
-                    Some(false) => sc.stdin(),
-                    _ => InputBinding::join([sc.stdin(), inner.stdin()]),
+                let fds = match runs {
+                    Some(true) if !early => std::mem::take(&mut inner.fds),
+                    Some(false) => std::mem::take(&mut sc.fds),
+                    _ => join_descriptors([
+                        std::mem::take(&mut sc.fds),
+                        std::mem::take(&mut inner.fds),
+                    ]),
                 };
-                sc.merge(vec![inner], stdin);
+                sc.merge(vec![inner], fds);
                 None
             }
             Node::Negated(body) => self.node(body, sc, from),
@@ -839,11 +867,7 @@ impl Walker<'_> {
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc, None);
                 let start = self.out.invocations.len();
-                let last = if let Some(stdin) = r.fds.get(&0).cloned() {
-                    sc.with_stdin(stdin, |sc| self.node(body, sc, from))
-                } else {
-                    self.node(body, sc, from)
-                };
+                let last = sc.with_redirects(r.fds, |sc| self.node(body, sc, from));
                 for p in r.out_procsubs {
                     let mut inner = sc.clone();
                     inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
@@ -905,23 +929,25 @@ impl Walker<'_> {
             Some(vals) if !vals.is_empty() && vals.len() <= MAX_FOR_VALUES => {
                 let mut outcomes = Vec::new();
                 let early = leaves_loop_early(body);
-                let mut stdin = sc.stdin();
-                // A `break` or `continue` can leave with fd 0 as it was
+                let mut fds = sc.fds.clone();
+                // A `break` or `continue` can leave with descriptors as they were
                 // before any iteration's redirect: keep each possible one.
-                let mut exits = vec![stdin.clone()];
+                let mut exits = Vec::new();
                 for v in &vals {
                     let mut inner = sc.clone();
-                    inner.set_stdin(stdin);
+                    if early {
+                        exits.push(fds.clone());
+                    }
+                    inner.fds = fds;
                     inner.set(var, Some(v.clone()));
                     self.node(body, &mut inner, from);
-                    stdin = inner.stdin();
-                    exits.push(stdin.clone());
+                    fds = std::mem::take(&mut inner.fds);
                     outcomes.push(inner);
                 }
                 if early {
-                    stdin = InputBinding::join(exits);
+                    fds = join_descriptors(exits.into_iter().chain([fds]));
                 }
-                sc.merge(outcomes, stdin);
+                sc.merge(outcomes, fds);
                 sc.set(var, vals.last().cloned());
             }
             Some(vals) if vals.is_empty() => {}
@@ -929,12 +955,12 @@ impl Walker<'_> {
                 sc.set(var, None);
                 let mut inner = sc.clone();
                 self.node(body, &mut inner, from);
-                let stdin = if values.is_some() && !leaves_loop_early(body) {
-                    inner.stdin()
+                let fds = if values.is_some() && !leaves_loop_early(body) {
+                    std::mem::take(&mut inner.fds)
                 } else {
-                    InputBinding::join([sc.stdin(), inner.stdin()])
+                    join_descriptors([std::mem::take(&mut sc.fds), std::mem::take(&mut inner.fds)])
                 };
-                sc.merge(vec![inner], stdin);
+                sc.merge(vec![inner], fds);
                 sc.set(var, None);
             }
         }
@@ -1001,11 +1027,12 @@ impl Walker<'_> {
                 if !any_parsed {
                     self.out.note(class);
                 } else if same_shell {
-                    let stdin = InputBinding::join(outcomes.iter().map(Scope::stdin));
+                    let fds =
+                        join_descriptors(outcomes.iter_mut().map(|s| std::mem::take(&mut s.fds)));
                     let mut it = outcomes.into_iter();
                     if let Some(first) = it.next() {
                         *sc = first;
-                        sc.merge(it.collect(), stdin);
+                        sc.merge(it.collect(), fds);
                     }
                 }
                 None
@@ -1493,10 +1520,11 @@ impl Walker<'_> {
                 self.node(b, &mut inner, from);
                 outcomes.push(inner);
             }
-            let stdin = InputBinding::join(
-                std::iter::once(sc.stdin()).chain(outcomes.iter().map(Scope::stdin)),
+            let fds = join_descriptors(
+                std::iter::once(std::mem::take(&mut sc.fds))
+                    .chain(outcomes.iter_mut().map(|s| std::mem::take(&mut s.fds))),
             );
-            sc.merge(outcomes, stdin);
+            sc.merge(outcomes, fds);
             None
         };
         self.depth -= 1;
@@ -2006,6 +2034,8 @@ impl Walker<'_> {
         let mut rest = inv.args();
         let mut saw_host = false;
         let mut stdin_null = None;
+        let mut fork_after_auth = None;
+        let mut no_session = None;
         while let [arg, tail @ ..] = rest {
             let word = arg.as_str();
             if word == Some("--") {
@@ -2034,7 +2064,14 @@ impl Walker<'_> {
             while let Some(flag) = flags.next() {
                 match flag {
                     'G' => return, // OpenSSH prints its configuration and exits.
-                    'n' | 'f' => stdin_null = Some(true),
+                    'n' => stdin_null = Some(true),
+                    'f' => fork_after_auth = Some(true),
+                    'N' => no_session = Some(true),
+                    's' => {
+                        // The subsystem flag also sets SessionType. OpenSSH
+                        // rejects combining it with a sessionless mode.
+                        no_session.get_or_insert(false);
+                    }
                     // An option operand consumes the rest of its cluster or
                     // the next word, including any flag-looking characters.
                     c if "BDEFIJLOPQRSWbceilmopw".contains(c) => {
@@ -2043,8 +2080,20 @@ impl Walker<'_> {
                         } else {
                             Some(flags.as_str())
                         };
-                        if c == 'o' && stdin_null.is_none() {
-                            stdin_null = operand.and_then(stdin_null_option);
+                        if c == 'o' {
+                            // Each configuration keyword uses its first value.
+                            match operand.and_then(ssh_config_option) {
+                                Some(SshConfigOption::StdinNull(value)) => {
+                                    stdin_null.get_or_insert(value);
+                                }
+                                Some(SshConfigOption::ForkAfterAuthentication(value)) => {
+                                    fork_after_auth.get_or_insert(value);
+                                }
+                                Some(SshConfigOption::NoSession(value)) => {
+                                    no_session.get_or_insert(value);
+                                }
+                                None => {}
+                            }
                         }
                         break;
                     }
@@ -2052,7 +2101,11 @@ impl Walker<'_> {
                 }
             }
         }
-        let forwards = stdin_null != Some(true);
+        if no_session == Some(true) {
+            return;
+        }
+        // Both the configuration keyword and its short flag, -f, imply -n.
+        let forwards = stdin_null != Some(true) && fork_after_auth != Some(true);
         let mut remote = Scope {
             pipe_context: PipeContext::Remote,
             ..Scope::default()
@@ -2410,7 +2463,7 @@ struct Redirs {
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. A later `<&N` on the same command copies
     /// it, and a bare `exec` keeps it for the rest of the shell.
-    fds: HashMap<i32, InputBinding>,
+    fds: Descriptors,
 }
 
 /// Descriptor `n` comes to hold `text`: the command's stdin when `n` is 0.
@@ -2602,26 +2655,58 @@ fn skip_opts(
     Some(i + positional)
 }
 
-/// The value of an ssh `-o StdinNull` setting. A space or an optionally
-/// whitespace-padded equals sign separates the keyword from its value.
-fn stdin_null_option(opt: &str) -> Option<bool> {
-    let opt = opt.trim_matches([' ', '\t']);
-    let (key, value) = opt
-        .split_once('=')
-        .or_else(|| opt.split_once([' ', '\t']))?;
-    if !key
-        .trim_end_matches([' ', '\t'])
-        .eq_ignore_ascii_case("StdinNull")
-    {
+enum SshConfigOption {
+    StdinNull(bool),
+    ForkAfterAuthentication(bool),
+    NoSession(bool),
+}
+
+fn ssh_config_option(option: &str) -> Option<SshConfigOption> {
+    let option = option.trim_matches([' ', '\t', '\r', '\n', '\x0c']);
+    let (key, value) = option.split_at(option.find([' ', '\t', '='])?);
+    let parse = match key.to_ascii_lowercase().as_str() {
+        "stdinnull" => SshConfigOption::StdinNull,
+        "forkafterauthentication" => SshConfigOption::ForkAfterAuthentication,
+        "sessiontype" => SshConfigOption::NoSession,
+        _ => return None,
+    };
+    let value = value.trim_start_matches([' ', '\t']);
+    let value = value
+        .strip_prefix('=')
+        .unwrap_or(value)
+        .trim_start_matches([' ', '\t']);
+    let mut word = String::new();
+    let mut quote = None;
+    for (i, ch) in value.char_indices() {
+        match (quote, ch) {
+            // These keywords only accept fixed words without escaped characters.
+            (_, '\\') => return None,
+            (Some(open), ch) if ch == open => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, ' ' | '\t') => {
+                let tail = value[i..].trim_start_matches([' ', '\t']);
+                if !tail.is_empty() && !tail.starts_with('#') {
+                    return None;
+                }
+                break;
+            }
+            _ => word.push(ch),
+        }
+    }
+    if quote.is_some() {
         return None;
     }
-    match value
-        .trim_matches([' ', '\t'])
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "yes" | "true" => Some(true),
-        "no" | "false" => Some(false),
+    let word = word.to_ascii_lowercase();
+    if key.eq_ignore_ascii_case("SessionType") {
+        return match word.as_str() {
+            "none" => Some(parse(true)),
+            "default" | "subsystem" => Some(parse(false)),
+            _ => None,
+        };
+    }
+    match word.as_str() {
+        "yes" | "true" => Some(parse(true)),
+        "no" | "false" => Some(parse(false)),
         _ => None,
     }
 }
@@ -3236,6 +3321,12 @@ mod tests {
                 "exec 3<<<'touch b'; exec 3<<<'touch a'; bash <&3",
                 &["exec", "exec", "touch a", "bash"][..],
             ),
+            // A known successful branch or chain keeps its binding.
+            (
+                "if true; then exec 3<<<'touch a'; fi; bash <&3",
+                &["true", "exec", "touch a", "bash"][..],
+            ),
+            ("true && exec 3<<<'touch a'; bash <&3", &["true", "exec", "touch a", "bash"][..]),
         ] {
             fed(src, "touch a", cmds);
         }
@@ -3264,15 +3355,15 @@ mod tests {
             unknown(&format!("exec 3<<<'touch a'; {rest}"));
         }
         // Not bound for what follows: no `exec`, `builtin exec`, a child
-        // shell, a body not called, or a branch or chain that may not have run.
+        // shell, a body not called, or an unreachable branch or chain.
         for src in [
             "3<<<'touch a'; bash <&3",
             "builtin exec 3<<<'touch a'; bash <&3",
             "(exec 3<<<'touch a'); bash <&3",
             "exec 3<<<'touch a' & bash <&3",
             "f() { exec 3<<<'touch a'; }; bash <&3",
-            "if true; then exec 3<<<'touch a'; fi; bash <&3",
-            "true && exec 3<<<'touch a'; bash <&3",
+            "if false; then exec 3<<<'touch a'; fi; bash <&3",
+            "false && exec 3<<<'touch a'; bash <&3",
         ] {
             unknown(src);
         }
@@ -4088,6 +4179,74 @@ mod tests {
             .find(|i| i.name() == Some("cat"))
             .unwrap();
         assert_eq!(reader.piped_from.as_deref(), Some("printf"));
+    }
+
+    #[test]
+    fn ssh_readers_follow_saved_descriptors_through_branches_and_groups() {
+        for (program, producers) in [
+            ("if true; then exec 3</dev/null; fi; cat <&3", vec![None]),
+            ("if check; then exec 3</dev/null; else exec 3<&-; fi; cat <&3", vec![None]),
+            ("if check; then exec 3</dev/null; fi; cat <&3", vec![Some("date")]),
+            ("true && exec 3</dev/null; cat <&3", vec![None]),
+            ("false && exec 3</dev/null; cat <&3", vec![Some("date")]),
+            ("if true; then exec 4<&3; fi; cat <&4", vec![Some("date")]),
+            ("{ cat <&3; } 3</dev/null; cat <&3", vec![None, Some("date")]),
+        ] {
+            let w = run(&format!("date | ssh h 'exec 3<&0; {program}'"), "/s");
+            let actual: Vec<_> = w
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("cat"))
+                .map(|i| i.piped_from.as_deref())
+                .collect();
+            assert_eq!(actual, producers, "{program}");
+        }
+    }
+
+    #[test]
+    fn ssh_options_control_stdin_independently_of_the_session() {
+        for options in [
+            "-n",
+            "-f",
+            "-o ForkAfterAuthentication=yes -o StdinNull=no",
+            "-o 'StdinNull=\"yes\"'",
+            "-o 'StdinNull yes # noninteractive'",
+        ] {
+            let w = run(&format!("printf hello | ssh {options} h cat"), "/s");
+            let reader = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("cat"))
+                .unwrap();
+            assert_eq!(reader.piped_from, None, "{options}");
+            assert_eq!(reader.stdin, None, "{options}");
+        }
+        for options in [
+            "-N",
+            "-qN",
+            "-o SessionType=none",
+            "-o 'SessionType \"none\" # tunnel'",
+        ] {
+            for command in [" cat", ""] {
+                let w = run(&format!("ssh {options} h{command} <<<'printf hello'"), "/s");
+                assert_eq!(w.invocations.len(), 1, "{options}{command}");
+                assert!(w.unresolved.is_empty(), "{options}{command}");
+            }
+        }
+        for options in [
+            "-o SessionType=default -o SessionType=none",
+            "-o ForkAfterAuthentication=no -o ForkAfterAuthentication=yes",
+            "-o \"StdinNull 'no'\" -o StdinNull=yes",
+        ] {
+            let w = run(&format!("printf hello | ssh {options} h cat"), "/s");
+            let reader = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("cat"))
+                .unwrap();
+            assert_eq!(reader.piped_from.as_deref(), Some("printf"), "{options}");
+            assert_eq!(reader.stdin, Some(Stdin::Text("hello".into())), "{options}");
+        }
     }
 
     /// loom-guard#91: ssh hands its stdin to the remote program, so a shell

@@ -25,11 +25,13 @@ its GitHub Release notes, so a tag cannot be released without one.
   the first stage keeps the one ssh forwarded. Inside the remote program the
   producer follows fd 0: a redirect on the shell, on a group or a function
   call around it, a remote `exec`, an `xargs` that takes the pipe and ssh's
-  `-o StdinNull=yes` all drop it. No rule id, mode or tier change; the rule
-  stays in log mode. The first command of a nested local pipeline inherits the
-  outer producer while it reads that pipe. SSH also recognizes clustered
-  `-o` settings and skips the remote program in configuration-only mode
-  (`-G`). 42 corpus rows.
+  `-o StdinNull=yes` all drop it. A saved descriptor follows the bindings from
+  reachable branches and chains. A group's redirects apply while its body runs.
+  The rule stays in log mode. The first command of a nested local pipeline
+  inherits the outer producer while it reads that pipe. SSH recognizes clustered
+  `-o` settings, including quoted or commented values, and treats
+  `ForkAfterAuthentication=yes` like `-f`. It skips the remote program with
+  `-G`, `-N` or `SessionType=none`. 55 corpus rows.
 - A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
   or of a script the command wrote is walked with the stdin of that command
   ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
