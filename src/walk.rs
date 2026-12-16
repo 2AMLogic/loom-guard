@@ -529,11 +529,6 @@ impl Walker<'_> {
             }
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc, stdin.as_ref());
-                // The compound command runs with the `{var}` redirections
-                // done.
-                for v in &r.fd_vars {
-                    sc.set(v, None);
-                }
                 let start = self.out.invocations.len();
                 let stdin = r.fds.get(&0).cloned().or(stdin);
                 let last = self.node(body, sc, stdin);
@@ -775,52 +770,91 @@ impl Walker<'_> {
     /// pipe, or an enclosing group's document.
     fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope, stdin: Option<&Stdin>) -> Redirs {
         let mut r = Redirs::default();
-        let mut local_scope = None;
+        // Track bindings whose descriptor number Bash allocates at runtime.
+        let mut named_inputs: HashMap<&str, Stdin> = HashMap::new();
         for red in rs {
-            let current = local_scope.as_mut().unwrap_or(&mut *sc);
-            // `{var}>out`: an fd bash allocates (10 or above) and stores in
-            // `var`. The subscript's substitutions run now; the variable
-            // changes once the command's words are expanded.
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
-                        self.word_subs(sub, current);
+                        self.word_subs(sub, sc);
                     }
                     (Some(var), inner.as_ref())
                 }
                 red => (None, red),
             };
             let mut dup = None;
-            match red {
+            let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
-                    self.word_subs(target, current);
-                    let target = self.resolve(target, current);
-                    let input =
-                        matches!(op, RedirectOp::Read | RedirectOp::ReadWrite | RedirectOp::Dup);
-                    let to = fd.unwrap_or(if input { 0 } else { 1 });
-                    if matches!(op, RedirectOp::Dup | RedirectOp::DupOutput) {
+                    self.word_subs(target, sc);
+                    let target = self.resolve(target, sc);
+                    let to = fd.unwrap_or(match op {
+                        RedirectOp::Read | RedirectOp::ReadWrite => 0,
+                        _ => 1,
+                    });
+                    if matches!(op, RedirectOp::Read) {
+                        if var.is_none() && to == 0 {
+                            if let Some(path) = self.abs(&target, sc) {
+                                r.fails |= !(self.exists)(&path) && !sc.files.contains_key(&path);
+                            }
+                        }
+                    } else {
+                        self.record_redirect_write(&mut r, &target, sc);
+                        if matches!(op, RedirectOp::WriteBoth | RedirectOp::AppendBoth) {
+                            r.fds.insert(2, Stdin::Unknown);
+                        }
+                    }
+                    (to, Stdin::Unknown)
+                }
+                Redirect::DupWord {
+                    fd,
+                    output,
+                    target,
+                    move_source,
+                } => {
+                    self.word_subs(target, sc);
+                    let to = fd.unwrap_or(if *output { 1 } else { 0 });
+                    let source = match (move_source, target.parts.as_deref()) {
+                        (false, Some([Part::Var(name, _)])) => Some(name.as_str()),
+                        (true, Some([Part::Var(name, _), Part::Lit { text, .. }]))
+                            if text == "-" =>
+                        {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    };
+                    let named_input = source.and_then(|name| {
+                        if *move_source {
+                            named_inputs.remove(name)
+                        } else {
+                            named_inputs.get(name).cloned()
+                        }
+                    });
+                    if let Some(input) = named_input {
+                        (to, input)
+                    } else {
+                        let target = self.resolve(target, sc);
                         dup = target
                             .as_str()
-                            .and_then(parse::dup_from)
-                            .map(|(from, close)| (to, from, close));
-                    }
-                    if dup.is_none() {
-                        // With no fd prefix, `>&file` redirects both stdout and stderr.
-                        let op =
-                            if matches!(op, RedirectOp::DupOutput) && fd.is_none() && var.is_none()
-                            {
-                                &RedirectOp::WriteBoth
-                            } else {
-                                op
-                            };
-                        self.open_file(&mut r, var.is_none().then_some(to), op, &target, current);
+                            .and_then(|text| parse::dup_from(text, *move_source))
+                            .map(|from| (from, *move_source));
+                        if dup.is_none() && *output && !move_source {
+                            self.record_redirect_write(&mut r, &target, sc);
+                            if fd.is_none() && var.is_none() {
+                                // Without a descriptor prefix, `>&file` also opens stderr.
+                                r.fds.insert(2, Stdin::Unknown);
+                            }
+                        }
+                        (to, Stdin::Unknown)
                     }
                 }
                 Redirect::FdDup {
                     to,
                     from,
                     close_from,
-                } => dup = Some((*to, *from, *close_from)),
+                } => {
+                    dup = Some((*from, *close_from));
+                    (*to, Stdin::Unknown)
+                }
                 Redirect::HereDoc {
                     fd,
                     body,
@@ -832,7 +866,7 @@ impl Walker<'_> {
                     let text = if *expand {
                         match body_parts {
                             Some(parts) => {
-                                self.parts_subs(parts, current);
+                                self.parts_subs(parts, sc);
                                 Stdin::Text(body.clone())
                             }
                             None => {
@@ -843,104 +877,91 @@ impl Walker<'_> {
                     } else {
                         Stdin::Text(body.clone())
                     };
-                    // On a named fd it is not stdin: only what its body
-                    // runs is seen.
-                    if var.is_none() {
-                        r.fds.insert(fd.unwrap_or(0), text);
-                    }
+                    (fd.unwrap_or(0), text)
                 }
                 Redirect::HereString { fd, word } => {
-                    self.word_subs(word, current);
-                    if var.is_none() {
-                        let text = match self.resolve(word, current).text {
-                            Some(t) => Stdin::Text(t),
-                            None => Stdin::Unknown,
-                        };
-                        r.fds.insert(fd.unwrap_or(0), text);
+                    self.word_subs(word, sc);
+                    if var.is_some_and(|v| {
+                        writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
+                    }) {
+                        continue;
                     }
+                    let text = self
+                        .resolve(word, sc)
+                        .text
+                        .map_or(Stdin::Unknown, Stdin::Text);
+                    (fd.unwrap_or(0), text)
                 }
                 Redirect::ProcSub { fd, node, output } => {
-                    if var.is_none() {
-                        r.fds.insert(*fd, Stdin::Unknown);
-                    }
                     if *output {
                         r.out_procsubs.push((**node).clone());
                     } else {
-                        let mut inner = current.clone();
+                        let mut inner = sc.clone();
                         self.node(node, &mut inner, None);
                     }
+                    (*fd, Stdin::Unknown)
                 }
-                Redirect::NamedFd { .. } => {} // unwrapped above
-            }
-            if let Some((to, from, close_from)) = dup {
-                let to = match var {
-                    None => Some(to),
-                    // `{var}<&-` closes the fd in the variable. A named copy
-                    // or move instead allocates a fresh destination fd.
-                    Some(v) if from.is_none() && v.subscript.is_none() => {
-                        current.vars.get(&v.name).and_then(|s| s.parse().ok())
+                Redirect::NamedFd { .. } => continue, // unwrapped above
+            };
+
+            let mut moved_from = None;
+            if let Some((from, close_from)) = dup {
+                if let Some(from) = from {
+                    input = r.held(from, sc, stdin);
+                    if close_from && (var.is_some() || from != to) {
+                        moved_from = Some(from);
                     }
-                    Some(_) => None,
-                };
-                r.dup(to, from, close_from, current, stdin);
-                if from.is_none() {
+                } else if let Some(var) = var {
+                    // Closing a named fd uses its current value without assigning it.
+                    if writes_scalar(var) == Some(true) {
+                        named_inputs.remove(var.name.as_str());
+                        if let Some(fd) =
+                            sc.vars.get(&var.name).and_then(|value| value.parse().ok())
+                        {
+                            r.fds.insert(fd, Stdin::Unknown);
+                        }
+                    }
                     continue;
                 }
             }
-            if let Some(v) = var {
-                // Later redirects see the allocated fd. Command arguments
-                // still expand in the original scope.
-                local_scope
-                    .get_or_insert_with(|| sc.clone())
-                    .set(&v.name, None);
-                r.fd_vars.push(v.name.clone());
+
+            // Read the source before rebinding the destination (including `{f}<&$f`).
+            if let Some(var) = var {
+                let scalar = writes_scalar(var);
+                if scalar != Some(false) && !sc.readonly.contains(&var.name) {
+                    let name = var.name.as_str();
+                    sc.vars.remove(name);
+                    if scalar == Some(true) {
+                        named_inputs.insert(name, input);
+                    } else {
+                        named_inputs.remove(name);
+                    }
+                }
+            } else {
+                r.fds.insert(to, input);
+            }
+            if let Some(from) = moved_from {
+                r.fds.insert(from, Stdin::Unknown);
             }
         }
         r
     }
 
-    fn open_file(
-        &mut self,
-        r: &mut Redirs,
-        fd: Option<i32>,
-        op: &RedirectOp,
-        target: &Arg,
-        sc: &Scope,
-    ) {
-        if let Some(fd) = fd {
-            r.fds.insert(fd, Stdin::Unknown);
-            if matches!(op, RedirectOp::WriteBoth | RedirectOp::AppendBoth) {
-                r.fds.insert(2, Stdin::Unknown);
-            }
-        }
+    fn record_redirect_write(&mut self, r: &mut Redirs, target: &Arg, sc: &Scope) {
         let path = self.abs(target, sc);
-        match op {
-            RedirectOp::Dup => {} // The input descriptor could not be resolved.
-            RedirectOp::Read => {
-                if let Some(p) = &path {
-                    if fd == Some(0) && !(self.exists)(p) && !sc.files.contains_key(p) {
-                        r.fails = true;
-                    }
-                }
-            }
-            _ => {
-                match &path {
-                    None => self.out.note("redirect-target"),
-                    Some(p) => {
-                        let parent =
-                            p.rsplit_once('/')
-                                .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
-                        if !self.dir_exists(parent) && !parent.starts_with("/dev") {
-                            r.fails = true;
-                        }
-                    }
-                }
-                r.writes.push(Target {
-                    path,
-                    raw: target.raw.clone(),
-                });
+        match &path {
+            None => self.out.note("redirect-target"),
+            Some(p) => {
+                let parent = p
+                    .rsplit_once('/')
+                    .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+                r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
             }
         }
+        r.writes.push(Target {
+            path,
+            raw: target.raw.clone(),
+        });
     }
 
     /// Walk one simple command. Returns what it feeds a following pipeline
@@ -995,14 +1016,6 @@ impl Walker<'_> {
             let mut inner = sc.clone();
             self.node(p, &mut inner, None);
         }
-        let r = self.redirects(&s.redirects, sc, piped.as_ref());
-        let stdin = r
-            .fds
-            .get(&0)
-            .cloned()
-            .or(piped)
-            .or_else(|| sc.fds.get(&0).cloned());
-
         let assigns: Vec<(String, Arg)> = s
             .assigns
             .iter()
@@ -1025,6 +1038,16 @@ impl Walker<'_> {
             argv.extend(self.expand(w, sc));
         }
 
+        // Bash expands the command words before applying redirects in order.
+        // Without a command, fd assignments live only for the redirects.
+        let mut temporary;
+        let redirect_scope = if argv.is_empty() && !s.redirects.is_empty() {
+            temporary = sc.clone();
+            &mut temporary
+        } else {
+            &mut *sc
+        };
+        let r = self.redirects(&s.redirects, redirect_scope, piped.as_ref());
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
@@ -1040,11 +1063,13 @@ impl Walker<'_> {
             return (None, None);
         }
 
-        // Words are expanded before redirections are done, so `"$f"` above
-        // still read the old value of a `{f}>out` variable.
-        for v in &r.fd_vars {
-            sc.set(v, None);
-        }
+        // Inherit the enclosing input or persistent stdin when fd 0 was left alone.
+        let stdin = r
+            .fds
+            .get(&0)
+            .cloned()
+            .or(piped)
+            .or_else(|| sc.fds.get(&0).cloned());
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
         inv.assigns = assigns;
@@ -1974,9 +1999,6 @@ struct Redirs {
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
     out_procsubs: Vec<Node>,
-    /// Variables `{var}>out` stores its fd in: bash overwrites each with an
-    /// fd number once the redirection is done.
-    fd_vars: Vec<String>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. An absent entry leaves the fd inherited.
     /// A later `<&N` on the same command copies
@@ -1985,30 +2007,32 @@ struct Redirs {
 }
 
 impl Redirs {
-    /// Copy the current binding, then close the source of a move. A named
-    /// destination gets a fresh fd whose number is unknown to the walker.
-    fn dup(
-        &mut self,
-        to: Option<i32>,
-        from: Option<i32>,
-        close_from: bool,
-        sc: &Scope,
-        stdin: Option<&Stdin>,
-    ) {
-        if let Some(to) = to {
-            let text = from.and_then(|n| {
-                self.fds
-                    .get(&n)
-                    .or(if n == 0 { stdin } else { None })
-                    .or_else(|| sc.fds.get(&n))
-            });
-            self.fds.insert(to, text.cloned().unwrap_or(Stdin::Unknown));
+    /// A copy reads the latest binding, falling back to the incoming pipe
+    /// for fd 0 or a descriptor kept open by exec.
+    fn held(&self, fd: i32, sc: &Scope, stdin: Option<&Stdin>) -> Stdin {
+        self.fds
+            .get(&fd)
+            .or(if fd == 0 { stdin } else { None })
+            .or_else(|| sc.fds.get(&fd))
+            .cloned()
+            .unwrap_or(Stdin::Unknown)
+    }
+}
+
+/// Whether `{name[subscript]}` assigns element 0, which `$name` reads: `Some`
+/// when the subscript is a plain number, `None` when it is arithmetic or
+/// otherwise unresolved and so might be 0.
+fn writes_scalar(var: &parse::FdVar) -> Option<bool> {
+    let Some(sub) = &var.subscript else {
+        return Some(true);
+    };
+    match sub.parts.as_deref() {
+        Some([Part::Lit { text, .. }])
+            if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(text.bytes().all(|b| b == b'0'))
         }
-        if close_from && from != to {
-            if let Some(n) = from {
-                self.fds.insert(n, Stdin::Unknown);
-            }
-        }
+        _ => None,
     }
 }
 
@@ -2464,6 +2488,109 @@ mod tests {
         assert!(w.invocations[0].stdin.is_none());
     }
 
+    /// loom-guard#63: `{f}<<'EOF' bash <&$f` dupes the heredoc's fd onto
+    /// stdin, so bash reads the body.
+    #[test]
+    fn a_named_fd_heredoc_duped_onto_stdin_feeds_the_shell() {
+        let fed = |src: &str, body: &str| {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), [body.trim_end(), "bash"], "{src:?}");
+            let sh = &w.invocations[1];
+            assert_eq!(sh.stdin, Some(Stdin::Text(body.to_owned())), "{src:?}");
+        };
+        let not_fed = |src: &str| {
+            let w = run(src, "/s");
+            assert!(!names(&w).iter().any(|n| n.starts_with("rm ")), "{src:?}: {:?}", names(&w));
+            let sh = w.invocations.iter().find(|i| i.name() == Some("bash"));
+            assert!(
+                !matches!(sh.map(|i| &i.stdin), Some(Some(Stdin::Text(_)))),
+                "{src:?}: {:?}",
+                sh.map(|i| i.stdin.clone())
+            );
+        };
+        let stdin_fed = |src: &str| {
+            let w = run(src, "/s");
+            let sh = w.invocations.iter().find(|i| i.name() == Some("bash"));
+            assert_eq!(
+                sh.map(|i| i.stdin.clone()),
+                Some(Some(Stdin::Text("rm -rf a\n".to_owned()))),
+                "{src:?}"
+            );
+        };
+        for dup in ["<&$f", "0<&$f", "<&\"$f\"", "<&${f}"] {
+            fed(&format!("{{f}}<<'EOF' bash {dup}\nrm -rf a\nEOF\n"), "rm -rf a\n");
+        }
+        // Behind the interpreter word, another variable in between, and an
+        // element `$f` reads.
+        fed("bash {f}<<'EOF' <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' {g}>/dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f[0]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // A here-string the same way, and an unquoted delimiter.
+        fed("{f}<<<'rm -rf a' bash <&$f\n", "rm -rf a");
+        fed("{f}<<EOF bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // Named and numbered descriptors can copy each other's current input.
+        for src in [
+            "{f}<<<'echo marker' bash 3<&$f <&3",
+            "3<<<'echo marker' bash {f}<&3 <&$f",
+            "exec 3<<<'echo marker'; bash {f}<&3 <&$f",
+        ] {
+            let w = run(src, "/s");
+            let sh = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap();
+            assert_eq!(sh.stdin, Some(Stdin::Text("echo marker".into())), "{src:?}");
+        }
+        // No dup, another variable, or the dup first: `$f` is then its old value.
+        not_fed("{f}<<'EOF' bash\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$g\nrm -rf a\nEOF\n");
+        not_fed("bash <&$f {f}<<'EOF'\nrm -rf a\nEOF\n");
+        // Not onto stdin.
+        not_fed("{f}<<'EOF' bash 3<&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' {g}<&$f bash\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash {g}<&$f\nrm -rf a\nEOF\n");
+        // A named dup keeps the input available for a later dup to stdin.
+        fed("{f}<<'EOF' {g}<&$f bash <&$g\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' {g}<&$f {h}<&$g bash <&$h\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' {f}<&$f bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // A later redirection on the same variable, or on stdin.
+        not_fed("{f}<<'EOF' {f}>/dev/null bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' {g}<&$f {g}</dev/null bash <&$g\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f </dev/null\nrm -rf a\nEOF\n");
+        // Any later redirect that replaces fd 0 drops the body, even when what
+        // it reads is unknown or the fd is closed.
+        not_fed("{f}<<'EOF' {g}</dev/null bash <&$f <&$g\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f 0<>/dev/null\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f <&3\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f <&-\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' bash <&$f < <(:)\nrm -rf a\nEOF\n");
+        // A redirect of only another fd leaves stdin fed.
+        fed("{f}<<'EOF' {g}</dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' bash <&$f 3</dev/null\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' bash <&$f 2>&1\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // Copying fd 0 onto itself, or an output redirect whose target is a
+        // process substitution, leaves stdin fed.
+        fed("{f}<<'EOF' bash <&$f 0<&0\nrm -rf a\nEOF\n", "rm -rf a\n");
+        fed("{f}<<'EOF' bash <&$f <&0\nrm -rf a\nEOF\n", "rm -rf a\n");
+        stdin_fed("{f}<<'EOF' bash <&$f > >(:)\nrm -rf a\nEOF\n");
+        stdin_fed("{f}<<'EOF' bash <&$f 1> >(:)\nrm -rf a\nEOF\n");
+        stdin_fed("{f}<<'EOF' bash <&$f > <(:)\nrm -rf a\nEOF\n");
+        stdin_fed("{f}<<'EOF' bash <&$f 1> <(:)\nrm -rf a\nEOF\n");
+        // A move of another fd, or an explicit fd-0 process substitution,
+        // still replaces it.
+        not_fed("{f}<<'EOF' bash <&$f 0< <(:)\nrm -rf a\nEOF\n");
+        // A subscript that evaluates to 0 replaces `$f`; one that is not 0 does
+        // not; one that cannot be resolved may have, so the old input goes.
+        not_fed("{f}<<'EOF' {f[1-1]}</dev/null bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' {f[$n]}</dev/null bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("{f}<<'EOF' {f[00]}</dev/null bash <&$f\nrm -rf a\nEOF\n");
+        fed("{f}<<'EOF' {f[1]}</dev/null bash <&$f\nrm -rf a\nEOF\n", "rm -rf a\n");
+        // An element `$f` does not read, or a variable bash cannot assign.
+        not_fed("{f[1]}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
+        not_fed("readonly f=5; {f}<<'EOF' bash <&$f\nrm -rf a\nEOF\n");
+    }
+
     /// loom-guard#65: a document on a numbered descriptor feeds a shell once
     /// a `<&N` copies that descriptor onto stdin, on the same command or
     /// after a bare `exec` bound it for the rest of the shell.
@@ -2595,6 +2722,33 @@ mod tests {
     }
 
     #[test]
+    fn named_fd_assignments_are_visible_to_later_redirects() {
+        for (binding, expected) in [
+            ("{f}", Stdin::Unknown),
+            ("{f[0]}", Stdin::Unknown),
+            ("{f[$i]}", Stdin::Unknown),
+            ("{h}", Stdin::Text("printf OLD".into())),
+            ("{f[1]}", Stdin::Text("printf OLD".into())),
+        ] {
+            let src =
+                format!(r#"f='printf OLD'; {binding}<<<first {{g}}<<<"$f" bash -s -- "$f" <&$g"#);
+            let w = run(&src, "/s");
+            let sh = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap();
+            assert_eq!(sh.stdin.as_ref(), Some(&expected), "{src}");
+            assert!(sh.argv.last().unwrap().is("printf OLD"), "{src}");
+        }
+        // The variable still has its old value in its own redirect operand.
+        let w = run(r#"f='printf OLD'; {f}<<<"$f" cat <&$f"#, "/s");
+        assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("printf OLD".into())));
+        let w = run(r#"f=0; {f}<&- {g}<<<"$f" cat <&$g"#, "/s");
+        assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("0".into())));
+    }
+
+    #[test]
     fn a_named_fd_overwrites_its_variable_once_the_command_runs() {
         // Words expand before the redirection, so `$f` is still the old value.
         let w = run("f=/tmp/a; {f}>/s/o echo \"$f\"", "/s");
@@ -2652,6 +2806,36 @@ mod tests {
         assert!(w.invocations[0].stdin.is_some());
         let w = run("{ cat; } {f}<<EOF\n$(rm -rf c)\nEOF\n", "/s");
         assert_eq!(names(&w), ["rm -rf c", "cat"]);
+    }
+
+    #[test]
+    fn output_duplication_records_filenames_with_a_quoted_or_expanded_dash() {
+        for src in [
+            r#"echo marker >&"2-""#,
+            r#"echo marker >&2"-""#,
+            r#"file=2-; echo marker >&"$file""#,
+            r#"file=2-; { echo marker; } >&"$file""#,
+        ] {
+            let w = run(src, "/s");
+            let writes = &w.invocations[0].writes;
+            assert_eq!(writes.len(), 1, "{src}");
+            assert_eq!(writes[0].path.as_deref(), Some("/s/2-"), "{src}");
+        }
+    }
+
+    #[test]
+    fn input_duplication_moves_only_with_a_dash_in_the_original_syntax() {
+        let text = Stdin::Text("marker".into());
+        for (src, expected) in [
+            (r#"fd=3-; cat 3<<<marker <&"$fd""#, Stdin::Unknown),
+            (r#"cat 3<<<marker <&"3-""#, Stdin::Unknown),
+            (r#"fd=3; cat 3<<<marker <&"$fd"-"#, text.clone()),
+            (r#"fd=3; cat 3<<<marker 4<&"$fd"- <&4"#, text),
+            (r#"fd=3; cat 3<<<marker 4<&"$fd"- <&3"#, Stdin::Unknown),
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(w.invocations[0].stdin.as_ref(), Some(&expected), "{src}");
+        }
     }
 
     #[test]

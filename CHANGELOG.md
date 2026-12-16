@@ -9,6 +9,28 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
+  leaves its body unjudged
+  ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
+  an fd for `{f}<<'EOF'` and stores its number in `f`; a later `<&$f` (or
+  `0<&$f`) in the same command dupes it onto stdin, so bash reads the body.
+  The walk kept that body off stdin, as it must without the dup, and never
+  reconnected the two: the verdict was a confident allow with the payload
+  unjudged. The redirects of a command are now matched on their own list: a
+  `<<` here-document or `<<<` here-string on `{var}` (or `{var[0]}`, which
+  `$var` reads), followed by a `<&$var` onto fd 0, feeds its text to the
+  command. Duplicating into a second named fd preserves the input for a
+  later dup onto stdin. A dup that comes first, names an unrelated variable
+  or never reaches stdin leaves the body unread. The same holds when a later
+  redirect replaces the input, the variable is readonly, or the dup reads a
+  different array element from the one assigned. A later redirect of fd 0
+  (`<&$g` from an empty file, `0<>file`, `<&3`, `<&-`, `< <(cmd)`) drops the
+  body even when what it reads is unknown; a redirect of another fd keeps it.
+  A numeric dup of fd 0 onto itself, or an output redirect whose target is a
+  process substitution, keeps the input; a `{var[n]}` whose subscript might be
+  0 drops the old text. Later redirect operands see the descriptor assignment,
+  so a here-string cannot run the variable's former value as a command.
+  Ordinary command arguments still expand before the redirects. 35 corpus rows.
 - A redirection on a pipeline's group or subshell stage no longer hides the
   body of a shell in it
   ([#69](https://github.com/2AMLogic/loom-guard/issues/69)). A compound

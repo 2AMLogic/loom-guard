@@ -135,10 +135,6 @@ pub enum RedirectOp {
     ReadWrite,
     /// `<`.
     Read,
-    /// `<&word`, whose operand still needs expansion.
-    Dup,
-    /// `>&word`, which may expand to a descriptor or a file.
-    DupOutput,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +153,14 @@ pub enum Redirect {
         from: Option<i32>,
         close_from: bool,
     },
+    /// A descriptor operand that needs expansion. Output duplication may
+    /// also name a file. A move's trailing dash is syntax in the original word.
+    DupWord {
+        fd: Option<i32>,
+        output: bool,
+        target: Word,
+        move_source: bool,
+    },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
         fd: Option<i32>,
@@ -168,6 +172,9 @@ pub enum Redirect {
     HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
+    /// `fd` is the descriptor the redirect replaces: the explicit left-hand
+    /// one, else the operator's default (0 for `<`, 1 for `>`), whichever way
+    /// the substitution itself points.
     ProcSub {
         fd: i32,
         node: Box<Node>,
@@ -545,17 +552,20 @@ fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     })
 }
 
-/// The descriptor a `>&word` / `<&word` copies, for a word bash reads as
-/// one: `-` closes, `N-` copies `N` and then closes it.
-pub(crate) fn dup_from(s: &str) -> Option<(Option<i32>, bool)> {
-    if s == "-" {
-        return Some((None, false));
-    }
-    let digits = s.strip_suffix('-').unwrap_or(s);
+/// `-` closes the descriptor. A move strips the suffix written in the
+/// original operand before interpreting the expanded descriptor number.
+pub(crate) fn dup_from(s: &str, move_source: bool) -> Option<Option<i32>> {
+    let digits = if move_source {
+        s.strip_suffix('-')?
+    } else if s == "-" {
+        return Some(None);
+    } else {
+        s
+    };
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((Some(digits.parse().ok()?), digits.len() != s.len()))
+    Some(Some(digits.parse().ok()?))
 }
 
 /// `{f}>out`: the redirection `io` with the variable its fd goes to, when
@@ -676,10 +686,10 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                 from: Some(*n),
                 close_from: false,
             },
-            T::ProcessSubstitution(direction, sub) => Redirect::ProcSub {
+            T::ProcessSubstitution(sub_kind, sub) => Redirect::ProcSub {
                 fd: redirect_fd(*fd, kind),
                 node: Box::new(list(&sub.list, src, blanked)),
-                output: matches!(direction, ast::ProcessSubstitutionKind::Write),
+                output: matches!(sub_kind, ast::ProcessSubstitutionKind::Write),
             },
             T::Filename(w) | T::Duplicate(w) => {
                 let op = match kind {
@@ -688,18 +698,20 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                     K::ReadAndWrite => RedirectOp::ReadWrite,
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
-                        if let Some((from, close_from)) = dup_from(&w.value) {
+                        let move_source = w.value != "-" && w.value.ends_with('-');
+                        if let Some(from) = dup_from(&w.value, move_source) {
                             return Redirect::FdDup {
                                 to: redirect_fd(*fd, kind),
                                 from,
-                                close_from,
+                                close_from: move_source,
                             };
                         }
-                        if matches!(kind, K::DuplicateOutput) {
-                            RedirectOp::DupOutput
-                        } else {
-                            RedirectOp::Dup
-                        }
+                        return Redirect::DupWord {
+                            fd: *fd,
+                            output: matches!(kind, K::DuplicateOutput),
+                            target: mk_word(&w.value),
+                            move_source,
+                        };
                     }
                 };
                 Redirect::File {
@@ -930,6 +942,7 @@ mod tests {
                 format!("{{{}{sub}}}{}", var.name, show(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
+            Redirect::DupWord { fd, target, .. } => format!("{fd:?}Dup{}", target.raw),
             Redirect::FdDup {
                 to,
                 from,
@@ -1184,7 +1197,8 @@ mod named_fd_tests {
                 format!("{{{}{sub}}}{}", var.name, redir(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup { .. } => "dup".into(),
+            Redirect::DupWord { fd, target, .. } => format!("{fd:?}dup{}", target.raw),
+            Redirect::FdDup { to, .. } => format!("dup({to})"),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => format!("{fd:?}<<{expand:?}:{:?}", body.trim_end()),
@@ -1276,7 +1290,7 @@ mod named_fd_tests {
             ("{ :; } {f}\\\n>/dev/null", "{ :; } {f}NoneWrite/dev/null"),
             ("{ :; } {f}>\\\n/dev/null", "{ :; } {f}NoneWrite/dev/null"),
             ("{ :; } {f}>\t/dev/null", "{ :; } {f}NoneWrite/dev/null"),
-            ("{ :; } {f}>&2", "{ :; } {f}dup"),
+            ("{ :; } {f}>&2", "{ :; } {f}dup(1)"),
             ("{ :; } {f}<<<word", "{ :; } {f}<<<word"),
             ("{ :; } {f}> >(cat)", "{ :; } {f}procsub(true)"),
             ("{ :; } {f}< <(cat)", "{ :; } {f}procsub(false)"),
@@ -1395,7 +1409,7 @@ mod named_fd_tests {
     #[test]
     fn a_redirected_subshell_is_a_subshell_of_the_redirected_body() {
         assert_eq!(shape("( echo ) >out"), "({ echo; } NoneWriteout)");
-        assert_eq!(shape("( echo ) 2>&1 </dev/null"), "({ echo; } dup NoneRead/dev/null)");
+        assert_eq!(shape("( echo ) 2>&1 </dev/null"), "({ echo; } dup(2) NoneRead/dev/null)");
         assert_eq!(shape("{ echo; } >out"), "{ echo; } NoneWriteout");
         assert_eq!(shape("coproc c { echo; } >out"), "({ echo; } NoneWriteout)");
     }
