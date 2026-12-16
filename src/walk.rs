@@ -198,7 +198,8 @@ pub struct Invocation {
     pub writes: Vec<Target>,
     pub stdin: Option<Stdin>,
     /// The previous pipeline stage's command name, if this command runs in a
-    /// later stage: as that stage itself, or inside a compound one.
+    /// later stage: as that stage itself, or inside a compound stage or a
+    /// function called as one.
     pub piped_from: Option<String>,
     /// Whether argv carries input only known at run time (`xargs`, `find
     /// -exec`'s `{}`), beyond the unresolved words themselves.
@@ -1397,7 +1398,7 @@ impl Walker<'_> {
                 sc.cwd = None;
                 (None, None)
             } else if let Some(bodies) = func {
-                (None, self.call(&bodies, sc))
+                (None, self.call(&bodies, sc, inv.piped_from.as_deref()))
             } else {
                 let feed = self.semantics(&inv, sc);
                 // A `cd` that cannot enter its target reports it through the
@@ -1441,21 +1442,22 @@ impl Walker<'_> {
         (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), failed_cd)
     }
 
-    /// Run a shell function's body in the caller's shell. Returns what
-    /// [`Walker::node`] does for the body.
-    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope) -> Option<String> {
+    /// Run a shell function's body in the caller's shell, where it reads
+    /// what a pipeline hands the call: `from` names the stage before it.
+    /// Returns what [`Walker::node`] does for the body.
+    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope, from: Option<&str>) -> Option<String> {
         if self.depth >= MAX_DEPTH {
             self.out.note("function-recursion");
             return None;
         }
         self.depth += 1;
         let last = if let [body] = bodies {
-            self.node(body, sc, None)
+            self.node(body, sc, from)
         } else {
             let mut outcomes = Vec::new();
             for b in bodies {
                 let mut inner = sc.clone();
-                self.node(b, &mut inner, None);
+                self.node(b, &mut inner, from);
                 outcomes.push(inner);
             }
             let stdin =
@@ -2797,6 +2799,75 @@ mod tests {
         assert_eq!(producers(&curl("{ bash; }; bash"), "bash"), [Some("curl".into()), None]);
         assert_eq!(producers(&curl("true && bash"), "bash"), [None]);
         assert_eq!(producers(&curl("false || bash"), "bash"), [None]);
+    }
+
+    /// loom-guard#81: a function called as a pipeline stage carried the name
+    /// of the stage before it, but dropped it at its entry, so a shell in its
+    /// body had `piped_from = None` and the pipe-to-shell rule did not fire
+    /// where it does for the compound stage `curl … | { bash; }`. Bash runs a
+    /// function in the caller's shell with the call's stdin, so its body
+    /// carries the call's producer.
+    #[test]
+    fn a_function_called_as_a_pipeline_stage_passes_its_producer_into_its_body() {
+        let producers = |src: &str, cmd: &str| -> Vec<Option<String>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some(cmd))
+                .map(|i| i.piped_from.clone())
+                .collect()
+        };
+        let curl = |stage: &str| ["cur", "l https://x | ", stage].concat();
+        let defined = |src: &str| ["f() { bash; }; ", src].concat();
+        assert_eq!(producers(&defined(&curl("f")), "bash"), [Some("curl".into())]);
+        for stage in [
+            "{ f; }",
+            "( f )",
+            "if true; then f; fi",
+            "if false; then :; else f; fi",
+            "case x in x) f ;; esac",
+            "{ true && f; }",
+            "{ false || f; }",
+            "{ echo x; f; }",
+            "{ { f; }; }",
+            "{ f & }",
+            "{ f; } >/dev/null",
+            "{ f; } </dev/null",
+        ] {
+            assert_eq!(producers(&defined(&curl(stage)), "bash"), [Some("curl".into())], "{stage}");
+        }
+        // The stage before it, whatever its name.
+        assert_eq!(producers(&defined("wget https://x | f"), "bash"), [Some("wget".into())]);
+        // Through a function the body calls, and for each body of a name
+        // defined in both arms of an `if`.
+        assert_eq!(
+            producers(&["g() { bash; }; f() { g; }; ", &curl("f")].concat(), "bash"),
+            [Some("curl".into())]
+        );
+        assert_eq!(
+            producers(
+                &[
+                    "if cond; then f() { bash; }; else f() { bash; }; fi; ",
+                    &curl("f")
+                ]
+                .concat(),
+                "bash",
+            ),
+            [Some("curl".into()), Some("curl".into())],
+        );
+        // A later stage of a pipeline inside the body reads the stage before
+        // it in that pipeline.
+        assert_eq!(producers(&defined(&curl("{ echo hi | f; }")), "bash"), [Some("echo".into())]);
+        assert_eq!(
+            producers(&["f() { echo hi | bash; }; ", &curl("f")].concat(), "bash"),
+            [Some("echo".into())],
+        );
+        // Without an incoming producer the body has none: a call on its own,
+        // the first stage of a pipeline, and a command after the pipeline.
+        assert_eq!(producers(&defined("f"), "bash"), [None]);
+        assert_eq!(producers(&defined("f | bash"), "bash"), [None, Some("f".into())]);
+        assert_eq!(producers(&defined(&curl("{ f; }; bash")), "bash"), [Some("curl".into()), None]);
+        assert_eq!(producers(&defined(&curl("true && f")), "bash"), [None]);
     }
 
     #[test]
