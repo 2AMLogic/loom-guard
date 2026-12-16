@@ -4460,3 +4460,48 @@ allow	heredoc	builtin exec 3<<<'cp /tmp/a {{REPO}}/b'; bash <&3		worktree	LOOM_W
 deny	heredoc	exec 3<<<'cp /tmp/a {{REPO}}/b'; builtin exec 3<<<'echo hi'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	`builtin exec` does not rebind: the fd still holds the first body	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	catastrophic	3<<'EOF' bash <&3{{NL}}r{{}}m -rf $HOME{{NL}}EOF		worktree			loom-guard#65	a catastrophic command in the body fires at the tier mode
 deny	catastrophic	exec 3<<'EOF'{{NL}}r{{}}m -rf $HOME{{NL}}EOF{{NL}}bash <&3		worktree			loom-guard#65	the same, through a bare `exec`
+# --- loom-guard#59: a `{var}` redirection after a compound command (source = loom-guard#59) ---
+# brush-parser takes only a number before a redirection operator, so the `{var}` word after `}`,
+# `done`, `fi`, `esac`, `)` or a function body was a syntax error and nothing on the line was judged,
+# the catastrophic tier included. Bash reads `{var}` as a redirection's prefix wherever a redirection
+# may stand: after a parse error the guard parses the line again with every such word blanked and
+# gives each redirection its variable back. A line bash rejects itself keeps the parse error.
+deny	catastrophic	{ :; } {f}>/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	brace group	
+deny	catastrophic	while false; do :; done {f}</dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after `done`	
+deny	catastrophic	until true; do :; done {f}</dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after an `until` loop	
+deny	catastrophic	for i in 1; do :; done {f}</dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after a `for` loop	
+deny	catastrophic	if true; then :; fi {f}>/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after `fi`	
+deny	catastrophic	case $x in x) : ;; esac {f}>/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after `esac`	
+deny	catastrophic	( :; ) {f}>/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after a subshell	
+deny	catastrophic	f() { :; } {f}>/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	after a function body	
+deny	catastrophic	function f { :; } {fd}>>out; r{{}}m -rf {{}}/		worktree			loom-guard#59	the `function` keyword, an append	
+deny	catastrophic	( :; ){f}>out; r{{}}m -rf {{}}/		worktree			loom-guard#59	`)` is a metacharacter: no space needed before the braces	
+deny	catastrophic	{ :; } {f}>{{X:5c}}{{NL}}/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	a backslash-newline between the braces and the operator is nothing	
+deny	catastrophic	{ :; } {f}<<'EOF'{{NL}}body{{NL}}EOF{{NL}}r{{}}m -rf {{}}/		worktree			loom-guard#59	a here-document on the named fd, then the next command	
+deny	catastrophic	{ :; } {f}<<EOF{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF		worktree			loom-guard#59	an unquoted document is expanded wherever it goes	
+deny	catastrophic	{ :; } {f}>/dev/null {g}</dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	two named fds after one command	
+deny	catastrophic	{ :; } >/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	control: the plain redirect	
+deny	catastrophic	{ bash; } <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#59	control: the plain here-document is bash's stdin, and its body runs	
+allow	heredoc	{ bash; } {f}<<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#59	the document feeds fd $f, not bash's stdin: nothing of it runs	
+allow	heredoc	{ sh; } {f}<<<'r{{}}m -rf {{}}/'		worktree			loom-guard#59	same with a here-string	
+deny	catastrophic	cd / && { :; } {f}>/dev/null; r{{}}m -rf *		worktree			loom-guard#59	a `cd` before the group holds for what follows	
+allow	core	while read -r line; do echo "$line"; done {fd}</dev/null; echo after		worktree			loom-guard#59	the `while read … done {fd}<file` shape parses	
+allow	core	while read -r line; do echo "$line"; done </dev/null; echo after		worktree			loom-guard#59	control: the plain redirect	
+deny	catastrophic	while read -r line; do echo "$line"; done {fd}</dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	and what follows the loop is judged	
+ask	core	while read -r line; do echo "$line"; done {fd}</dev/null; git checkout -- .		worktree			loom-guard#59	a log-mode rule after it is logged as on any other line	
+deny	primary-checkout	{ :; } {f}>/dev/null; git checkout other		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#59	an enforced rule of another tier is enforced: the line is not a parse failure	
+allow	core	f=/; { :; } {f}>/dev/null; r{{}}m -rf "$f"		worktree			loom-guard#59	bash stores the fd number in `f`: its old value is not judged	
+allow	core	f=/; { r{{}}m -rf "$f"; } {f}>/dev/null		worktree			loom-guard#59	the redirection is done before the group runs	
+deny	catastrophic	f=/; { :; } >/dev/null; r{{}}m -rf "$f"		worktree			loom-guard#59	control: the plain redirect leaves the value	
+deny	catastrophic	f=/; ( :; ) {f}>/dev/null; r{{}}m -rf "$f"		worktree			loom-guard#59	a subshell's named fd does not reach past it	
+allow	core	f=/; ( r{{}}m -rf "$f"; ) {f}>/dev/null		worktree			loom-guard#59	inside the subshell it is the fd number	
+deny	catastrophic	f=/; { :; } {arr[$(printf 0)]}>/dev/null; r{{}}m -rf "$f"		worktree			loom-guard#59	control: an array element of another variable, so `f` keeps its value	
+allow	core	f=/; { :; } {f[$(printf 0)]}>/dev/null; r{{}}m -rf "$f"		worktree			loom-guard#59	an array element as the variable: its subscript is expanded, and `f` is overwritten	
+allow	catastrophic	{ :; } {f} >out; r{{}}m -rf {{}}/		worktree			loom-guard#59	whitespace before the operator: bash rejects the line, nothing is judged	
+allow	catastrophic	{ :; } {f}&>/dev/null; r{{}}m -rf {{}}/		worktree			loom-guard#59	`&>` takes no {var}: bash rejects the line	
+allow	catastrophic	{ :; } {f}> {g}>out; r{{}}m -rf {{}}/		worktree			loom-guard#59	`{g}>` is a redirection, not a filename: bash rejects the line	
+allow	catastrophic	{ :; } "{f}">out; r{{}}m -rf {{}}/		worktree			loom-guard#59	quoted braces: bash rejects the line	
+allow	catastrophic	while false; do :; done{f}>out; r{{}}m -rf {{}}/		worktree			loom-guard#59	not a word of its own: bash rejects the line	
+deny	write-confinement	{ :; } {f}>out.txt; echo hi		main-checkout			loom-guard#59	the named fd's own target is a write	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	{ :; } {f}>/dev/null; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	a simple command later on the line is judged	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	its own `{var}` word is a redirection too, not a `cp` operand	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
