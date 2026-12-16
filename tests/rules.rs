@@ -2228,3 +2228,59 @@ fn brace_words_bash_rejects_after_a_compound_command_stay_a_parse_error() {
         assert!(v.rule.is_none(), "{head:?}: {v:?}");
     }
 }
+
+#[test]
+fn a_redirected_pipeline_stage_still_reads_the_pipe() {
+    let rf = cat(&["rm -r", "f /"]);
+    let feed = format!("echo '{rf}'");
+    for stage in [
+        "{ bash; } >/dev/null",
+        "( bash ) >/dev/null",
+        "{ bash; } 2>/dev/null",
+        "( bash ) >out 2>&1",
+        "{ sh; } {f}</dev/null",
+        "( sh ) 3>/dev/null",
+        "{ bash; } >/dev/null &",
+        "{ true; bash; } >/dev/null",
+    ] {
+        let cmd = format!("{feed} | {stage}");
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{stage}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{stage}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{stage}: {v:?}");
+        assert!(v.unresolved.is_empty(), "{stage}: {:?}", v.unresolved);
+    }
+    for stage in ["bash", "{ bash; }", "( bash )"] {
+        denied_by(&format!("{feed} | {stage}"), "catastrophic:rm-root");
+    }
+    for stage in [
+        "{ bash; } </dev/null",
+        "( bash ) </dev/null",
+        "{ bash; } >/dev/null </dev/null",
+        "( bash ) 2>/dev/null </dev/null",
+    ] {
+        let cmd = format!("{feed} | {stage}");
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{stage}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{stage}: {v:?}");
+        assert_eq!(v.unresolved, ["shell-stdin"], "{stage}: {v:?}");
+    }
+    for cmd in [
+        format!("{feed} | {{ bash; }} >/dev/null <<'EOF'\necho inert\nEOF"),
+        format!("{feed} | ( bash ) <<< 'echo inert'"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+    }
+    let req = Request {
+        command: "cat <<'EOF' | { bash; } >/dev/null\necho x > notes.txt\nEOF".into(),
+        cwd: Some(REPO.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let j = serde_json::json!({"guards": {"modes": {"worktree-write-confinement": "deny"}}});
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&j)), &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+}

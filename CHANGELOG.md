@@ -9,6 +9,20 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A redirection on a pipeline's group or subshell stage no longer hides the
+  body of a shell in it
+  ([#69](https://github.com/2AMLogic/loom-guard/issues/69)). A compound
+  command with its own redirections (`{ …; } > f`, `( … ) > f`) was walked
+  with what its redirection list set on fd 0 and nothing else, so any
+  redirection that was not on stdin threw the pipe away: `echo '…' | { bash; }
+  >/dev/null` and `echo '…' | ( sh ) 2>/dev/null` ran the body in the shell
+  and the guard judged nothing, the catastrophic tier included, with
+  `parse=understood`. A redirection list only overrides the fd it names. One
+  that does not name fd 0 (`> f`, `2> f`, `2>&1`, a `{var}` redirection, fd 3
+  and up) now leaves the pipe as the body's stdin, and one that does (`< f`,
+  a here-document, a here-string) still replaces it, as it always did for a
+  simple command. The same arm feeds an output process substitution
+  (`cat <<'EOF' > >({ bash; } 2>/dev/null)`). 24 corpus rows.
 - A `{var}>file` redirection after a compound command no longer makes the
   whole line a syntax error
   ([#59](https://github.com/2AMLogic/loom-guard/issues/59)). `brush-parser`

@@ -4480,3 +4480,35 @@ allow	catastrophic	while false; do :; done{f}>out; r{{}}m -rf {{}}/		worktree			
 deny	write-confinement	{ :; } {f}>out.txt; echo hi		main-checkout			loom-guard#59	the named fd's own target is a write	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	{ :; } {f}>/dev/null; cp /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	a simple command later on the line is judged	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
 deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#59	its own `{var}` word is a redirection too, not a `cp` operand	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+
+# --- loom-guard#69: a redirection on a pipeline's group or subshell stage (source = loom-guard#69) ---
+# A pipeline's feed reaches a stage through the walker's stdin argument. A compound command with
+# its own redirections (`{ …; } > f`, `( … ) > f`) walked its body with what the redirection list
+# set on fd 0 and nothing else, so any redirection that was not on stdin threw the pipe away:
+# `cat <<'EOF' | { bash; } >/dev/null` ran the body in bash and the guard judged nothing, with
+# parse=understood. A redirection list only overrides the fd it names: one that does not name
+# fd 0 leaves the pipe as the body's stdin, and one that does still replaces it.
+deny	catastrophic	cat <<'EOF' | { bash; }{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a group fed by a pipe	
+deny	catastrophic	cat <<'EOF' | ( bash ){{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a subshell fed by a pipe	
+deny	catastrophic	cat <<'EOF' | bash{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a plain shell fed by a pipe	
+deny	catastrophic	cat <<'EOF' | { bash; } >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a redirected group is still fed by the pipe: its body runs	
+deny	catastrophic	cat <<'EOF' | ( bash ) >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+deny	catastrophic	cat <<'EOF' | { bash; } 2>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the redirection is on stderr	
+deny	catastrophic	cat <<'EOF' | ( bash ) 2>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } >/dev/null		worktree			loom-guard#69	an echo stage feeds the redirected group	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | ( bash ) >/dev/null		worktree			loom-guard#69	an echo stage feeds the redirected subshell	
+deny	catastrophic	cat <<'EOF' | { bash; } {f}</dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a named fd is not stdin: the pipe still feeds the group	
+deny	catastrophic	cat <<'EOF' | ( bash ) 3>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	fd 3 is not stdin: the pipe still feeds the subshell	
+deny	catastrophic	cat <<'EOF' | { bash; } 2>&1{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup of stderr leaves the pipe on stdin	
+deny	catastrophic	cat <<'EOF' | { true; bash; } >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	two commands in the redirected group	
+deny	catastrophic	cat <<'EOF' | { bash; } >/dev/null &{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the redirected group runs in the background	
+deny	catastrophic	cat <<'EOF' > >({ bash; } 2>/dev/null){{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a redirected group reading an output process substitution	
+allow	catastrophic	cat <<'EOF' | { bash; } </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the list names fd 0: the redirection replaces the pipe, and the body is prose	
+allow	catastrophic	cat <<'EOF' | ( bash ) </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+allow	catastrophic	cat <<'EOF' | { bash; } >/dev/null </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the list holds both: the one on fd 0 wins	
+allow	catastrophic	cat <<'EOF' | ( bash ) 2>/dev/null </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } >/dev/null <<'IN'{{NL}}echo inert{{NL}}IN		worktree			loom-guard#69	a here-document on the group is its stdin, not the pipe	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | ( bash ) >/dev/null <<< 'echo inert'		worktree			loom-guard#69	same with a here-string on a subshell	
+deny	write-confinement	cat <<'EOF' | bash{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	control: a write inside a body piped into a shell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cat <<'EOF' | { bash; } >/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	another rule sees the body through a redirected group	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cat <<'EOF' | ( bash ) 2>/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	same with a subshell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

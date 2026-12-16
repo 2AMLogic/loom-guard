@@ -523,13 +523,16 @@ impl Walker<'_> {
                 None
             }
             Node::Redirected(body, redirs) => {
-                let r = self.redirects(redirs, sc);
+                let mut r = self.redirects(redirs, sc);
                 // The compound command runs with the `{var}` redirections
                 // done.
                 for v in &r.fd_vars {
                     sc.set(v, None);
                 }
                 let start = self.out.invocations.len();
+                if r.stdin.is_none() {
+                    r.stdin = stdin;
+                }
                 let last = self.node(body, sc, r.stdin);
                 for p in r.out_procsubs {
                     let mut inner = sc.clone();
@@ -2418,5 +2421,47 @@ mod tests {
         assert!(w.invocations[0].stdin.is_some());
         let w = run("{ cat; } {f}<<EOF\n$(rm -rf c)\nEOF\n", "/s");
         assert_eq!(names(&w), ["rm -rf c", "cat"]);
+    }
+
+    #[test]
+    fn a_redirected_pipeline_stage_keeps_the_pipe_unless_fd_0_is_redirected() {
+        for src in [
+            "echo 'touch a' | { cat; } >/dev/null",
+            "echo 'touch a' | ( cat ) >/dev/null",
+            "echo 'touch a' | { cat; } 2>/dev/null",
+            "echo 'touch a' | ( cat ) >out 2>&1",
+            "echo 'touch a' | { cat; } {f}</s/f",
+            "echo 'touch a' | ( cat ) 3>/dev/null",
+            "echo 'touch a' | { cat; } >/dev/null &",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["echo touch a", "cat"], "{src:?}");
+            assert_eq!(w.invocations[1].stdin, Some(Stdin::Text("touch a\n".into())), "{src:?}");
+        }
+        for src in [
+            "echo 'touch a' | { sh; } >/dev/null",
+            "echo 'touch a' | ( sh ) 2>/dev/null",
+            "echo 'touch a' | { sh; } >/dev/null &",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["echo touch a", "touch a", "sh"], "{src:?}");
+        }
+        let w = run("cat <<'EOF' > >({ sh; } 2>/dev/null)\ntouch a\nEOF\n", "/s");
+        assert_eq!(names(&w), ["cat", "touch a", "sh"]);
+        for src in [
+            "echo 'touch a' | { cat; } </s/f",
+            "echo 'touch a' | ( cat ) </s/f",
+            "echo 'touch a' | { cat; } >/dev/null </s/f",
+            "echo 'touch a' | { cat; } </s/f 2>/dev/null",
+            "echo 'touch a' | ( cat ) 0</s/f",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["echo touch a", "cat"], "{src:?}");
+            assert_eq!(w.invocations[1].stdin, Some(Stdin::Unknown), "{src:?}");
+        }
+        let w = run("echo 'touch a' | { sh; } >/dev/null <<'EOF'\ntouch b\nEOF", "/s");
+        assert_eq!(names(&w), ["echo touch a", "touch b", "sh"]);
+        let w = run("echo 'touch a' | ( sh ) <<< 'touch b'", "/s");
+        assert_eq!(names(&w), ["echo touch a", "touch b", "sh"]);
     }
 }
