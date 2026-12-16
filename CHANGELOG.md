@@ -19,10 +19,12 @@ its GitHub Release notes, so a tag cannot be released without one.
   unjudged. The redirects of a command are now matched on their own list: a
   `<<` here-document or `<<<` here-string on `{var}` (or `{var[0]}`, which
   `$var` reads), followed by a `<&$var` onto fd 0, feeds its text to the
-  command. A dup that comes first, names another variable or another fd, a
-  later redirection on the same variable or on stdin, an element `$var` does
-  not read, and a readonly variable all leave the body unread, as in bash.
-  15 corpus rows.
+  command. Duplicating into a second named fd preserves the input for a
+  later dup onto stdin. A dup that comes first, names an unrelated variable
+  or never reaches stdin leaves the body unread. The same holds when a later
+  redirect replaces the input, the variable is readonly, or the dup reads a
+  different array element from the one assigned.
+  20 corpus rows.
 - A `{var}>file` redirection (bash's named file descriptor) no longer shifts
   the command or feeds a shell's stdin
   ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+
