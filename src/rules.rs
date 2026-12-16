@@ -447,7 +447,10 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         let inline = args.iter().any(|a| {
             a.as_str()
                 .is_some_and(|t| matches!(t, "-c" | "-e" | "-E" | "-") || t.starts_with("-c"))
-        }) || matches!(inv.stdin, Some(Stdin::Text(_)));
+        }) || inv
+            .stdin
+            .as_ref()
+            .is_some_and(|input| !input.texts().is_empty());
         if inline && ctx.on(Family::WorktreeIsolation) {
             if let Some(cwd) = &inv.cwd {
                 if let Some(r) = ctx.repo_of(cwd) {
@@ -792,8 +795,6 @@ fn writer_operands(inv: &Invocation, ctx: &Ctx) -> Vec<Option<String>> {
             match a.as_str() {
                 Some("--") if !done => done = true,
                 Some(t) if !done && t.starts_with('-') && t.len() > 1 => {}
-                // `{fd}>file` that the parser read as a word.
-                _ if is_fd_var_word(&a.raw) => {}
                 _ => v.push(a),
             }
         }
@@ -867,9 +868,6 @@ fn writer_operands(inv: &Invocation, ctx: &Ctx) -> Vec<Option<String>> {
             let mut done = false;
             let mut it = args.iter().peekable();
             while let Some(a) = it.next() {
-                if is_fd_var_word(&a.raw) {
-                    continue;
-                }
                 // A process substitution holds an operand slot (so the
                 // positional-script drop below never eats a real file) and
                 // is dropped by `paths()` since it names no file.
@@ -986,16 +984,6 @@ fn sed_can_open(inv: &Invocation, a: &Arg, ctx: &Ctx) -> bool {
 /// position (`<(cmd)` and `>(cmd)` alike): an argv slot that names no file.
 fn is_procsub(a: &Arg) -> bool {
     a.raw == "<(…)"
-}
-
-/// `{fd}`: a named-fd redirect word (`{o}>file`) the parser left in argv.
-fn is_fd_var_word(raw: &str) -> bool {
-    raw.len() > 2
-        && raw.starts_with('{')
-        && raw.ends_with('}')
-        && raw[1..raw.len() - 1]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn write_target(inv: &Invocation, path: Option<&str>, ctx: &Ctx, h: &mut Hits) {
@@ -1520,24 +1508,31 @@ fn sql(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             text.push(' ');
         }
     }
-    if let Some(Stdin::Text(t)) = &inv.stdin {
-        text.push_str(t);
+    let mut inspect = |stdin: &str| {
+        let up = (text.clone() + stdin).to_ascii_uppercase();
+        let squeezed: String = up.split_whitespace().collect::<Vec<_>>().join(" ");
+        if [
+            "DROP DATABASE",
+            "DROP TABLE",
+            "DROP SCHEMA",
+            "TRUNCATE TABLE",
+        ]
+        .iter()
+        .any(|p| squeezed.contains(p))
+        {
+            h.add("sql-ddl");
+        }
+        if squeezed.contains("DELETE FROM ") && !squeezed.contains("WHERE ") {
+            h.add("sql-delete-no-where");
+        }
+    };
+    if let Some(input) = &inv.stdin {
+        for stdin in input.texts() {
+            inspect(stdin);
+        }
     }
-    let up = text.to_ascii_uppercase();
-    let squeezed: String = up.split_whitespace().collect::<Vec<_>>().join(" ");
-    if [
-        "DROP DATABASE",
-        "DROP TABLE",
-        "DROP SCHEMA",
-        "TRUNCATE TABLE",
-    ]
-    .iter()
-    .any(|p| squeezed.contains(p))
-    {
-        h.add("sql-ddl");
-    }
-    if squeezed.contains("DELETE FROM ") && !squeezed.contains("WHERE ") {
-        h.add("sql-delete-no-where");
+    if inv.stdin.as_ref().is_none_or(Stdin::has_unknown) {
+        inspect("");
     }
 }
 

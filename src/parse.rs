@@ -9,12 +9,14 @@
 //! process substitution is kept as raw program text, which the walker parses
 //! again with [`parse_program`].
 
+use std::ops::Range;
+
 use brush_parser::ast::{
     self, Command, CommandPrefixOrSuffixItem as Item, CompoundCommand as CC,
     IoFileRedirectKind as K, IoFileRedirectTarget as T, IoRedirect as R,
 };
 use brush_parser::word::{self, Parameter, ParameterExpr as PE, TildeExpr, WordPiece};
-use brush_parser::ParserOptions;
+use brush_parser::{ParserOptions, Token};
 
 /// A parsed program, reduced to what the guard needs.
 #[derive(Debug, Clone)]
@@ -28,9 +30,22 @@ pub enum Node {
     /// joined to what precedes it ([`Join`]). A `cd` in a later one holds
     /// for the rest of the chain, and is uncertain after.
     AndOr(Box<Node>, Vec<(Join, Node)>),
-    /// Alternatives that may or may not run (`if`/`case` arms, loop bodies).
-    /// What they change is uncertain afterwards.
-    Cond(Vec<Node>),
+    /// Alternatives whose bodies are walked independently, as in `case`.
+    Cond {
+        arms: Vec<(Node, bool, Fall)>,
+        may_skip: bool,
+    },
+    If {
+        condition: Box<Node>,
+        then: Box<Node>,
+        otherwise: Option<Box<Node>>,
+    },
+    Loop {
+        condition: Box<Node>,
+        body: Box<Node>,
+        until: bool,
+    },
+    Negated(Box<Node>),
     /// `cmd &`: runs in a child shell, in the background.
     Async(Box<Node>),
     /// `for var in words; do body; done`.
@@ -56,6 +71,18 @@ pub enum Node {
         construct: &'static str,
         words: Vec<Word>,
     },
+}
+
+/// What a `case` arm does after its body. Only an arm that falls through hands
+/// its stdin to the next arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fall {
+    /// `;;`, or the last arm.
+    No,
+    /// `;&`: the next arm's body runs next.
+    Always,
+    /// `;;&`: the remaining patterns are tested next.
+    Test,
 }
 
 /// How a later command of an `&&`/`||` chain is joined to what precedes it.
@@ -141,8 +168,14 @@ pub enum Redirect {
         op: RedirectOp,
         target: Word,
     },
-    /// `>&2`, `2>&1`, `<&-`: fd plumbing, no file.
-    FdDup,
+    /// `>&2`, `2>&1`, `<&-`: descriptor `to` is made a copy of descriptor
+    /// `from`, or closed when `from` is `None`. `close_from` is bash's
+    /// `2>&1-`, which also closes `from`.
+    FdDup {
+        to: i32,
+        from: Option<i32>,
+        close_from: bool,
+    },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
         fd: Option<i32>,
@@ -150,11 +183,30 @@ pub enum Redirect {
         expand: bool,
         body_parts: Option<Vec<Part>>,
     },
-    /// `<<< word`.
-    HereString(Word),
+    /// `<<< word`: `fd` is the explicit left-hand fd, if any.
+    HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
-    ProcSub { node: Box<Node>, output: bool },
+    /// `fd` is the descriptor the redirect replaces: the explicit left-hand
+    /// one, else the operator's default (0 for `<`, 1 for `>`), whichever way
+    /// the substitution itself points.
+    ProcSub {
+        fd: i32,
+        node: Box<Node>,
+        output: bool,
+    },
+    /// `{var}>out`: `inner` on an fd bash allocates (10 or above) and stores
+    /// in `var` once the redirection succeeds. It is never fd 0.
+    NamedFd { var: FdVar, inner: Box<Redirect> },
+}
+
+/// The `{var}` of a named-fd redirection.
+#[derive(Debug, Clone)]
+pub struct FdVar {
+    /// The variable's base name (`arr` for `arr[i]`).
+    pub name: String,
+    /// The array subscript, as written.
+    pub subscript: Option<Word>,
 }
 
 /// The parser options the guard uses: bash, with extglob.
@@ -169,14 +221,127 @@ pub fn parse_program(src: &str) -> Result<Node, String> {
 }
 
 pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
-    let opts = options();
-    let mut p = brush_parser::Parser::new(std::io::Cursor::new(src.as_bytes()), &opts);
-    let prog = p.parse_program().map_err(|e| e.to_string())?;
+    let (prog, blanked) = parse_ast(src)?;
     let mut items = Vec::new();
     for cc in &prog.complete_commands {
-        items.push(list(cc));
+        items.push(list(cc, src, &blanked));
     }
     Ok(Node::Seq(items))
+}
+
+/// The AST of `src`, with the `{var}>…` words [`without_named_fds`] blanked
+/// when the first parse fails.
+fn parse_ast(src: &str) -> Result<(ast::Program, Vec<NamedFd>), String> {
+    let opts = options();
+    let mut p = brush_parser::Parser::new(std::io::Cursor::new(src.as_bytes()), &opts);
+    match p.parse_program() {
+        Ok(prog) => Ok((prog, Vec::new())),
+        Err(err) => without_named_fds(src, err, &opts),
+    }
+}
+
+/// Most `{var}>…` words one command may hold for [`without_named_fds`].
+const MAX_NAMED_FDS: usize = 64;
+
+/// One `{var}>…` word blanked for a parse (see [`without_named_fds`]).
+#[derive(Debug)]
+struct NamedFd {
+    /// Byte offset of the token its operator introduces: the target, the
+    /// document's delimiter, the here-string, or the `(` of a process
+    /// substitution.
+    operand: usize,
+    var: FdVar,
+}
+
+/// brush-parser's grammar takes only a number before a redirection operator,
+/// so a `{var}>out` word after a compound command (`done {fd}<file`) is a
+/// syntax error, and after a parse error nothing on the line is judged. Bash
+/// reads `{var}` as a redirection's prefix wherever a redirection may stand.
+/// So after a parse error the line is parsed once more with every such word
+/// blanked. The blank is as long as the word, so every offset holds, and the
+/// conversion gives each redirection its variable back ([`redirect`]).
+///
+/// `Err` keeps the first error: when the line still does not parse, and when
+/// bash rejects it as well, because a `{var}>…` word stands where bash
+/// requires a word (`{f}> {g}>out`: `{g}>` is a redirection, not a filename).
+fn without_named_fds(
+    src: &str,
+    err: brush_parser::ParseError,
+    opts: &ParserOptions,
+) -> Result<(ast::Program, Vec<NamedFd>), String> {
+    let first = || Err(err.to_string());
+    // A `{var}` word ends with `}`, and its operator follows at once (or
+    // after a `\<newline>`): without one of these there is nothing to blank.
+    if !src.contains("}>") && !src.contains("}<") && !src.contains("}\\\n") {
+        return first();
+    }
+    let toks = brush_parser::uncached_tokenize_str(src, &opts.tokenizer_options())
+        .map_err(|_| err.to_string())?;
+    let Some(words) = named_fd_words(src, &toks) else {
+        return first();
+    };
+    if words.is_empty() {
+        return first();
+    }
+    let mut text = src.to_owned();
+    for (_, span) in &words {
+        text.replace_range(span.clone(), &" ".repeat(span.len()));
+    }
+    let mut p = brush_parser::Parser::new(std::io::Cursor::new(text.as_bytes()), opts);
+    let prog = p.parse_program().map_err(|_| err.to_string())?;
+    let blanked = words.into_iter().map(|(word, _)| word).collect();
+    Ok((prog, blanked))
+}
+
+/// The `{var}>…` words of `toks`: an unquoted `{name}` or `{name[subscript]}`
+/// word whose redirection operator follows it directly (nothing between but a
+/// `\<newline>`), each with the span it takes up in `src`.
+///
+/// `None` when there are more than [`MAX_NAMED_FDS`], or when one stands
+/// where bash requires a word (the target of a redirection, a document's
+/// delimiter): bash rejects the whole line then.
+fn named_fd_words(src: &str, toks: &[Token]) -> Option<Vec<(NamedFd, Range<usize>)>> {
+    /// A redirection operator after which a word must follow.
+    fn opens_operand(op: &str) -> bool {
+        matches!(op, "<" | ">" | ">>" | "<>" | ">|" | "<&" | ">&" | "<<<" | "<<" | "<<-")
+    }
+    /// Whether only `\<newline>` separates the word from its operator.
+    fn joins(gap: &str) -> bool {
+        gap.is_empty() || gap == "\\\n".repeat(gap.len() / 2)
+    }
+    let mut out = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        let Token::Word(_, loc) = tok else {
+            continue;
+        };
+        let Some(Token::Operator(op, op_loc)) = toks.get(i + 1) else {
+            continue;
+        };
+        let (end, start) = (loc.end.byte_offset, op_loc.start.byte_offset);
+        if !op.starts_with(['<', '>']) || !src.get(end..start).is_some_and(joins) {
+            continue;
+        }
+        if i > 0 && matches!(&toks[i - 1], Token::Operator(o, _) if opens_operand(o)) {
+            return None;
+        }
+        let Some(var) = fd_var(&ast::Word::from(tok)) else {
+            continue;
+        };
+        // A process substitution begins at its `(` (`{f}> >(cat)`: the `>` of
+        // `>(` is the token right after the operator).
+        let mut at = i + 2;
+        if matches!(toks.get(at), Some(Token::Operator(o, _)) if o == "<" || o == ">")
+            && matches!(toks.get(at + 1), Some(Token::Operator(o, _)) if o == "(")
+        {
+            at += 1;
+        }
+        let operand = toks.get(at)?.location().start.byte_offset;
+        out.push((NamedFd { operand, var }, loc.start.byte_offset..end));
+        if out.len() > MAX_NAMED_FDS {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Split one raw word into parts. `None` when it does not parse.
@@ -194,11 +359,11 @@ fn mk_word(raw: &str) -> Word {
     }
 }
 
-fn list(l: &ast::CompoundList) -> Node {
+fn list(l: &ast::CompoundList, src: &str, blanked: &[NamedFd]) -> Node {
     Node::Seq(
         l.0.iter()
             .map(|item| {
-                let n = and_or(&item.0);
+                let n = and_or(&item.0, src, blanked);
                 match item.1 {
                     ast::SeparatorOperator::Async => Node::Async(Box::new(n)),
                     ast::SeparatorOperator::Sequence => n,
@@ -208,48 +373,63 @@ fn list(l: &ast::CompoundList) -> Node {
     )
 }
 
-fn and_or(a: &ast::AndOrList) -> Node {
+fn and_or(a: &ast::AndOrList, src: &str, blanked: &[NamedFd]) -> Node {
     if a.additional.is_empty() {
-        return pipeline(&a.first);
+        return pipeline(&a.first, src, blanked);
     }
     let v: Vec<(Join, Node)> = a
         .additional
         .iter()
         .map(|x| match x {
-            ast::AndOr::And(p) => (Join::And, pipeline(p)),
-            ast::AndOr::Or(p) => (Join::Or, pipeline(p)),
+            ast::AndOr::And(p) => (Join::And, pipeline(p, src, blanked)),
+            ast::AndOr::Or(p) => (Join::Or, pipeline(p, src, blanked)),
         })
         .collect();
-    Node::AndOr(Box::new(pipeline(&a.first)), v)
+    Node::AndOr(Box::new(pipeline(&a.first, src, blanked)), v)
 }
 
-fn pipeline(p: &ast::Pipeline) -> Node {
-    if p.seq.len() == 1 {
+fn pipeline(p: &ast::Pipeline, src: &str, blanked: &[NamedFd]) -> Node {
+    let node = if p.seq.len() == 1 {
         // A lone command runs in the current shell (`cd x` sticks).
-        return command(&p.seq[0]);
+        command(&p.seq[0], src, blanked)
+    } else {
+        // Every stage of a multi-stage pipeline runs in a subshell (no lastpipe).
+        Node::Pipeline(p.seq.iter().map(|c| command(c, src, blanked)).collect())
+    };
+    if p.bang {
+        Node::Negated(Box::new(node))
+    } else {
+        node
     }
-    // Every stage of a multi-stage pipeline runs in a subshell (no lastpipe).
-    Node::Pipeline(p.seq.iter().map(command).collect())
 }
 
-fn command(c: &Command) -> Node {
+fn command(c: &Command, src: &str, blanked: &[NamedFd]) -> Node {
     match c {
-        Command::Simple(s) => simple(s),
+        Command::Simple(s) => simple(s, src, blanked),
         Command::Compound(cc, redirs) => {
-            let body = compound(cc);
+            let body = compound(cc, src, blanked);
             match redirs {
                 Some(r) if !r.0.is_empty() => {
-                    Node::Redirected(Box::new(body), r.0.iter().map(redirect).collect())
+                    let redirs = r.0.iter().map(|io| redirect(io, src, blanked)).collect();
+                    // A subshell does its redirections in its own shell: a
+                    // `{var}>out` of its own does not reach past it.
+                    match body {
+                        Node::Child(inner) => {
+                            Node::Child(Box::new(Node::Redirected(inner, redirs)))
+                        }
+                        body => Node::Redirected(Box::new(body), redirs),
+                    }
                 }
                 _ => body,
             }
         }
         Command::Function(f) => {
-            let body = compound(&f.body.0);
+            let body = compound(&f.body.0, src, blanked);
             let body = match &f.body.1 {
-                Some(r) if !r.0.is_empty() => {
-                    Node::Redirected(Box::new(body), r.0.iter().map(redirect).collect())
-                }
+                Some(r) if !r.0.is_empty() => Node::Redirected(
+                    Box::new(body),
+                    r.0.iter().map(|io| redirect(io, src, blanked)).collect(),
+                ),
                 _ => body,
             };
             Node::Function(f.fname.value.clone(), Box::new(body))
@@ -257,7 +437,7 @@ fn command(c: &Command) -> Node {
     }
 }
 
-fn compound(cc: &CC) -> Node {
+fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
     match cc {
         CC::Arithmetic(a) => Node::Opaque {
             construct: "arithmetic",
@@ -267,73 +447,160 @@ fn compound(cc: &CC) -> Node {
             construct: "extended-test",
             words: vec![],
         },
-        CC::ArithmeticForClause(f) => Node::Cond(vec![list(&f.body.list)]),
-        CC::BraceGroup(b) => list(&b.list),
-        CC::Subshell(s) => Node::Child(Box::new(list(&s.list))),
+        CC::ArithmeticForClause(f) => Node::Cond {
+            arms: vec![(list(&f.body.list, src, blanked), true, Fall::No)],
+            may_skip: true,
+        },
+        CC::BraceGroup(b) => list(&b.list, src, blanked),
+        CC::Subshell(s) => Node::Child(Box::new(list(&s.list, src, blanked))),
         CC::ForClause(f) => Node::For {
             var: f.variable_name.clone(),
-            words: f
-                .values
-                .as_ref()
-                .map(|v| v.iter().map(|w| mk_word(&w.value)).collect()),
-            body: Box::new(list(&f.body.list)),
+            words: for_words(f, src),
+            body: Box::new(list(&f.body.list, src, blanked)),
         },
         CC::CaseClause(c) => {
             let mut v = vec![Node::Opaque {
                 construct: "case-value",
                 words: vec![mk_word(&c.value.value)],
             }];
+            let exits_after_match = c
+                .cases
+                .iter()
+                .all(|item| matches!(item.post_action, ast::CaseItemPostAction::ExitCase));
+            let mut may_skip = true;
             let arms = c
                 .cases
                 .iter()
-                .filter_map(|i| i.cmd.as_ref())
-                .map(list)
+                .map(|item| {
+                    let mut matches = item
+                        .patterns
+                        .iter()
+                        .map(|p| case_match(&c.value.value, &p.value));
+                    let binding_reachable = !exits_after_match
+                        || (may_skip && matches.clone().any(|m| m != Some(false)));
+                    may_skip &= !exits_after_match || !matches.any(|m| m == Some(true));
+                    let body = item
+                        .cmd
+                        .as_ref()
+                        .map_or(Node::Seq(vec![]), |cmd| list(cmd, src, blanked));
+                    let fall = match item.post_action {
+                        ast::CaseItemPostAction::ExitCase => Fall::No,
+                        ast::CaseItemPostAction::UnconditionallyExecuteNextCaseItem => Fall::Always,
+                        ast::CaseItemPostAction::ContinueEvaluatingCases => Fall::Test,
+                    };
+                    (body, binding_reachable, fall)
+                })
                 .collect();
-            v.push(Node::Cond(arms));
+            v.push(Node::Cond { arms, may_skip });
             Node::Seq(v)
         }
         CC::IfClause(i) => {
-            // The first condition always runs; the rest may not.
-            let mut arms = vec![list(&i.then)];
-            for e in i.elses.iter().flatten() {
-                let mut arm = Vec::new();
-                if let Some(c) = &e.condition {
-                    arm.push(list(c));
-                }
-                arm.push(list(&e.body));
-                arms.push(Node::Seq(arm));
+            let mut otherwise = None;
+            for e in i.elses.iter().flatten().rev() {
+                let then = list(&e.body, src, blanked);
+                let arm = match &e.condition {
+                    Some(c) => Node::If {
+                        condition: Box::new(list(c, src, blanked)),
+                        then: Box::new(then),
+                        otherwise,
+                    },
+                    None => then,
+                };
+                otherwise = Some(Box::new(arm));
             }
-            Node::Seq(vec![list(&i.condition), Node::Cond(arms)])
+            Node::If {
+                condition: Box::new(list(&i.condition, src, blanked)),
+                then: Box::new(list(&i.then, src, blanked)),
+                otherwise,
+            }
         }
-        CC::WhileClause(w) | CC::UntilClause(w) => {
-            Node::Seq(vec![list(&w.0), Node::Cond(vec![list(&w.1.list)])])
-        }
-        CC::Coprocess(c) => Node::Child(Box::new(command(&c.body))),
+        CC::WhileClause(w) | CC::UntilClause(w) => Node::Loop {
+            condition: Box::new(list(&w.0, src, blanked)),
+            body: Box::new(list(&w.1.list, src, blanked)),
+            until: matches!(cc, CC::UntilClause(_)),
+        },
+        CC::Coprocess(c) => Node::Child(Box::new(command(&c.body, src, blanked))),
     }
 }
 
-fn simple(s: &ast::SimpleCommand) -> Node {
+/// The parser represents both an empty `in` list and implicit positional
+/// parameters as `None`. Recover the distinction from the parsed header.
+fn for_words(f: &ast::ForClauseCommand, src: &str) -> Option<Vec<Word>> {
+    if let Some(values) = &f.values {
+        return Some(values.iter().map(|w| mk_word(&w.value)).collect());
+    }
+    let header = src.get(f.loc.start.byte_offset..f.body.loc.start.byte_offset)?;
+    let tokens =
+        brush_parser::uncached_tokenize_str(header, &options().tokenizer_options()).ok()?;
+    tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word, _) => Some(word.as_str()),
+            _ => None,
+        })
+        .nth(2)
+        .filter(|word| *word == "in")
+        .map(|_| Vec::new())
+}
+
+/// Mandatory matches for a catch-all or an exact plain word. When the plain
+/// words differ only in case, `nocasematch` can decide the outcome.
+fn case_match(value: &str, pattern: &str) -> Option<bool> {
+    let plain = |word: &str| word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if pattern == "*" || (value == pattern && plain(value)) {
+        Some(true)
+    } else if plain(value) && plain(pattern) && !value.eq_ignore_ascii_case(pattern) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn simple(s: &ast::SimpleCommand, src: &str, blanked: &[NamedFd]) -> Node {
     let mut out = Simple::default();
-    let mut before_name = true;
-    let prefix = s.prefix.iter().flat_map(|p| p.0.iter());
-    for it in prefix {
-        item(it, &mut out, before_name);
+    for it in s.prefix.iter().flat_map(|p| p.0.iter()) {
+        item(it, &mut out, src, blanked);
     }
+    let suffix: &[Item] = s.suffix.as_ref().map_or(&[], |s| s.0.as_slice());
+    let mut rest = suffix;
     if let Some(w) = &s.word_or_name {
-        out.words.push(mk_word(&w.value));
-        before_name = false;
+        let named = match rest.first() {
+            Some(Item::IoRedirect(io)) => named_fd(w, io, src, blanked),
+            _ => None,
+        };
+        match named {
+            // `{f}>out cmd`: a redirection, not the command word, so an
+            // assignment after it is still a prefix.
+            Some(r) => {
+                out.redirects.push(r);
+                rest = &rest[1..];
+            }
+            None => out.words.push(mk_word(&w.value)),
+        }
     }
-    for it in s.suffix.iter().flat_map(|p| p.0.iter()) {
-        item(it, &mut out, before_name);
+    let mut i = 0;
+    while let Some(it) = rest.get(i) {
+        let named = match (it, rest.get(i + 1)) {
+            (Item::Word(w), Some(Item::IoRedirect(io))) => named_fd(w, io, src, blanked),
+            _ => None,
+        };
+        match named {
+            Some(r) => {
+                out.redirects.push(r);
+                i += 1;
+            }
+            None => item(it, &mut out, src, blanked),
+        }
+        i += 1;
     }
     Node::Simple(out)
 }
 
-fn item(it: &Item, out: &mut Simple, before_name: bool) {
+fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
     match it {
         Item::Word(w) => out.words.push(mk_word(&w.value)),
         Item::AssignmentWord(a, w) => {
-            if before_name {
+            if out.words.is_empty() {
                 let element = matches!(a.name, ast::AssignmentName::ArrayElementName(..));
                 let value = match &a.value {
                     ast::AssignmentValue::Scalar(v) if !element => Some(mk_word(&v.value)),
@@ -345,13 +612,13 @@ fn item(it: &Item, out: &mut Simple, before_name: bool) {
                     append: a.append,
                 });
             } else {
-                // `export X=1`, `local X=$(…)`: an argument to a builtin.
+                // Once the command word is present, keep the original operand.
                 out.words.push(mk_word(&w.value));
             }
         }
-        Item::IoRedirect(io) => out.redirects.push(redirect(io)),
+        Item::IoRedirect(io) => out.redirects.push(redirect(io, src, blanked)),
         Item::ProcessSubstitution(_, sub) => {
-            out.procsubs.push(list(&sub.list));
+            out.procsubs.push(list(&sub.list, src, blanked));
             // Keep its place in argv: `cp <(cmd) dest` has two operands.
             out.words.push(Word {
                 raw: "<(…)".to_owned(),
@@ -365,13 +632,146 @@ fn is_fd_word(s: &str) -> bool {
     s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
 }
 
-fn redirect(io: &R) -> Redirect {
+/// The descriptor a file redirect replaces, using the operator's default when omitted.
+fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
+    fd.unwrap_or(match kind {
+        K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
+        _ => 1,
+    })
+}
+
+/// The descriptor a `>&word` / `<&word` copies, for a word bash reads as
+/// one: `-` closes, `N-` copies `N` and then closes it.
+fn dup_from(s: &str) -> (Option<i32>, bool) {
+    match s.strip_suffix('-') {
+        None => (s.parse().ok(), false),
+        Some("") => (None, false),
+        Some(n) => (n.parse().ok(), true),
+    }
+}
+
+/// `{f}>out`: the redirection `io` with the variable its fd goes to, when
+/// `w` is bash's `{var}` word for it. `None` when `w` is an ordinary word.
+fn named_fd(w: &ast::Word, io: &R, src: &str, blanked: &[NamedFd]) -> Option<Redirect> {
+    if !matches!(io, R::File(None, ..) | R::HereDocument(None, ..) | R::HereString(None, _))
+        || !abuts(w, src)
+    {
+        return None;
+    }
+    // `io` is `w`'s own redirection: it is not one of the blanked words'.
+    Some(Redirect::NamedFd {
+        var: fd_var(w)?,
+        inner: Box::new(redirect_of(io, src, blanked)),
+    })
+}
+
+/// The `{var}` of a named-fd redirection: `{name}` or `{name[subscript]}`,
+/// with the braces, the name and the brackets unquoted. Bash also accepts
+/// nested array subscripts, which this recognizer does not yet handle.
+fn fd_var(w: &ast::Word) -> Option<FdVar> {
+    let raw = w.value.as_str();
+    let inner = raw.strip_prefix('{')?.strip_suffix('}')?;
+    let (name, sub) = match inner.split_once('[') {
+        None => (inner, None),
+        Some((name, rest)) => (name, Some(rest.strip_suffix(']')?)),
+    };
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || !name.chars().all(ident)
+    {
+        return None;
+    }
+    let pieces = word::parse(raw, &options()).ok()?;
+    let brackets = |t: &str| t.contains(['[', ']', '{', '}']);
+    match sub {
+        None => {
+            if pieces.len() != 1 || unquoted(&pieces[0]) != Some(raw) {
+                return None;
+            }
+        }
+        Some(sub) => {
+            if sub.is_empty() {
+                return None;
+            }
+            let (first, last) = (pieces.first()?, pieces.last()?);
+            if pieces.len() == 1 {
+                // `{f[i]}`: brackets only around the subscript.
+                if unquoted(first) != Some(raw) || brackets(sub) {
+                    return None;
+                }
+            } else if unquoted(first) != Some(&raw[..name.len() + 2])
+                || unquoted(last) != Some("]}")
+                || pieces[1..pieces.len() - 1]
+                    .iter()
+                    .any(|p| unquoted(p).is_some_and(brackets))
+            {
+                return None;
+            }
+        }
+    }
+    Some(FdVar {
+        name: name.to_owned(),
+        subscript: sub.map(mk_word),
+    })
+}
+
+fn unquoted(p: &word::WordPieceWithSource) -> Option<&str> {
+    match &p.piece {
+        WordPiece::Text(t) => Some(t.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether the redirection operator follows `w` directly in `src`: bash reads
+/// `{f}>out` as one redirection and `{f} >out` as a command named `{f}`. A
+/// `\<newline>` between the two is nothing.
+fn abuts(w: &ast::Word, src: &str) -> bool {
+    let Some(end) = w.loc.as_ref().map(|l| l.end.byte_offset) else {
+        return false;
+    };
+    let mut rest = src.get(end..).unwrap_or_default();
+    while let Some(after) = rest.strip_prefix("\\\n") {
+        rest = after;
+    }
+    rest.starts_with(['<', '>'])
+}
+
+fn redirect(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
+    // A `{var}>out` blanked for the parse: give the redirection its variable.
+    match operand_offset(io).and_then(|at| blanked.iter().find(|n| n.operand == at)) {
+        Some(n) => Redirect::NamedFd {
+            var: n.var.clone(),
+            inner: Box::new(redirect_of(io, src, blanked)),
+        },
+        None => redirect_of(io, src, blanked),
+    }
+}
+
+/// Where the operand of `io` starts in the source, for matching it with the
+/// `{var}>…` word before its operator ([`redirect`]). `None` where there is
+/// none to match: `&>`, and the `2>&1` brush adds to a stage of `|&`.
+fn operand_offset(io: &R) -> Option<usize> {
+    let start = |w: &ast::Word| w.loc.as_ref().map(|l| l.start.byte_offset);
+    match io {
+        R::File(_, _, T::Filename(w) | T::Duplicate(w)) => start(w),
+        R::File(_, _, T::ProcessSubstitution(_, sub)) => Some(sub.loc.start.byte_offset),
+        R::File(_, _, T::Fd(_)) | R::OutputAndError(..) => None,
+        R::HereDocument(_, h) => start(&h.here_end),
+        R::HereString(_, w) => start(w),
+    }
+}
+
+fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     match io {
         R::File(fd, kind, target) => match target {
-            T::Fd(_) => Redirect::FdDup,
-            T::ProcessSubstitution(kind, sub) => Redirect::ProcSub {
-                node: Box::new(list(&sub.list)),
-                output: matches!(kind, ast::ProcessSubstitutionKind::Write),
+            T::Fd(n) => Redirect::FdDup {
+                to: redirect_fd(*fd, kind),
+                from: Some(*n),
+                close_from: false,
+            },
+            T::ProcessSubstitution(sub_kind, sub) => Redirect::ProcSub {
+                fd: redirect_fd(*fd, kind),
+                node: Box::new(list(&sub.list, src, blanked)),
+                output: matches!(sub_kind, ast::ProcessSubstitutionKind::Write),
             },
             T::Filename(w) | T::Duplicate(w) => {
                 let op = match kind {
@@ -381,7 +781,12 @@ fn redirect(io: &R) -> Redirect {
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
                         if is_fd_word(&w.value) {
-                            return Redirect::FdDup;
+                            let (from, close_from) = dup_from(&w.value);
+                            return Redirect::FdDup {
+                                to: redirect_fd(*fd, kind),
+                                from,
+                                close_from,
+                            };
                         }
                         // `>&file` writes stdout and stderr to the file.
                         if matches!(kind, K::DuplicateOutput) {
@@ -407,7 +812,10 @@ fn redirect(io: &R) -> Redirect {
             },
             target: mk_word(&w.value),
         },
-        R::HereString(_, w) => Redirect::HereString(mk_word(&w.value)),
+        R::HereString(fd, w) => Redirect::HereString {
+            fd: *fd,
+            word: mk_word(&w.value),
+        },
         R::HereDocument(fd, h) => {
             let body_parts = if h.requires_expansion {
                 word::parse_heredoc(&h.doc.value, &options())
@@ -604,5 +1012,508 @@ mod tests {
         };
         let dbg = format!("{v:?}");
         assert!(dbg.contains("expand: false"), "{dbg}");
+    }
+
+    fn show(r: &Redirect) -> String {
+        match r {
+            Redirect::NamedFd { var, inner } => {
+                let sub = var
+                    .subscript
+                    .as_ref()
+                    .map_or(String::new(), |s| format!("[{}]", s.raw));
+                format!("{{{}{sub}}}{}", var.name, show(inner))
+            }
+            Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
+            Redirect::FdDup {
+                to,
+                from,
+                close_from,
+            } => format!(
+                "{to}>&{}{}",
+                from.map_or("-".to_owned(), |n| n.to_string()),
+                if *close_from { "-" } else { "" }
+            ),
+            Redirect::HereDoc {
+                fd, expand, body, ..
+            } => {
+                format!("{fd:?}<<{expand:?}{:?}", body.trim_end())
+            }
+            Redirect::HereString { fd, word } => format!("{fd:?}<<<{}", word.raw),
+            Redirect::ProcSub { output, .. } => format!("procsub({output})"),
+        }
+    }
+
+    /// The words, assignment names and redirections of the one simple
+    /// command in `src`.
+    fn simple_of(src: &str) -> Simple {
+        let Node::Seq(v) = parse_program(src).unwrap() else {
+            panic!()
+        };
+        let [Node::Seq(v)] = v.as_slice() else {
+            panic!("{v:?}")
+        };
+        let [Node::Simple(s)] = v.as_slice() else {
+            panic!("{v:?}")
+        };
+        s.clone()
+    }
+
+    fn shape(src: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let s = simple_of(src);
+        (
+            s.words.iter().map(|w| w.raw.clone()).collect(),
+            s.assigns.iter().map(|a| a.name.clone()).collect(),
+            s.redirects.iter().map(show).collect(),
+        )
+    }
+
+    /// loom-guard#57: `{var}<op>` is one redirection, wherever it stands.
+    #[test]
+    fn named_fd_redirects_are_redirections() {
+        // Before the command word: the heredoc is still bash's to read.
+        let (w, a, r) = shape("{f}>out bash <<'EOF'\necho\nEOF\n");
+        assert_eq!(w, ["bash"]);
+        assert!(a.is_empty());
+        assert_eq!(r, ["{f}NoneWriteout", "None<<false\"echo\""]);
+        // An assignment after it is still a prefix.
+        let (w, a, r) = shape("{f}>/dev/null VAR=1 git checkout main");
+        assert_eq!(w, ["git", "checkout", "main"]);
+        assert_eq!(a, ["VAR"]);
+        assert_eq!(r, ["{f}NoneWrite/dev/null"]);
+        let (w, a, r) = shape("A=1 {f}>out X=2 cmd arg Y=3 {g}>log Z=4");
+        assert_eq!(w, ["cmd", "arg", "Y=3", "Z=4"]);
+        assert_eq!(a, ["A", "X"]);
+        assert_eq!(r, ["{f}NoneWriteout", "{g}NoneWritelog"]);
+        // Behind a launcher, and among the arguments.
+        let (w, _, r) = shape("timeout {f}>/dev/null 5 git checkout main");
+        assert_eq!(w, ["timeout", "5", "git", "checkout", "main"]);
+        assert_eq!(r, ["{f}NoneWrite/dev/null"]);
+        let (w, _, r) = shape("git checkout main {f}>out");
+        assert_eq!(w, ["git", "checkout", "main"]);
+        assert_eq!(r, ["{f}NoneWriteout"]);
+        let (w, _, r) = shape("{f}>out {g}>out2 cmd");
+        assert_eq!(w, ["cmd"]);
+        assert_eq!(r, ["{f}NoneWriteout", "{g}NoneWriteout2"]);
+        // Alone.
+        let (w, _, r) = shape("{f}>out");
+        assert!(w.is_empty());
+        assert_eq!(r, ["{f}NoneWriteout"]);
+        // An array element.
+        let (w, _, r) = shape("{arr[0]}>/dev/null git checkout main");
+        assert_eq!(w, ["git", "checkout", "main"]);
+        assert_eq!(r, ["{arr[0]}NoneWrite/dev/null"]);
+        let (w, _, r) = shape("printf '<%s>\\n' before {arr[$(printf 0)]}>/dev/null after");
+        assert_eq!(w, ["printf", "'<%s>\\n'", "before", "after"]);
+        assert_eq!(r, ["{arr[$(printf 0)]}NoneWrite/dev/null"]);
+        let s = simple_of("{arr[$(printf 0)]}>out cmd");
+        let [Redirect::NamedFd { var, .. }] = s.redirects.as_slice() else {
+            panic!("{:?}", s.redirects)
+        };
+        assert_eq!(var.name, "arr");
+        assert_eq!(var.subscript.as_ref().map(|s| s.raw.as_str()), Some("$(printf 0)"));
+        assert!(matches!(
+            var.subscript.as_ref().unwrap().parts.as_deref(),
+            Some([Part::CmdSub(cmd)]) if cmd == "printf 0"
+        ));
+        // A `\<newline>` between `{f}` and the operator is nothing.
+        for src in [
+            "{f}>\\\n/dev/null cmd",
+            "{f}\\\n>/dev/null cmd",
+            "{f}\\\n\\\n>/dev/null cmd",
+        ] {
+            let (w, _, r) = shape(src);
+            assert_eq!(w, ["cmd"], "{src:?}");
+            assert_eq!(r, ["{f}NoneWrite/dev/null"], "{src:?}");
+        }
+        // Every operator but `&>` takes a named fd.
+        for (src, want) in [
+            ("{f}<file cmd", "{f}NoneReadfile"),
+            ("{f}>>out cmd", "{f}NoneAppendout"),
+            ("{f}<>out cmd", "{f}NoneReadWriteout"),
+            ("{f}>|out cmd", "{f}NoneWriteout"),
+            ("{f}>&2 cmd", "{f}1>&2"),
+            ("{f}<<<word cmd", "{f}None<<<word"),
+            ("{f}<<'EOF' cmd\nbody\nEOF\n", "{f}None<<false\"body\""),
+            ("{f}> >(cat) cmd", "{f}procsub(true)"),
+            ("{f}< <(cat) cmd", "{f}procsub(false)"),
+            ("{f[0]}>>out cmd", "{f[0]}NoneAppendout"),
+            ("{_a1}>out cmd", "{_a1}NoneWriteout"),
+        ] {
+            let (w, _, r) = shape(src);
+            assert_eq!(w, ["cmd"], "{src:?}");
+            assert_eq!(r, [want], "{src:?}");
+        }
+    }
+
+    /// loom-guard#65: a dup names the descriptor it copies and the one it
+    /// copies onto, and a here-string may feed a descriptor other than stdin.
+    #[test]
+    fn fd_dups_carry_both_descriptors() {
+        for (src, want) in [
+            // Implicit stdin, explicit stdin, and another descriptor.
+            ("bash <&3", "0>&3"),
+            ("bash 0<&3", "0>&3"),
+            ("bash 4<&3", "4>&3"),
+            ("cmd >&2", "1>&2"),
+            ("cmd 1>&2", "1>&2"),
+            ("cmd 2>&1", "2>&1"),
+            ("exec 3>&1", "3>&1"),
+            // Closing, and a copy that closes its source.
+            ("bash <&-", "0>&-"),
+            ("exec 3<&-", "3>&-"),
+            ("cmd 2>&3-", "2>&3-"),
+            // A here-string on a descriptor.
+            ("cmd 3<<<'x'", "Some(3)<<<'x'"),
+        ] {
+            let (_, _, r) = shape(src);
+            assert_eq!(r, [want], "{src:?}");
+        }
+        // The same command's list keeps the document before the dup.
+        let (w, _, r) = shape("bash 3<<'EOF' <&3\ncat a\nEOF\n");
+        assert_eq!(w, ["bash"]);
+        assert_eq!(r, ["Some(3)<<false\"cat a\"", "0>&3"]);
+        let s = simple_of("bash 2>&3- <&1");
+        let [Redirect::FdDup {
+            to,
+            from,
+            close_from,
+        }, Redirect::FdDup {
+            to: to2,
+            from: from2,
+            close_from: close2,
+        }] = s.redirects.as_slice()
+        else {
+            panic!("{:?}", s.redirects)
+        };
+        assert_eq!((*to, *from, *close_from), (2, Some(3), true));
+        assert_eq!((*to2, *from2, *close2), (0, Some(1), false));
+        // A word the guard cannot follow is still a word dup, not a descriptor.
+        let (_, _, r) = shape("bash <&$f");
+        assert_eq!(r, ["NoneDup$f"]);
+        let (_, _, r) = shape("bash <&3x");
+        assert_eq!(r, ["NoneDup3x"]);
+    }
+
+    /// loom-guard#57: bash reads `{var}` as a named fd only when the braces
+    /// and the name are unquoted, the name is an identifier, the subscript is
+    /// complete, and the operator follows the braces directly.
+    #[test]
+    fn other_brace_words_stay_words() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            // Whitespace before the operator.
+            (
+                "{f} >/dev/null git checkout main",
+                &["{f}", "git", "checkout", "main"],
+                &["NoneWrite/dev/null"],
+            ),
+            ("{f} > out cmd", &["{f}", "cmd"], &["NoneWriteout"]),
+            ("{f}\t>/dev/null cmd", &["{f}", "cmd"], &["NoneWrite/dev/null"]),
+            ("{f}\\\n >/dev/null cmd", &["{f}", "cmd"], &["NoneWrite/dev/null"]),
+            // Not an identifier.
+            (
+                "{1}>/dev/null git checkout main",
+                &["{1}", "git", "checkout", "main"],
+                &["NoneWrite/dev/null"],
+            ),
+            ("{}>out cmd", &["{}", "cmd"], &["NoneWriteout"]),
+            ("{$f}>out cmd", &["{$f}", "cmd"], &["NoneWriteout"]),
+            ("{f-g}>out cmd", &["{f-g}", "cmd"], &["NoneWriteout"]),
+            // Quoted.
+            ("\"{f}\">/dev/null cmd", &["\"{f}\"", "cmd"], &["NoneWrite/dev/null"]),
+            ("{f\"\"}>/dev/null cmd", &["{f\"\"}", "cmd"], &["NoneWrite/dev/null"]),
+            ("{'f'}>out cmd", &["{'f'}", "cmd"], &["NoneWriteout"]),
+            // An empty or incomplete subscript, or a brace list.
+            ("{f[]}>out cmd", &["{f[]}", "cmd"], &["NoneWriteout"]),
+            ("{f[}]}>out cmd", &["{f[}]}", "cmd"], &["NoneWriteout"]),
+            ("{f[a]b]}>out cmd", &["{f[a]b]}", "cmd"], &["NoneWriteout"]),
+            (
+                "{a,b}>out git checkout main",
+                &["{a,b}", "git", "checkout", "main"],
+                &["NoneWriteout"],
+            ),
+            ("{a..b}>out cmd", &["{a..b}", "cmd"], &["NoneWriteout"]),
+            // `&>` is stdout and stderr; an explicit number is that fd.
+            (
+                "{f}&>/dev/null git checkout main",
+                &["{f}", "git", "checkout", "main"],
+                &["NoneWrite/dev/null"],
+            ),
+            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppend/dev/null"]),
+            ("{f}2>out cmd", &["{f}2", "cmd"], &["NoneWriteout"]),
+            ("{f} 2>out cmd", &["{f}", "cmd"], &["Some(2)Writeout"]),
+            // A word that is no `{var}` at all.
+            (
+                "x<y bash <<'EOF'\necho\nEOF\n",
+                &["x", "bash"],
+                &["NoneReady", "None<<false\"echo\""],
+            ),
+        ];
+        for (src, words, redirs) in cases {
+            let (w, _, r) = shape(src);
+            assert_eq!(w, *words, "{src:?}");
+            assert_eq!(r, *redirs, "{src:?}");
+        }
+        // Only a redirection may take it: otherwise `{f}` is a word.
+        let (w, _, r) = shape("echo {f}>out");
+        assert_eq!(w, ["echo"]);
+        assert_eq!(r, ["{f}NoneWriteout"]);
+        let (w, _, r) = shape("echo {f}");
+        assert_eq!(w, ["echo", "{f}"]);
+        assert!(r.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod named_fd_tests {
+    use super::*;
+
+    /// A redirection's shape: a named fd as `{var}` around its redirection.
+    fn redir(r: &Redirect) -> String {
+        match r {
+            Redirect::NamedFd { var, inner } => {
+                let sub = var
+                    .subscript
+                    .as_ref()
+                    .map_or(String::new(), |s| format!("[{}]", s.raw));
+                format!("{{{}{sub}}}{}", var.name, redir(inner))
+            }
+            Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
+            Redirect::FdDup { to, .. } => format!("dup({to})"),
+            Redirect::HereDoc {
+                fd, expand, body, ..
+            } => format!("{fd:?}<<{expand:?}:{:?}", body.trim_end()),
+            Redirect::HereString { word, .. } => format!("<<<{}", word.raw),
+            Redirect::ProcSub { output, .. } => format!("procsub({output})"),
+        }
+    }
+
+    /// A node's shape: a subshell as `( … )`, a group with its redirections
+    /// as `{ …; }`.
+    fn render(n: &Node) -> String {
+        match n {
+            Node::Simple(s) => {
+                let mut out = s
+                    .words
+                    .iter()
+                    .map(|w| w.raw.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for r in &s.redirects {
+                    out.push(' ');
+                    out.push_str(&redir(r));
+                }
+                out
+            }
+            Node::Seq(v) => v.iter().map(render).collect::<Vec<_>>().join("; "),
+            Node::Child(c) => format!("({})", render(c)),
+            Node::Redirected(body, rs) => {
+                let rs: Vec<String> = rs.iter().map(redir).collect();
+                format!("{{ {}; }} {}", render(body), rs.join(" "))
+            }
+            Node::Function(name, body) => format!("{name}() {}", render(body)),
+            Node::For { var, body, .. } => format!("for {var} {}", render(body)),
+            Node::Cond { arms, .. } => format!(
+                "cond({})",
+                arms.iter()
+                    .map(|(arm, ..)| render(arm))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Node::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let mut arms = render(then);
+                if let Some(otherwise) = otherwise {
+                    arms.push_str("; ");
+                    arms.push_str(&render(otherwise));
+                }
+                format!("{}; cond({arms})", render(condition))
+            }
+            Node::Loop {
+                condition, body, ..
+            } => {
+                format!("{}; cond({})", render(condition), render(body))
+            }
+            Node::Opaque { construct, .. } => construct.to_string(),
+            other => format!("{other:?}").chars().take(30).collect::<String>(),
+        }
+    }
+
+    fn shape(src: &str) -> String {
+        render(&parse_program(src).unwrap_or_else(|e| panic!("{src:?}: {e}")))
+    }
+
+    /// The commands of `src`, which holds one complete command.
+    fn commands(src: &str) -> Vec<Node> {
+        let Node::Seq(v) = parse_program(src).unwrap_or_else(|e| panic!("{src:?}: {e}")) else {
+            panic!()
+        };
+        let [Node::Seq(v)] = v.as_slice() else {
+            panic!("{v:?}")
+        };
+        v.clone()
+    }
+
+    fn named(n: &Node) -> &Redirect {
+        let Node::Redirected(_, rs) = n else {
+            panic!("{n:?}")
+        };
+        let [r] = rs.as_slice() else { panic!("{rs:?}") };
+        r
+    }
+
+    /// loom-guard#59: brush-parser takes only a number before a redirection
+    /// operator, so a `{var}>out` word after a compound command was a syntax
+    /// error. The line is now parsed again with the word blanked, and the
+    /// redirection gets the variable back.
+    #[test]
+    fn a_named_fd_word_after_a_compound_command_is_part_of_its_redirection() {
+        for (src, want) in [
+            ("{ :; } {f}>/dev/null; echo hi", "{ :; } {f}NoneWrite/dev/null; echo hi"),
+            (
+                "while false; do :; done {fd}</dev/null; echo hi",
+                "{ false; cond(:); } {fd}NoneRead/dev/null; echo hi",
+            ),
+            ("until true; do :; done {fd}<file", "{ true; cond(:); } {fd}NoneReadfile"),
+            ("for i in 1; do :; done {fd}>>out", "{ for i :; } {fd}NoneAppendout"),
+            (
+                "if false; then :; elif true; then :; else :; fi {fd}>|out",
+                "{ false; cond(:; true; cond(:; :)); } {fd}NoneWriteout",
+            ),
+            (
+                "case $x in x) : ;; y) : ;; esac {fd}<>out",
+                "{ case-value; cond(:; :); } {fd}NoneReadWriteout",
+            ),
+            ("( :; ){f}>out", "({ :; } {f}NoneWriteout)"),
+            ("( :; ) {f}>out", "({ :; } {f}NoneWriteout)"),
+            ("function g { :; } {fd}>out", "g() { :; } {fd}NoneWriteout"),
+            ("f() { :; } {f}<<'EOF'\nbody\nEOF\n", "f() { :; } {f}None<<false:\"body\""),
+            ("{ :; } {f}\\\n>/dev/null", "{ :; } {f}NoneWrite/dev/null"),
+            ("{ :; } {f}>\\\n/dev/null", "{ :; } {f}NoneWrite/dev/null"),
+            ("{ :; } {f}>\t/dev/null", "{ :; } {f}NoneWrite/dev/null"),
+            ("{ :; } {f}>&2", "{ :; } {f}dup(1)"),
+            ("{ :; } {f}<<<word", "{ :; } {f}<<<word"),
+            ("{ :; } {f}> >(cat)", "{ :; } {f}procsub(true)"),
+            ("{ :; } {f}< <(cat)", "{ :; } {f}procsub(false)"),
+            (
+                "{ :; } {a}>/dev/null {b}</dev/null; echo hi",
+                "{ :; } {a}NoneWrite/dev/null {b}NoneRead/dev/null; echo hi",
+            ),
+            ("(( 1 )) {f}>out", "{ arithmetic; } {f}NoneWriteout"),
+        ] {
+            assert_eq!(shape(src), want, "{src:?}");
+        }
+        let v = commands("{ :; } {f}>out");
+        let Redirect::NamedFd { var, inner } = named(&v[0]) else {
+            panic!()
+        };
+        assert_eq!(var.name, "f");
+        assert!(var.subscript.is_none());
+        assert!(matches!(
+            inner.as_ref(),
+            Redirect::File {
+                fd: None,
+                op: RedirectOp::Write,
+                target
+            } if target.raw == "out"
+        ));
+        // A subshell does the redirection in its own shell.
+        let v = commands("( :; ) {f}>out");
+        let Node::Child(c) = &v[0] else {
+            panic!("{v:?}")
+        };
+        assert!(matches!(named(c), Redirect::NamedFd { var, .. } if var.name == "f"));
+        // `{arr[sub]}`: the subscript is a word of its own, with its
+        // substitution.
+        let v = commands("{ :; } {arr[$(printf 0)]}>out");
+        let Redirect::NamedFd { var, .. } = named(&v[0]) else {
+            panic!()
+        };
+        assert_eq!(var.name, "arr");
+        assert_eq!(var.subscript.as_ref().map(|s| s.raw.as_str()), Some("$(printf 0)"));
+        assert!(matches!(
+            var.subscript.as_ref().unwrap().parts.as_deref(),
+            Some([Part::CmdSub(cmd)]) if cmd == "printf 0"
+        ));
+    }
+
+    /// loom-guard#59: on a line parsed again, a `{var}` word of a simple
+    /// command is the redirection bash reads too.
+    #[test]
+    fn a_named_fd_word_of_a_simple_command_on_such_a_line_is_a_redirection() {
+        for (src, want) in [
+            (
+                "{ :; } {g}>out; cmd {f}>err",
+                "{ :; } {g}NoneWriteout; cmd {f}NoneWriteerr",
+            ),
+            (
+                "{ :; } {g}>out; {f}>err cmd",
+                "{ :; } {g}NoneWriteout; cmd {f}NoneWriteerr",
+            ),
+            (
+                "{ :; } {g}>out; bash {f}<<'EOF'\necho hi\nEOF\n",
+                "{ :; } {g}NoneWriteout; bash {f}None<<false:\"echo hi\"",
+            ),
+            // Only a redirection's own word: inside a document, a string,
+            // or apart from its operator, `{g}` is text.
+            (
+                "{ :; } {f}>out; cat <<'EOF'\n{g}>y\nEOF\necho '{h}>z' \"{i}>w\" {j}>v",
+                "{ :; } {f}NoneWriteout; cat None<<false:\"{g}>y\"; echo '{h}>z' \"{i}>w\" {j}NoneWritev",
+            ),
+        ] {
+            assert_eq!(shape(src), want, "{src:?}");
+        }
+        // The same reading as on a line that parses at once (#57).
+        assert_eq!(shape("cmd {f}>err"), "cmd {f}NoneWriteerr");
+    }
+
+    /// loom-guard#59: bash rejects these lines itself (checked on bash
+    /// 5.2.21), so the first parse error stands. So do lines that fail for
+    /// another reason.
+    #[test]
+    fn brace_words_bash_rejects_keep_the_parse_error() {
+        for src in [
+            "{ :; } {f}> {g}>out",
+            "{ :; } {f}<<{g}>x\nbody\n{g}>x\n",
+            "{ :; } {f}>out; if; then",
+            "{ :; } {f} >out",
+            "{ :; } {f}\n>/dev/null",
+            "{ :; } {f}&>/dev/null",
+            "{ :; } \"{f}\">out",
+            "{ :; } {f}>(cat)",
+            "{fd}</dev/null while true; do :; done",
+            "{ :; } {f}>out; cat <<'EOF'\n{g}>y",
+        ] {
+            assert!(parse_program(src).is_err(), "{src:?}");
+        }
+        // More of them than the retry reads: the first parse error stands.
+        let many: String = (0..=MAX_NAMED_FDS)
+            .map(|i| format!("{{v{i}}}>/dev/null "))
+            .collect();
+        assert!(parse_program(&format!("{{ :; }} {many}")).is_err());
+        // A simple command parses at once, so it needs no retry.
+        let v = commands(&format!("{many}cmd"));
+        let [Node::Simple(s)] = v.as_slice() else {
+            panic!("{v:?}")
+        };
+        assert_eq!(s.words.len(), 1);
+        assert_eq!(s.redirects.len(), MAX_NAMED_FDS + 1);
+        // One fewer is read.
+        let fewer = many.replace("{v0}>/dev/null ", "");
+        let want: String = (1..=MAX_NAMED_FDS)
+            .map(|i| format!("{{v{i}}}NoneWrite/dev/null "))
+            .collect();
+        assert_eq!(shape(&format!("{{ :; }} {fewer}")), format!("{{ :; }} {}", want.trim_end()));
+    }
+
+    /// A redirected subshell does its redirections in its own shell.
+    #[test]
+    fn a_redirected_subshell_is_a_subshell_of_the_redirected_body() {
+        assert_eq!(shape("( echo ) >out"), "({ echo; } NoneWriteout)");
+        assert_eq!(shape("( echo ) 2>&1 </dev/null"), "({ echo; } dup(2) NoneRead/dev/null)");
+        assert_eq!(shape("{ echo; } >out"), "{ echo; } NoneWriteout");
+        assert_eq!(shape("coproc c { echo; } >out"), "({ echo; } NoneWriteout)");
     }
 }

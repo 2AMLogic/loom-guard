@@ -9,6 +9,113 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
+  is a pipeline stage is fed what was piped in
+  ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and
+  so does every command inside it: `echo '…' | if true; then bash; fi` runs
+  what was piped in, as `echo '…' | { true; bash; }` does. The walk handed
+  such a stage its feed, but an `&&`/`||` chain, an `if`/`case` arm or loop
+  body and a `for` loop did not pass it on: the shell read nothing, and the
+  verdict was a confident allow with the body unjudged, the catastrophic
+  tier included; a feed the guard cannot read was not even recorded as
+  `shell-stdin`. The feed now reaches every command in the stage, as it
+  already did through a brace group, a subshell and a background job, and a
+  here-document on such a compound command (`if …; fi <<'EOF'`) feeds its
+  body the same way. A redirection naming stdin inside the branch replaces
+  the pipe for the command and its nested execution. Later commands in the
+  branch still see the enclosing stdin. No rule id, mode or tier change.
+  20 corpus rows.
+- A download piped into a shell through a compound pipeline stage
+  (`curl … | { bash; }`, `curl … | ( bash )`, `curl … | if true; then bash;
+  fi`) no longer escapes the pipe-to-shell rule
+  ([#76](https://github.com/2AMLogic/loom-guard/issues/76)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and so
+  does every command inside it. The walk gave such a stage its feed but not the
+  name of the stage before it: `piped_from` was set on a simple stage only, so
+  the group form recorded `shell-stdin` without the rule the direct form
+  carries (`would=deny`), and the `if` form recorded nothing at all. The name
+  now travels with the feed through a group, a subshell, a background job, a
+  chain, an `if`, a `case` arm, a loop and the stage's own redirects. A later
+  stage of a pipeline inside the group, an output process substitution and a
+  command after the pipeline (`a | b && c` is a list) keep the producer they
+  read. No rule id, mode or tier change; the rule stays in log mode.
+  27 corpus rows.
+- A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
+  leaves its body unjudged
+  ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
+  an fd for `{f}<<'EOF'` and stores its number in `f`; a later `<&$f` (or
+  `0<&$f`) in the same command dupes it onto stdin, so bash reads the body.
+  The walk kept that body off stdin, as it must without the dup, and never
+  reconnected the two: the verdict was a confident allow with the payload
+  unjudged. The redirects of a command are now matched on their own list: a
+  `<<` here-document or `<<<` here-string on `{var}` (or `{var[0]}`, which
+  `$var` reads), followed by a `<&$var` onto fd 0, feeds its text to the
+  command. Duplicating into a second named fd preserves the input for a
+  later dup onto stdin. A dup that comes first, names an unrelated variable
+  or never reaches stdin leaves the body unread. The same holds when a later
+  redirect replaces the input, the variable is readonly, or the dup reads a
+  different array element from the one assigned. A later redirect of fd 0
+  (`<&$g` from an empty file, `0<>file`, `<&3`, `<&-`, `< <(cmd)`) drops the
+  body even when what it reads is unknown; a redirect of another fd keeps it.
+  A numeric dup of fd 0 onto itself, or an output redirect whose target is a
+  process substitution, keeps the input; a `{var[n]}` whose subscript might be
+  0 drops the old text. Later redirect operands see the descriptor assignment,
+  so a here-string cannot run the variable's former value as a command.
+  Ordinary command arguments still expand before the redirects. 35 corpus rows.
+- A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
+  or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
+  longer leaves its body unjudged
+  ([#65](https://github.com/2AMLogic/loom-guard/issues/65)). Bash copies fd
+  3 onto stdin with `<&3` (also `0<&3`), so the shell reads the document; a
+  bare `exec 3<<'EOF'` keeps the fd open for the rest of the shell. The
+  parser kept neither descriptor of a `<&N` (nor the fd of a `<<<`), and the
+  walk skipped the dup and every document on an fd other than 0: the verdict
+  was a confident allow with the body unjudged, and `bash <&3` recorded not
+  even `shell-stdin` where `bash </file` does. A dup is now resolved in
+  redirect order: it copies what an earlier redirect of the same command, or
+  a bare `exec` in this shell, bound its source to (the text of a `<<` or
+  `<<<`), else stdin is unknown and `shell-stdin` is recorded. A later
+  redirect on the same fd or on stdin, a dup that comes first, a descriptor
+  moved away (`<&3-`), and a binding made in a child shell, behind `builtin
+  exec`, or in a branch that may not have run all leave stdin unread.
+  17 corpus rows.
+- A `{var}>file` redirection after a compound command no longer makes the
+  whole line a syntax error
+  ([#59](https://github.com/2AMLogic/loom-guard/issues/59)). `brush-parser`
+  0.5.0 takes only a number before a redirection operator, so `{ :; }
+  {fd}>out`, the common `while read -r line; do …; done {fd}<file`, and
+  every other compound command followed by `{var}>…` failed to parse
+  (`parse=failed`), and nothing on the line was judged, the catastrophic
+  tier included. Bash reads `{var}` as a redirection's prefix wherever a
+  redirection may stand. After a parse error the guard now parses the line
+  once more with every such word blanked (same length, so every offset
+  holds) and gives each redirection its variable back: its target is still
+  a write, it is never stdin, and bash overwrites the variable with the fd
+  number before the compound command runs, in the shell that runs it (a
+  subshell's named fd does not reach past it). A line bash rejects itself
+  (`{f}> {g}>out`, where `{g}>` is a redirection and not a filename) keeps
+  the parse error. 39 corpus rows.
+- A `{var}>file` redirection (bash's named file descriptor) no longer shifts
+  the command or feeds a shell's stdin
+  ([#57](https://github.com/2AMLogic/loom-guard/issues/57)). Bash 4.1+
+  allocates an fd (10 or above) for `{f}>out`, `{f}<file`, `{f}<<'EOF'` and
+  the like when the operator follows the braces directly, and stores its
+  number in `f`. `brush-parser` 0.5.0 lexes no such prefix, so `{f}` came
+  out as a word: `{f}>out bash <<'EOF'` ran a command named `{f}` with
+  `bash` for an argument and the body was never judged, `timeout {f}>out 5
+  git …` peeled `timeout` down to `5`, and `{f}<<'EOF' bash` fed the
+  heredoc to bash as stdin. The parser now reads a `{name}` or
+  `{name[subscript]}` word (braces unquoted) that abuts a redirection
+  carrying no fd number as that redirection, wherever it stands: its target
+  is still a write target, the substitutions in its subscript still run, and
+  it is never stdin. Bash overwrites the variable once the command's words
+  are expanded, and the walk forgets its old value then. To make up for the
+  leftover words, `writer_operands` had been dropping every `{alnum}`
+  operand, which hid literal files such as `touch {foo}` (and `{1}`, which
+  is never a named fd); that filter is gone. After a leading named fd,
+  assignment-shaped words remain operands once the command name appears.
+  42 corpus rows.
 - A non-ASCII `\u`/`\U` escape in an ANSI-C (`$'…'`) here-document delimiter no
   longer hides commands in a non-UTF-8 locale or silently picks a single
   terminator ([#34](https://github.com/2AMLogic/loom-guard/issues/34)). Bash

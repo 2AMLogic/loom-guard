@@ -10,6 +10,16 @@ _None yet._
 
 ## Entries
 
+### 2026-12-16
+
+- **PR #70**: fix: judge a here-document on a numbered fd copied onto stdin
+- **PR #68**: fix: parse a {var} redirection after a compound command
+- **Issue #72** (closed): A here-string on a non-zero fd (`bash 3<<<'…'`) is judged as stdin: a confident deny on a body bash never reads
+- **Issue #65** (closed): A here-document on a numbered fd duped onto stdin (bash 3<<'EOF' <&3) leaves the body unjudged
+- **Issue #59** (closed): A {var} redirect after a compound command is a parse error, so nothing on that line is judged
+- **PR #61**: fix: read {var}>file as a named-fd redirection, not a word
+- **Issue #57** (closed): Handle bash {varname} named-fd redirections in parser, walker, and writer_operands
+
 ### 2026-12-15
 
 - **PR #56**: fix: name every file a script-less sed -i '' edit rewrites
