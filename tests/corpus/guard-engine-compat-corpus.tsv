@@ -4435,6 +4435,31 @@ allow	write-confinement	cp /tmp/a /tmp/{foo}		main-checkout			loom-guard#57	cont
 deny	catastrophic	{f}>/dev/null d{{}}d count=0 conv=nocreat,notrunc of=/dev/mapper/loom-test		worktree			loom-guard#57	the output operand reaches the disk-device rule
 deny	write-confinement	{f}>/dev/null touch a=b		main-checkout			loom-guard#57	an assignment-shaped filename is a write operand	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 #
+# --- loom-guard#65: a here-document on a numbered fd, copied onto stdin (source = loom-guard#65) ---
+# `3<<'EOF' bash <&3` (also `0<&3`) copies the fd the document feeds onto stdin, so bash
+# reads the body; `exec 3<<'EOF'` binds the fd for the rest of the shell, and a later
+# `bash <&3` reads it. The parser kept neither number of a `<&N` (nor the fd of a `<<<`),
+# and the walker skipped the dup and every document on an fd other than 0: the verdict was
+# a confident allow with the body unjudged, and `bash <&3` did not even record
+# `shell-stdin`. A dup is now resolved in redirect order: what an earlier redirect of the
+# same command, or a bare `exec`, bound its source to; else stdin is unknown.
+deny	heredoc	3<<'EOF' bash <&3{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	the heredoc fd is copied onto stdin: bash reads the body	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	3<<'EOF' bash 0<&3{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	same with fd 0 named	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	bash 3<<'EOF' <&3{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	the document after the command word, the dup after it	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	bash 3<<EOF <&3{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	an unquoted delimiter: the body still runs	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	bash 3<<<'cp /tmp/a {{REPO}}/b' <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	a here-string on the fd, the same way	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	exec 3<<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF{{NL}}bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	a bare `exec` binds the fd for the rest of the shell	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	heredoc	exec 3<<<'cp /tmp/a {{REPO}}/b'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	a here-string bound by `exec`	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+allow	heredoc	bash 3<<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: no dup, so the body feeds fd 3 and nothing of it runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	bash 3<<'EOF' 4<&3{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: copied onto fd 4, not stdin	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	bash <&3 3<<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: the dup comes first, before the fd is bound; the body stays unread	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	bash 3<<'EOF' <&3 </dev/null{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: a later stdin redirect wins	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	bash 3<<'EOF' 3</dev/null <&3{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: the fd is reopened from a file before the dup	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	3<<'EOF'{{NL}}cp /tmp/a {{REPO}}/b{{NL}}EOF{{NL}}bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: without `exec` the fd closes with the command that opened it	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	builtin exec 3<<<'cp /tmp/a {{REPO}}/b'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	control: `builtin exec` leaves the shell's descriptors as they were	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	heredoc	exec 3<<<'cp /tmp/a {{REPO}}/b'; builtin exec 3<<<'echo hi'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#65	`builtin exec` does not rebind: the fd still holds the first body	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	catastrophic	3<<'EOF' bash <&3{{NL}}r{{}}m -rf $HOME{{NL}}EOF		worktree			loom-guard#65	a catastrophic command in the body fires at the tier mode
+deny	catastrophic	exec 3<<'EOF'{{NL}}r{{}}m -rf $HOME{{NL}}EOF{{NL}}bash <&3		worktree			loom-guard#65	the same, through a bare `exec`
 # --- loom-guard#59: a `{var}` redirection after a compound command (source = loom-guard#59) ---
 # brush-parser takes only a number before a redirection operator, so the `{var}` word after `}`,
 # `done`, `fi`, `esac`, `)` or a function body was a syntax error and nothing on the line was judged,
@@ -4487,7 +4512,8 @@ deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b	
 # set on fd 0 and nothing else, so any redirection that was not on stdin threw the pipe away:
 # `cat <<'EOF' | { bash; } >/dev/null` ran the body in bash and the guard judged nothing, with
 # parse=understood. A redirection list only overrides the fd it names: one that does not name
-# fd 0 leaves the pipe as the body's stdin, and one that does still replaces it.
+# fd 0 leaves the pipe as the body's stdin, and one that does still replaces it. A `<&0` copies
+# the pipe onto stdin itself, so the stage keeps reading the pipe's text.
 deny	catastrophic	cat <<'EOF' | { bash; }{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a group fed by a pipe	
 deny	catastrophic	cat <<'EOF' | ( bash ){{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a subshell fed by a pipe	
 deny	catastrophic	cat <<'EOF' | bash{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a plain shell fed by a pipe	
@@ -4500,6 +4526,8 @@ deny	catastrophic	echo 'r{{}}m -rf {{}}/' | ( bash ) >/dev/null		worktree			loom
 deny	catastrophic	cat <<'EOF' | { bash; } {f}</dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a named fd is not stdin: the pipe still feeds the group	
 deny	catastrophic	cat <<'EOF' | ( bash ) 3>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	fd 3 is not stdin: the pipe still feeds the subshell	
 deny	catastrophic	cat <<'EOF' | { bash; } 2>&1{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup of stderr leaves the pipe on stdin	
+deny	catastrophic	cat <<'EOF' | { bash; } 0<&0{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup of stdin onto itself (`0<&0`) copies the pipe: the group still reads it	
+deny	catastrophic	cat <<'EOF' | ( bash ) <&0{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
 deny	catastrophic	cat <<'EOF' | { true; bash; } >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	two commands in the redirected group	
 deny	catastrophic	cat <<'EOF' | { bash; } >/dev/null &{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the redirected group runs in the background	
 deny	catastrophic	cat <<'EOF' > >({ bash; } 2>/dev/null){{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a redirected group reading an output process substitution	
@@ -4509,6 +4537,8 @@ allow	catastrophic	cat <<'EOF' | { bash; } >/dev/null </dev/null{{NL}}r{{}}m -rf
 allow	catastrophic	cat <<'EOF' | ( bash ) 2>/dev/null </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
 allow	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } >/dev/null <<'IN'{{NL}}echo inert{{NL}}IN		worktree			loom-guard#69	a here-document on the group is its stdin, not the pipe	
 allow	catastrophic	echo 'r{{}}m -rf {{}}/' | ( bash ) >/dev/null <<< 'echo inert'		worktree			loom-guard#69	same with a here-string on a subshell	
+allow	catastrophic	cat <<'EOF' | { bash; } 3<<<'echo inert' <&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup that names fd 0 replaces the pipe with what fd 3 holds	
+allow	catastrophic	cat <<'EOF' | ( bash ) 3<<'IN' <&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF{{NL}}echo inert{{NL}}IN		worktree			loom-guard#69	same with a document on fd 3, for a subshell	
 deny	write-confinement	cat <<'EOF' | bash{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	control: a write inside a body piped into a shell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	cat <<'EOF' | { bash; } >/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	another rule sees the body through a redirected group	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	cat <<'EOF' | ( bash ) 2>/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	same with a subshell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
