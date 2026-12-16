@@ -1189,6 +1189,16 @@ impl Walker<'_> {
             let mut moved_from = None;
             if let Some((from, close_from)) = dup {
                 if let Some(from) = from {
+                    if var.is_none() && to == 0 && from == 0 {
+                        // `0<&0-`, or a copy whose source expands to 0: Bash
+                        // makes no change to fd 0 (the move closes nothing),
+                        // so it is not a binding to restore. Keep any binding
+                        // an earlier redirect in the list set.
+                        if !r.fds.contains_key(&0) {
+                            r.inherited = Some(r.held(0, sc, stdin));
+                        }
+                        continue;
+                    }
                     input = r.held(from, sc, stdin);
                     if close_from && (var.is_some() || from != to) {
                         moved_from = Some(from);
@@ -3461,6 +3471,31 @@ mod tests {
                 let after = w.invocations.last().unwrap();
                 assert_eq!(after.name(), Some("read"), "{src}");
                 assert_eq!(after.stdin, Some(Stdin::Text(expected.into())), "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_that_moves_fd_0_onto_itself_does_not_restore_stdin_after_an_inner_exec() {
+        // Bash 5.2: the self-redirection changes nothing, so the `exec`
+        // inside the group replaces stdin for the reader that follows it.
+        for redirect in ["0<&0-", "0<&$z", "<&0-", "0<&0"] {
+            for group in ["{ exec <<<after; }", "( exec <<<after )"] {
+                let src = format!("z=0; echo before | {{ {group} {redirect}; cat; }}");
+                let w = run(&src, "/s");
+                let cat = w
+                    .invocations
+                    .iter()
+                    .rev()
+                    .find(|i| i.name() == Some("cat"))
+                    .unwrap();
+                // A subshell's exec never reaches the parent; a group's does.
+                let expected = if group.starts_with('(') {
+                    "before\n"
+                } else {
+                    "after"
+                };
+                assert_eq!(cat.stdin, Some(Stdin::Text(expected.into())), "{src}");
             }
         }
     }

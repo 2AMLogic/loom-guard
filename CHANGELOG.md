@@ -76,7 +76,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   (including `<> f`), closing it, or replacing it with a document, a
   descriptor copy, or a process substitution changes what the body reads.
   A saved copy of the pipe can be restored by a later redirection. The same
-  handling applies inside output process substitutions. 34 corpus rows.
+  handling applies inside output process substitutions. A group that copies or
+  moves fd 0 onto itself (`0<&0-`, or `0<&$z` with `z=0`) changes nothing in
+  Bash, so an `exec` inside it still replaces stdin for the reader that
+  follows; the walk no longer restores the stale pipe. 36 corpus rows.
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged
