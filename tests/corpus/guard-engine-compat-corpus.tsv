@@ -4634,3 +4634,39 @@ deny	write-confinement	echo 'echo marker > {{REPO}}/marker.txt' | { while true; 
 deny	write-confinement	echo 'echo marker > {{REPO}}/marker.txt' | { until false; do break; exec <<<'printf x'; done; bash; }		worktree			loom-guard#73	an until loop that breaks first leaves the pipe	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	echo 'echo marker > {{REPO}}/marker.txt' | { case x in x) exec <<<'printf x' ;;& x) bash ;; esac; }		worktree			loom-guard#73	a ;;& arm sees the pipe when the redirect is skipped	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	echo 'printf x' | { case x in x) exec <<<'echo case-marker > {{REPO}}/case-marker.txt' ;& x) bash ;; esac; }		worktree			loom-guard#73	a ;& arm hands its replacement to the next arm	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+# --- loom-guard#85: a shell in an ssh remote program reads the stdin of its command (source = loom-guard#85) ---
+# ssh hands its stdin to the remote command: `cmd | ssh h 'bash'` and `ssh h bash <<< '…'` run what was piped in or
+# redirected, as `cmd | bash` does (ssh(1): a command is "executed on the remote host instead of a login shell";
+# `-n`, and `-f` which implies it, read /dev/null instead). The walk walked the remote program on a scope that
+# tracked no descriptor, so a shell in it read nothing: what the command fed it went unjudged with
+# `parse=understood`. The input now reaches every command in the remote program, a redirect on stdin or a pipe
+# inside it still replaces it, `ssh h <<'EOF'` with no remote command stays a program read from stdin, and `-n`
+# reads nothing either way. Catastrophic commands stay encoded; only worktree-write-confinement is at deny in
+# the rows that name it.
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | ssh h 'bash'		worktree			loom-guard#85	a pipe into a shell in the remote program
+deny	catastrophic	ssh h 'bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	a here-string on the ssh command
+deny	catastrophic	ssh h bash <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	the remote command as bare words
+deny	catastrophic	ssh h 'bash' <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#85	a here-document on the ssh command
+deny	catastrophic	exec <<<'r{{}}m -rf {{}}/'; ssh h 'bash'		worktree			loom-guard#85	the shell's own fd 0, bound by a bare exec, with no redirect on the ssh
+deny	catastrophic	ssh -i key -p 2222 user@h 'bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	options before the host
+deny	catastrophic	sudo ssh h 'bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	behind a launcher
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | ssh h 'if true; then bash; fi'		worktree			loom-guard#85	a consumer inside an `if` in the remote program
+deny	catastrophic	ssh h 'true && bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	inside an `&&` chain in the remote program
+deny	catastrophic	ssh h 'for i in 1; do bash; done' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	inside a loop in the remote program
+allow	catastrophic	ssh -n h 'bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	control: `-n` reads /dev/null, so the remote shell reads nothing
+allow	catastrophic	ssh -nf h 'bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	control: `-n` inside a cluster
+allow	catastrophic	ssh -f h 'bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	control: `-f` implies `-n`
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | ssh -n h 'bash'		worktree			loom-guard#85	control: a pipe into `ssh -n` is not forwarded
+allow	catastrophic	ssh -n h <<'EOF'{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#85	control: with no remote command either, `-n` reads nothing
+allow	catastrophic	ssh h 'bash </dev/null' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	control: a redirect on stdin in the remote program replaces the feed
+allow	catastrophic	ssh h 'bash <<< "echo safe"' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	control: a here-string inside the remote program replaces the feed
+allow	catastrophic	ssh h 'echo safe | bash' <<<'r{{}}m -rf {{}}/'		worktree			loom-guard#85	control: a pipe inside the remote program replaces the feed
+allow	core	cat /etc/hostname | ssh h 'bash'		worktree			loom-guard#85	a feed the guard cannot read: recorded as the shell's unknown stdin
+allow	core	ssh h <<'EOF'{{NL}}echo marker{{NL}}EOF		worktree			loom-guard#85	control: no remote command: the program is what ssh forwards, read from stdin
+deny	write-confinement	echo 'cp /tmp/a {{REPO}}/pipe-marker.txt' | ssh h 'bash'		worktree			loom-guard#85	a log-mode rule enforced fires in the remote program as on a plain pipe into a shell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	ssh h 'if false; then exec <<< "cp /tmp/a {{REPO}}/branch-marker.txt"; fi; bash' <<<'cp /tmp/a {{REPO}}/outer-marker.txt'		worktree			loom-guard#85	an untaken branch leaves the command's feed on the remote fd 0	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	ssh h 'if true; then exec <<< "echo safe"; fi; bash' <<<'cp /tmp/a {{REPO}}/outer-marker.txt'		worktree			loom-guard#85	control: a taken branch's replacement is what the remote shell reads	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	ssh h 'if condition; then exec <<< "cp /tmp/a {{REPO}}/branch-marker.txt"; fi; bash' <<<'cp /tmp/a {{REPO}}/outer-marker.txt'		worktree			loom-guard#85	a remote shell after an uncertain branch is judged on both possible inputs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	ssh h "exec <<<'cp /tmp/a {{REPO}}/inner-marker.txt'; cat" <<< 'echo safe'; bash		worktree			loom-guard#85	control: a bare exec in the remote program does not reach the next local reader	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	exec <<<'cp /tmp/a {{REPO}}/own-marker.txt'; ssh h "exec <<<'cp /tmp/a {{REPO}}/inner-marker.txt'; cat" <<< 'echo safe'; bash		worktree			loom-guard#85	the local fd 0 is back after the command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	ssh -n h 'bash' <<<'cp /tmp/a {{REPO}}/feed-marker.txt'		worktree			loom-guard#85	control: `-n` forwards nothing	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
