@@ -9,6 +9,38 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
+  or of a script the command wrote is walked with the stdin of that command
+  ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
+  program with the command's own stdin, a pipe or a redirect on it, as
+  `echo '…' | bash` runs what was piped in. The walk installed that input for
+  the program only when the caller already tracked fd 0. With none tracked, a
+  shell in the program read nothing, and the verdict was a confident allow
+  with the program unjudged, the catastrophic tier included; a bare `exec` on
+  stdin inside an `eval` that had its own input also rebound the caller's fd
+  0 for the rest of the command, so a later shell was judged on input it does
+  not read. The input now reaches every command in the program, including
+  through an `if`, a `case` arm, a loop or a chain; a redirect on stdin or a
+  pipe inside the program still replaces it; and the caller's fd 0 is back
+  after the command, tracked or not. A shell reading its program from stdin
+  (`bash <<'EOF'`) still keeps fd 0 off its own commands. No rule id, mode or
+  tier change. 28 corpus rows.
+- A shell in the remote program of `ssh host '…'` is walked with the stdin
+  of that command
+  ([#85](https://github.com/2AMLogic/loom-guard/issues/85)). ssh hands its
+  stdin to the remote command, so `cmd | ssh host 'bash'` and
+  `ssh host bash <<<'…'` run what was piped in or redirected, as `cmd | bash`
+  does. The walk ran the remote program on a scope that tracked no
+  descriptor: the shell read nothing, and what the command fed it went
+  unjudged, the catastrophic tier included, with the verdict saying
+  `parse=understood`. The input now reaches every command in the remote
+  program, including through an `if`, a `case` arm, a loop or a chain; a
+  redirect on stdin or a pipe inside the program still replaces it. `-n`,
+  and `-f` which implies it, read `/dev/null` instead, so nothing is
+  forwarded: neither to a remote command, nor to the login shell of
+  `ssh -n host <<'EOF'`, whose document the walk read as a program before.
+  `ssh host <<'EOF'` without `-n` stays a program read from stdin. No rule
+  id, mode or tier change. 27 corpus rows.
 - A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
   is a pipeline stage is fed what was piped in
   ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
@@ -41,6 +73,19 @@ its GitHub Release notes, so a tag cannot be released without one.
   command after the pipeline (`a | b && c` is a list) keep the producer they
   read. No rule id, mode or tier change; the rule stays in log mode.
   27 corpus rows.
+- A download piped into a shell through a shell function (`f() { bash; };
+  curl … | f`, `f() { bash; }; curl … | { f; }`) no longer escapes the
+  pipe-to-shell rule
+  ([#81](https://github.com/2AMLogic/loom-guard/issues/81)). Bash runs a
+  function called as a pipeline stage in the caller's shell, with the pipe on
+  the call's stdin, so the shell in its body reads what was piped in. The walk
+  set `piped_from` on the call but handed the body `None`, so the rule did not
+  fire where it does for `curl … | bash` and, since #76, for
+  `curl … | { bash; }`. The call's producer now reaches every command in the
+  body, as it does through a compound stage, and through a function the body
+  calls. A later stage of a pipeline inside the body keeps the producer it
+  reads, and a call that is not a later pipeline stage has none. No rule id,
+  mode or tier change; the rule stays in log mode. 22 corpus rows.
 - A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
   leaves its body unjudged
   ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
@@ -226,6 +271,10 @@ its GitHub Release notes, so a tag cannot be released without one.
   counted. Its parentheses do not nest either, unquoted or inside double
   quotes. A `#` right after `))` is part of the word, as in bash, not a
   comment.
+- `tests/corpus/REPORT.md` is checked out with LF line endings
+  (`.gitattributes`), so the byte-for-byte comparison in
+  `committed_report_matches_corpus` does not fail on a checkout that converts
+  line endings ([#83](https://github.com/2AMLogic/loom-guard/issues/83)).
 
 ## [0.1.1] - 2026-12-07
 

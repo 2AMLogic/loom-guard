@@ -10,8 +10,28 @@ _None yet._
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #98**: Bump Repo Skills 0.27.17 -> 0.29.20
+
 ### 2026-12-16
 
+- **PR #90**: fix: check out tests/corpus/REPORT.md with LF line endings
+- **Issue #83** (closed): Nothing fails when tests/corpus/REPORT.md goes stale, so its agreement and gap counts drift silently
+- **PR #87**: fix: walk an inline program with the stdin of its command
+- **Issue #80** (closed): A shell inside an inline program (bash -c or eval) is walked without the command's stdin
+- **PR #89**: test: fail when the committed corpus REPORT.md is stale
+- **Issue #84** (closed): Nothing fails when the committed corpus REPORT.md drifts from the corpus
+- **PR #92**: fix: walk an ssh remote program with the stdin of its command
+- **Issue #85** (closed): A remote program in ssh host '...' is walked without the command's stdin
+- **PR #86**: fix: fire the pipe-to-shell rule through a shell function
+- **Issue #81** (closed): A producer piped into a shell function does not reach the shell in its body
+- **PR #77**: fix: feed a shell inside an if, case, for or &&/|| pipeline stage
+- **PR #79**: fix: fire the pipe-to-shell rule through a compound pipeline stage
+- **PR #66**: fix: judge the body of a named-fd heredoc duped onto stdin
+- **Issue #73** (closed): An if, case, for or &&/|| chain as a pipeline stage drops the piped stdin, so its body is never judged
+- **Issue #76** (closed): curl-pipe-shell does not fire through a compound pipeline stage, even a plain brace group
+- **Issue #63** (closed): A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged
 - **PR #70**: fix: judge a here-document on a numbered fd copied onto stdin
 - **PR #68**: fix: parse a {var} redirection after a compound command
 - **Issue #72** (closed): A here-string on a non-zero fd (`bash 3<<<'…'`) is judged as stdin: a confident deny on a body bash never reads
