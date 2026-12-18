@@ -10,6 +10,10 @@ _None yet._
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #98**: Bump Repo Skills 0.27.17 -> 0.29.20
+
 ### 2026-12-16
 
 - **PR #90**: fix: check out tests/corpus/REPORT.md with LF line endings
