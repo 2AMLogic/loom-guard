@@ -69,6 +69,10 @@ classification; regenerate it with:
 UPDATE_CORPUS_REPORT=1 cargo test --test corpus
 ```
 
+`committed_report_matches_corpus` (in `tests/corpus.rs`) renders the report again
+and fails while `REPORT.md` differs from it, naming the first differing lines,
+so a corpus change that skips the regeneration does not pass CI.
+
 The agreement test fails only if an enforced (non-log) rule blocks a row the
 bash guard allows (excluding `status=open-bug` rows), or if agreement drops
 below the floor in `tests/corpus.rs`. It does not require 100%: the bash guard
