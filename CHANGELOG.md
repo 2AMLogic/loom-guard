@@ -9,6 +9,26 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell function's body is walked with the stdin of its call
+  ([#75](https://github.com/2AMLogic/loom-guard/issues/75)). Bash runs a
+  function's body with the stdin of the call, a pipe or a redirect on the
+  call, for as long as the call lasts: `f() { bash; }; echo '…' | f` runs
+  what was piped in, as `echo '…' | bash` does. The walk installed that
+  input at function entry only when the caller already tracked fd 0. With
+  none tracked, a shell in the body read nothing, and the verdict was a
+  confident allow with the body unjudged, the catastrophic tier included; a
+  bare `exec` on stdin in the body also rebound the caller's fd 0 for the
+  rest of the command. The input now reaches every candidate body, including
+  through an `if`, a `case` arm, a loop or a chain in the body; a redirect on
+  stdin or a pipe inside the body still replaces it; and the caller's fd 0 is
+  back after the call, tracked or not. Corpus row 849, the bash guard's own
+  `cat() { bash; }` here-document row, moves from a missed gap to agreement.
+  A function named `exec` is called before launcher peeling, and a skipped
+  definition of one leaves the builtin's redirect. A function is looked up by
+  the exact command word, so `/usr/bin/env` is still a launcher when `env` is
+  a function. A function that may not be defined keeps the other way the call
+  can go, and one that every arm of a conditional defines is definite. No rule
+  id, mode or tier change. 20 corpus rows.
 - A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
   or of a script the command wrote is walked with the stdin of that command
   ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
