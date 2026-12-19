@@ -2752,6 +2752,38 @@ mod tests {
     }
 
     #[test]
+    fn heredoc_on_a_non_std_fd_still_visits_its_substitutions() {
+        // Bash expands an unquoted-delimiter body whatever fd it feeds.
+        let w = run("cat 3<<EOF\n$(touch a)\nEOF", "/s");
+        assert!(names(&w).contains(&"touch a".to_string()), "{:?}", names(&w));
+        let w = run("cat 3<<EOF\n`touch b`\nEOF", "/s");
+        assert!(names(&w).contains(&"touch b".to_string()), "{:?}", names(&w));
+        let w = run("cd /a && cat 3<<EOF\n$(touch c)\nEOF", "/s");
+        assert_eq!(cwd_of(&w, "touch c").as_deref(), Some("/a"));
+        // A quoted delimiter keeps the body literal.
+        let w = run("cat 3<<'EOF'\n$(touch d)\nEOF", "/s");
+        assert!(!names(&w).contains(&"touch d".to_string()), "{:?}", names(&w));
+        assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
+        // The body is not the command's stdin: a shell does not read it.
+        fn bash(w: &Walk) -> &Invocation {
+            w.invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap()
+        }
+        let w = run("bash 3<<EOF\ntouch e\nEOF", "/s");
+        assert_eq!(names(&w), ["bash".to_string()]);
+        assert_eq!(bash(&w).stdin, None);
+        let w = run("bash <<EOF\ntouch f\nEOF", "/s");
+        assert!(names(&w).contains(&"touch f".to_string()), "{:?}", names(&w));
+        assert_eq!(bash(&w).stdin, Some(Stdin::Text("touch f\n".into())));
+        // A body the walker cannot parse is recorded, not skipped.
+        let deep = format!("{}touch g{}", "$(".repeat(33), ")".repeat(33));
+        let w = run(&format!("cat 3<<EOF\n{deep}\nEOF"), "/s");
+        assert!(w.unresolved.contains(&"nested-parse-error"), "{:?}", w.unresolved);
+    }
+
+    #[test]
     fn interpreter_heredoc_is_opaque() {
         let w = run("cd ~/x && python3 - <<'EOF'\nimport os\nEOF\n", "/s");
         assert!(w.unresolved.contains(&"interpreter-payload"));
