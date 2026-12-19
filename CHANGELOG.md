@@ -9,6 +9,28 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
+  the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
+  name and spares a `*_MODE` pointer
+  ([#103](https://github.com/2AMLogic/loom-guard/issues/103)). The bash guard
+  asks for `cat` of anything under `.ssh/` except `config`, `known_hosts`,
+  `known_hosts.old` and `authorized_keys`, which hold no key material
+  ([loom#5824](https://github.com/2AMLogic/loom/issues/5824)). The rule asked
+  for three name patterns only (`id_*`, `*.pem`, `*.key`), so a key with a
+  custom name (`cat ~/.ssh/deploy_prod`) and any unrecognised file
+  (`cat ~/.ssh/notes.txt`) were allowed. It now asks for every file directly
+  under `.ssh/` except a public key (`*.pub`), `config`, `authorized_keys`,
+  `authorized_keys2`, `known_hosts` and `known_hosts.*`. The bash guard also
+  asks for a `printenv` of any variable with `KEY` in its name
+  ([loom#6245](https://github.com/2AMLogic/loom/issues/6245)); the rule
+  matched `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` and a trailing `_KEY` only,
+  so `printenv ACCOUNT_KEY_PROD` was allowed. A `KEY` between underscores, a
+  leading `KEY_` and a bare `KEY` now match. `_MODE` joins the pointer
+  suffixes (`_NAME`, `_ID`, `_PATH`, …) that spare a name, so
+  `printenv LOOM_TOKEN_MODE` and `printenv KEY_NAME` are quiet where the
+  first was logged `would = ask`, and `printenv LOOM_TOKEN_NAME_BACKUP` still
+  asks. No rule id, mode or tier change; both rules stay in log mode.
+  3 corpus rows.
 - A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
   or of a script the command wrote is walked with the stdin of that command
   ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
