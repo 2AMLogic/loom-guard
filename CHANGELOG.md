@@ -315,6 +315,37 @@ its GitHub Release notes, so a tag cannot be released without one.
   `committed_report_matches_corpus` does not fail on a checkout that converts
   line endings ([#83](https://github.com/2AMLogic/loom-guard/issues/83)).
 
+### Added
+
+- Rule `stash-scope:worktree-create` (standard tier, `log` mode, would deny,
+  `stashScope` toggle): a raw stash created from the linked worktree of a
+  numbered issue is logged with a deny
+  ([#102](https://github.com/2AMLogic/loom-guard/issues/102)). `refs/stash`
+  is one stack shared by every linked worktree, so an entry created there is
+  one another worktree's `pop` or `drop` can take; the bash guard denies the
+  create ([loom#5754](https://github.com/2AMLogic/loom/issues/5754)) and
+  names `worktree.sh stash-push <N>`, which never touches `refs/stash`. The
+  Rust guard judged only that recovery half, so `git stash`,
+  `git stash push …`, `git stash save …` and a create spelled with options
+  only (`git stash -u`, `git stash -m wip`) went unrecorded. The rule fires
+  where that replacement can be named: a linked worktree whose directory is
+  `issue-<N>`, in a repository with managed worktrees. It does not fire in
+  the primary checkout, in a linked worktree with no issue number in its
+  name, for `apply`, `list`, `show`, `create`, `branch`, `store` or
+  `-h`/`--help`, or from a cwd the guard cannot resolve. The family opt-out
+  (`guards.stashScope: false`, `LOOM_GUARD_STASH_SCOPE=0`) switches it off
+  with the other `stash-scope` rules.
+  `git stash` now reads `-m`, `--message` and `--pathspec-from-file` as
+  taking a value, so `git stash -m wip` is not read as the subcommand `wip`.
+  A command that creates and then recovers (`git stash && <check>;
+  git stash pop`) records the create's deny, where it recorded the pop's ask.
+  `--help-all`, `--git-completion-helper` and `--git-completion-helper-all`
+  are read-only queries, so they are not creates either. Git's global help,
+  version, path and command-listing queries also exit before a stash can run.
+  No existing rule id, mode or tier changes. 10 corpus rows: `stash-scope`
+  agrees on 96 of the 99 original rows, against 86 (102 of 105 with the six
+  grouped-option and global-query rows added later).
+
 ## [0.1.1] - 2026-12-07
 
 ### Fixed

@@ -13,21 +13,26 @@ use loom_guard::{
 const HOME: &str = "/home/u";
 const REPO: &str = "/w/repo";
 const WT: &str = "/w/repo/.loom/worktrees/issue-1";
+/// A linked managed worktree whose name holds no issue number, as
+/// `pr-worktree.sh` makes (`.loom/worktrees/pr-<N>`).
+const PR_WT: &str = "/w/repo/.loom/worktrees/pr-7";
 
 struct Probe;
 
 impl RepoProbe for Probe {
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {
         let within = |d: &str| path == d || path.starts_with(&format!("{d}/"));
-        if within(WT) {
-            return Some(RepoInfo {
-                toplevel: WT.into(),
-                primary: REPO.into(),
-                is_primary: false,
-                managed_worktrees: true,
-                branch: Some("feature/x".into()),
-                default_branch: None,
-            });
+        for (w, branch) in [(WT, "feature/x"), (PR_WT, "pr-7")] {
+            if within(w) {
+                return Some(RepoInfo {
+                    toplevel: w.into(),
+                    primary: REPO.into(),
+                    is_primary: false,
+                    managed_worktrees: true,
+                    branch: Some(branch.into()),
+                    default_branch: None,
+                });
+            }
         }
         within(REPO).then(|| RepoInfo {
             toplevel: REPO.into(),
@@ -44,6 +49,7 @@ impl RepoProbe for Probe {
             return [
                 REPO.to_owned(),
                 WT.to_owned(),
+                PR_WT.to_owned(),
                 format!("{REPO}/src"),
                 format!("{REPO}/a.md"),
                 format!("{REPO}/build.sh"),
@@ -218,6 +224,191 @@ fn log_mode_families() {
         let v = eval_in(cmd, REPO);
         assert!(v.matches.is_empty(), "{cmd}: {v:?}");
     }
+}
+
+/// loom-guard#102: `refs/stash` is one stack shared by every linked worktree,
+/// so a stash created from an `issue-<N>` worktree lands where another
+/// worktree's `pop` or `drop` can take it. Only that recovery half was judged;
+/// the create that puts the entry on the stack went unrecorded.
+#[test]
+fn a_raw_stash_create_in_an_issue_worktree_is_logged_with_a_deny() {
+    let create_deny = |cmd: &str, cwd: &str| {
+        let v = eval_in(cmd, cwd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("stash-scope:worktree-create"), "{cmd:?}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Deny), "{cmd:?}: {v:?}");
+    };
+    for cmd in [
+        "git stash",
+        "git stash push",
+        "git --no-pager stash",
+        "git --exec-path=/usr/lib/git-core stash",
+        "git -c user.name=--help stash",
+        "git -C --version stash",
+        "git stash push -m wip",
+        "git stash push -u -- src/a.rs",
+        "git stash push -- defaults/scripts/tests/t.sh",
+        "git stash -- src/a.rs",
+        "git stash -- pop",
+        "git stash -m -- -- --help",
+        "git stash save wip",
+        "git stash -u",
+        "git stash --include-untracked",
+        "git stash -m wip",
+        "git stash -u -m wip",
+        "git stash -um wip",
+        "git stash -um --help",
+        // Controls: the same text as a message value or a path after `--`.
+        "git stash -m --git-completion-helper",
+        "git stash --message --help-all",
+        "git stash push -m --git-completion-helper-all",
+        "git stash -- --git-completion-helper",
+        "git stash push -- --help-all",
+        "git stash -um -- -- pop",
+        "git stash -umhelp -- pop",
+        "git stash --message wip",
+        "git stash --message=wip",
+        "git stash --pathspec-from-file list.txt",
+        "echo `git stash push`",
+        "echo $(git stash)",
+    ] {
+        create_deny(cmd, WT);
+    }
+    // Resolved where the command runs it: through `cd` and `git -C`.
+    create_deny(&format!("cd {WT} && git stash push -m wip"), REPO);
+    create_deny(&format!("git -C {WT} stash"), REPO);
+
+    // The primary checkout keeps its raw stash producers: the quarantine
+    // rescue and an operator's own shelf use them.
+    for cmd in ["git stash", "git stash push -m wip", "git stash -u"] {
+        let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // Reads, plumbing and help add nothing to the shared stack.
+    for cmd in [
+        "git stash apply",
+        "git stash list",
+        "git stash create",
+        "git stash show",
+        "git stash branch topic",
+        "git stash store -m wip abc123",
+        "git help stash",
+        "git --help stash",
+        "git -h stash",
+        "git --version stash",
+        "git -v stash",
+        "git --exec-path stash",
+        "git --html-path stash",
+        "git --man-path stash",
+        "git --info-path stash",
+        "git --list-cmds=main stash",
+        "git --no-pager --help stash push",
+        "git -c user.name=Example --version stash",
+        "git stash --help",
+        "git stash -h",
+        "git stash -uh",
+        "git stash --help-all",
+        "git stash --git-completion-helper",
+        "git stash --git-completion-helper-all",
+        "git stash push --help-all",
+        "git stash push --git-completion-helper",
+        "git stash push --git-completion-helper-all",
+        "git stash save --help-all",
+        "git stash save --git-completion-helper",
+        "git stash save --git-completion-helper-all",
+        "git stash -umwip --help",
+        "git stash -um -- -h",
+        "git stash push -h",
+        "git stash -m -- --help",
+        "git stashx",
+    ] {
+        let v = eval(cmd);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    let v = eval_in(&format!("git -C {WT} --help stash"), REPO);
+    assert!(v.matches.is_empty(), "{v:?}");
+    // A global query must not hide the next invocation in the shell command.
+    create_deny("git --version stash && git stash", WT);
+    // A linked worktree with no issue number in its name has no per-issue
+    // replacement to name, so a create stays allowed.
+    for cmd in ["git stash", "git stash push -m wip"] {
+        let v = eval_in(cmd, PR_WT);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // The family opt-out.
+    let cfg = Config::resolve(|k| (k == "LOOM_GUARD_STASH_SCOPE").then(|| "0".into()), None);
+    let off = |cmd: &str| {
+        let req = Request {
+            command: cmd.to_owned(),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::new(),
+        };
+        evaluate_with(&req, &cfg, &Probe)
+    };
+    for cmd in ["git stash", "git stash push -m wip", "git stash pop"] {
+        let v = off(cmd);
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // A cwd the walk cannot resolve: the recovery asks, the create stays
+    // allowed, as nothing can name a checkout to replace it in.
+    let v = eval("cd \"$X\" && git stash");
+    assert!(v.matches.is_empty(), "{v:?}");
+    let v = eval("cd \"$X\" && git stash pop");
+    assert!(
+        v.matches
+            .iter()
+            .any(|m| m.rule == "stash-scope:unknown-cwd"),
+        "{v:?}"
+    );
+}
+
+/// loom-guard#102: `git stash && <check>; git stash pop` creates and then
+/// recovers. The bash guard denies at the create, where nothing has run yet;
+/// the recovery alone is an ask, which a headless Builder cannot answer.
+#[test]
+fn a_chained_stash_create_and_pop_resolves_to_the_create_deny() {
+    let via_cd = format!("cd {WT} && git stash && bash t.sh; git stash pop");
+    for (cmd, cwd) in [
+        ("git stash push -u && cat file.txt && git stash pop".to_owned(), WT),
+        ("git stash && bash defaults/scripts/tests/t.sh; git stash pop".to_owned(), WT),
+        (via_cd, REPO),
+    ] {
+        let v = eval_in(&cmd, cwd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("stash-scope:worktree-create"), "{cmd:?}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Deny), "{cmd:?}: {v:?}");
+        let fired: Vec<&str> = v.matches.iter().map(|m| m.rule).collect();
+        assert_eq!(
+            fired,
+            [
+                "stash-scope:worktree-create",
+                "stash-scope:worktree-collision"
+            ],
+            "{cmd:?}: {v:?}"
+        );
+    }
+    // Both promoted: the deny still decides.
+    let json = serde_json::json!({"guards": {"modes": {
+        "stash-scope:worktree-create": "deny",
+        "stash-scope:worktree-collision": "ask",
+    }}});
+    let req = Request {
+        command: "git stash && bash t.sh; git stash pop".to_owned(),
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::new(),
+    };
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&json)), &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("stash-scope:worktree-create"), "{v:?}");
+    assert!(
+        v.reason
+            .as_deref()
+            .is_some_and(|r| r.contains("stash-scope:worktree-create")),
+        "{v:?}"
+    );
 }
 
 /// loom-guard#76: `curl … | { bash; }` did not carry the pipe-to-shell rule
