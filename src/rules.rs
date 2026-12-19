@@ -155,6 +155,8 @@ pub static RULES: &[Rule] = &[
         "git stash pop/drop/clear from a linked worktree: refs/stash is shared by every worktree."),
     rule!("stash-scope:unknown-cwd", Standard, Log, Ask, Some(F::StashScope),
         "git stash pop/drop/clear in a directory the guard cannot resolve."),
+    rule!("stash-scope:worktree-create", Standard, Log, Deny, Some(F::StashScope),
+        "git stash create in an issue-<N> linked worktree: refs/stash is shared by every worktree. Use .loom/scripts/worktree.sh stash-push <N>."),
     // --- primary checkout mutation -----------------------------------------
     rule!("primary-checkout-mutation:commit", Standard, Log, Deny, Some(F::PrimaryCheckoutMutation),
         "git commit in the primary checkout while managed worktrees exist."),
@@ -1154,15 +1156,39 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
         "stash" if ctx.on(Family::StashScope) => {
-            let pos = positionals(rest, &[]);
-            if !matches!(pos.first(), Some(&("pop" | "drop" | "clear"))) {
+            let pos = positionals(rest, STASH_VALUE_FLAGS);
+            let recover = matches!(pos.first(), Some(&("pop" | "drop" | "clear")));
+            // A create puts an entry on `refs/stash`, shared by every
+            // worktree: bare `git stash`, `push`, the old `save`, or one
+            // spelled with options only (`git stash -u`, `git stash -m wip`).
+            // The recovery half, the reads and the plumbing (`create`,
+            // `store`) are not; `worktree.sh stash-push` runs `git stash
+            // create`.
+            let create = !recover
+                && !stash_help(rest)
+                && matches!(pos.first(), None | Some(&("push" | "save")));
+            if !recover && !create {
                 return;
             }
             match (&cwd, &repo_info) {
-                (None, _) => h.add("stash-scope:unknown-cwd"),
-                (Some(_), Some(r)) if r.is_primary => h.add("stash-scope:main-checkout"),
+                // Scope unknowable: a recovery asks, a create stays allowed.
+                (None, _) => {
+                    if recover {
+                        h.add("stash-scope:unknown-cwd");
+                    }
+                }
+                (Some(_), Some(r)) if r.is_primary => {
+                    if recover {
+                        h.add("stash-scope:main-checkout");
+                    }
+                }
                 (Some(_), Some(r)) if r.managed_worktrees => {
-                    h.add("stash-scope:worktree-collision")
+                    if recover {
+                        h.add("stash-scope:worktree-collision");
+                    }
+                    if create && issue_worktree(r) {
+                        h.add("stash-scope:worktree-create");
+                    }
                 }
                 _ => {}
             }
@@ -1194,6 +1220,42 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
         Some(r) => r.is_default(b),
         None => b == "main" || b == "master",
     }
+}
+
+/// `git stash` options whose next word is their value, not a subcommand.
+const STASH_VALUE_FLAGS: &[&str] = &["-m", "--message", "--pathspec-from-file"];
+
+/// Whether `git stash` was asked for its usage (`-h`, `--help`): git prints
+/// it and runs nothing, whatever the other arguments say.
+fn stash_help(rest: &[Arg]) -> bool {
+    let mut skip = false;
+    for a in rest {
+        let Some(t) = a.as_str() else {
+            skip = false;
+            continue;
+        };
+        if skip {
+            skip = false;
+        } else if t == "--" {
+            return false;
+        } else if STASH_VALUE_FLAGS.contains(&t) {
+            skip = true;
+        } else if t == "-h" || t == "--help" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
+/// (`.loom/worktrees/issue-<N>`), the one `stash-push <N>` replaces.
+fn issue_worktree(r: &RepoInfo) -> bool {
+    !r.is_primary
+        && r.managed_worktrees
+        && r.toplevel.rsplit('/').next().is_some_and(|name| {
+            name.strip_prefix("issue-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 fn force_op(ctx: &Ctx, h: &mut Hits, branch: Option<&str>, cwd_unknown: bool) {
