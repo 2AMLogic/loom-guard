@@ -10,6 +10,13 @@ _None yet._
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #74**: fix: keep a pipeline's stdin through a redirected group or subshell
+- **PR #62**: fix: judge substitutions in a heredoc on an explicit nonzero fd
+- **Issue #69** (closed): A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged
+- **Issue #60** (closed): Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged
+
 ### 2026-12-17
 
 - **PR #98**: Bump Repo Skills 0.27.17 -> 0.29.20
