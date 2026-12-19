@@ -245,6 +245,9 @@ fn a_raw_stash_create_in_an_issue_worktree_is_logged_with_a_deny() {
         "git stash push -m wip",
         "git stash push -u -- src/a.rs",
         "git stash push -- defaults/scripts/tests/t.sh",
+        "git stash -- src/a.rs",
+        "git stash -- pop",
+        "git stash -m -- -- --help",
         "git stash save wip",
         "git stash -u",
         "git stash --include-untracked",
@@ -278,6 +281,7 @@ fn a_raw_stash_create_in_an_issue_worktree_is_logged_with_a_deny() {
         "git stash --help",
         "git stash -h",
         "git stash push -h",
+        "git stash -m -- --help",
         "git stashx",
     ] {
         let v = eval(cmd);

@@ -1156,17 +1156,13 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
         "stash" if ctx.on(Family::StashScope) => {
-            let pos = positionals(rest, STASH_VALUE_FLAGS);
+            let (args, help) = stash_args_before_pathspec(rest);
+            let pos = positionals(args, STASH_VALUE_FLAGS);
             let recover = matches!(pos.first(), Some(&("pop" | "drop" | "clear")));
-            // A create puts an entry on `refs/stash`, shared by every
-            // worktree: bare `git stash`, `push`, the old `save`, or one
-            // spelled with options only (`git stash -u`, `git stash -m wip`).
-            // The recovery half, the reads and the plumbing (`create`,
-            // `store`) are not; `worktree.sh stash-push` runs `git stash
-            // create`.
-            let create = !recover
-                && !stash_help(rest)
-                && matches!(pos.first(), None | Some(&("push" | "save")));
+            // Bare `git stash`, `push`, `save`, and implicit pushes with
+            // options or paths after `--` write to the shared `refs/stash`.
+            // `worktree.sh stash-push` uses the `git stash create` plumbing.
+            let create = !help && matches!(pos.first(), None | Some(&("push" | "save")));
             if !recover && !create {
                 return;
             }
@@ -1225,11 +1221,12 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
 /// `git stash` options whose next word is their value, not a subcommand.
 const STASH_VALUE_FLAGS: &[&str] = &["-m", "--message", "--pathspec-from-file"];
 
-/// Whether `git stash` was asked for its usage (`-h`, `--help`): git prints
-/// it and runs nothing, whatever the other arguments say.
-fn stash_help(rest: &[Arg]) -> bool {
+/// Arguments before the end-of-options marker and whether they request help.
+/// Skip a literal `--` when it is consumed as an option value.
+fn stash_args_before_pathspec(rest: &[Arg]) -> (&[Arg], bool) {
     let mut skip = false;
-    for a in rest {
+    let mut help = false;
+    for (i, a) in rest.iter().enumerate() {
         let Some(t) = a.as_str() else {
             skip = false;
             continue;
@@ -1237,14 +1234,14 @@ fn stash_help(rest: &[Arg]) -> bool {
         if skip {
             skip = false;
         } else if t == "--" {
-            return false;
+            return (&rest[..i], help);
         } else if STASH_VALUE_FLAGS.contains(&t) {
             skip = true;
         } else if t == "-h" || t == "--help" {
-            return true;
+            help = true;
         }
     }
-    false
+    (rest, help)
 }
 
 /// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
