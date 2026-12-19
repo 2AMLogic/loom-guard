@@ -1049,9 +1049,13 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 };
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env" => {
-                i += 2
-            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => i += 2,
+            // These queries select Git's help/version command or print
+            // information and exit before dispatching the named subcommand.
+            // `--exec-path=<path>` is a modifier; bare `--exec-path` is a query.
+            "-h" | "--help" | "-v" | "--version" | "--exec-path" | "--html-path" | "--man-path"
+            | "--info-path" => return,
+            _ if t.starts_with("--list-cmds=") => return,
             _ if t.starts_with('-') => i += 1,
             _ => break,
         }

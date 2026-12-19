@@ -242,6 +242,10 @@ fn a_raw_stash_create_in_an_issue_worktree_is_logged_with_a_deny() {
     for cmd in [
         "git stash",
         "git stash push",
+        "git --no-pager stash",
+        "git --exec-path=/usr/lib/git-core stash",
+        "git -c user.name=--help stash",
+        "git -C --version stash",
         "git stash push -m wip",
         "git stash push -u -- src/a.rs",
         "git stash push -- defaults/scripts/tests/t.sh",
@@ -289,6 +293,18 @@ fn a_raw_stash_create_in_an_issue_worktree_is_logged_with_a_deny() {
         "git stash show",
         "git stash branch topic",
         "git stash store -m wip abc123",
+        "git help stash",
+        "git --help stash",
+        "git -h stash",
+        "git --version stash",
+        "git -v stash",
+        "git --exec-path stash",
+        "git --html-path stash",
+        "git --man-path stash",
+        "git --info-path stash",
+        "git --list-cmds=main stash",
+        "git --no-pager --help stash push",
+        "git -c user.name=Example --version stash",
         "git stash --help",
         "git stash -h",
         "git stash -uh",
@@ -310,6 +326,10 @@ fn a_raw_stash_create_in_an_issue_worktree_is_logged_with_a_deny() {
         let v = eval(cmd);
         assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
     }
+    let v = eval_in(&format!("git -C {WT} --help stash"), REPO);
+    assert!(v.matches.is_empty(), "{v:?}");
+    // A global query must not hide the next invocation in the shell command.
+    create_deny("git --version stash && git stash", WT);
     // A linked worktree with no issue number in its name has no per-issue
     // replacement to name, so a create stays allowed.
     for cmd in ["git stash", "git stash push -m wip"] {

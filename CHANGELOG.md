@@ -340,10 +340,11 @@ its GitHub Release notes, so a tag cannot be released without one.
   A command that creates and then recovers (`git stash && <check>;
   git stash pop`) records the create's deny, where it recorded the pop's ask.
   `--help-all`, `--git-completion-helper` and `--git-completion-helper-all`
-  are read-only queries, so they are not creates either.
+  are read-only queries, so they are not creates either. Git's global help,
+  version, path and command-listing queries also exit before a stash can run.
   No existing rule id, mode or tier changes. 10 corpus rows: `stash-scope`
-  agrees on 96 of the 99 original rows, against 86 (98 of 101 with the two
-  grouped-option rows added later).
+  agrees on 96 of the 99 original rows, against 86 (102 of 105 with the six
+  grouped-option and global-query rows added later).
 
 ## [0.1.1] - 2026-12-07
 

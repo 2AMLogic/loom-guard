@@ -4794,3 +4794,7 @@ deny	write-confinement	exec <<<'cp /tmp/a {{REPO}}/own-marker.txt'; ssh h "exec 
 allow	write-confinement	ssh -n h 'bash' <<<'cp /tmp/a {{REPO}}/feed-marker.txt'		worktree			loom-guard#85	control: `-n` forwards nothing	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	stash-scope	git stash -u -m wip		worktree			loom-guard#102	an implicit push with split short options writes to the shared stash
 deny	stash-scope	git stash -um wip		worktree			loom-guard#102	an implicit push with grouped short options writes to the shared stash
+allow	stash-scope	git --help stash		worktree			loom-guard#102	global help dispatches to Git help
+allow	stash-scope	git --version stash		worktree			loom-guard#102	global version dispatches to Git version
+allow	stash-scope	git --exec-path stash		worktree			loom-guard#102	global exec-path query prints a path and exits
+allow	stash-scope	git --list-cmds=main stash		worktree			loom-guard#102	global command listing exits before stash dispatch
