@@ -7,13 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T21:11:28Z (snapshot; compare against live labels)_
+_Generated: 2026-12-19T16:58:20Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#62**: fix: judge substitutions in a heredoc on an explicit nonzero fd *(held: champion merge-risk hold)*
-- **#74**: fix: keep a pipeline's stdin through a redirected group or subshell *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
@@ -43,9 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#60**: Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body
-- **#69**: A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule
 
@@ -59,16 +56,13 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#62**: fix: judge substitutions in a heredoc on an explicit nonzero fd — closes #60 *(held: champion merge-risk hold)*
-- **#74**: fix: keep a pipeline's stdin through a redirected group or subshell — closes #69 *(held: champion merge-risk hold)*
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#60**: Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged *(curated)*
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body *(curated)*
-- **#69**: A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged *(curated)*
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed *(curated)*
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule *(curated)*
 
@@ -84,15 +78,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
+| In Progress (`loom:building`) | 3 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 5 |
+| Approved PRs awaiting merge | 0 |
+| Curated | 3 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
