@@ -4792,3 +4792,5 @@ deny	write-confinement	ssh h 'if condition; then exec <<< "cp /tmp/a {{REPO}}/br
 allow	write-confinement	ssh h "exec <<<'cp /tmp/a {{REPO}}/inner-marker.txt'; cat" <<< 'echo safe'; bash		worktree			loom-guard#85	control: a bare exec in the remote program does not reach the next local reader	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	exec <<<'cp /tmp/a {{REPO}}/own-marker.txt'; ssh h "exec <<<'cp /tmp/a {{REPO}}/inner-marker.txt'; cat" <<< 'echo safe'; bash		worktree			loom-guard#85	the local fd 0 is back after the command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 allow	write-confinement	ssh -n h 'bash' <<<'cp /tmp/a {{REPO}}/feed-marker.txt'		worktree			loom-guard#85	control: `-n` forwards nothing	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	stash-scope	git stash -u -m wip		worktree			loom-guard#102	an implicit push with split short options writes to the shared stash
+deny	stash-scope	git stash -um wip		worktree			loom-guard#102	an implicit push with grouped short options writes to the shared stash

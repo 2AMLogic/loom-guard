@@ -1156,13 +1156,12 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
         "stash" if ctx.on(Family::StashScope) => {
-            let (args, help) = stash_args_before_pathspec(rest);
-            let pos = positionals(args, STASH_VALUE_FLAGS);
-            let recover = matches!(pos.first(), Some(&("pop" | "drop" | "clear")));
+            let (subcommand, help) = stash_subcommand_and_help(rest);
+            let recover = matches!(subcommand, Some("pop" | "drop" | "clear"));
             // Bare `git stash`, `push`, `save`, and implicit pushes with
             // options or paths after `--` write to the shared `refs/stash`.
             // `worktree.sh stash-push` uses the `git stash create` plumbing.
-            let create = !help && matches!(pos.first(), None | Some(&("push" | "save")));
+            let create = !help && matches!(subcommand, None | Some("push" | "save"));
             if !recover && !create {
                 return;
             }
@@ -1218,30 +1217,38 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
     }
 }
 
-/// `git stash` options whose next word is their value, not a subcommand.
-const STASH_VALUE_FLAGS: &[&str] = &["-m", "--message", "--pathspec-from-file"];
-
-/// Arguments before the end-of-options marker and whether they request help.
-/// Skip a literal `--` when it is consumed as an option value.
-fn stash_args_before_pathspec(rest: &[Arg]) -> (&[Arg], bool) {
-    let mut skip = false;
+/// Find the first positional and any help flag before the pathspec separator,
+/// skipping option values even when they look like `--` or `--help`.
+fn stash_subcommand_and_help(rest: &[Arg]) -> (Option<&str>, bool) {
+    let mut args = rest.iter();
+    let mut subcommand = None;
     let mut help = false;
-    for (i, a) in rest.iter().enumerate() {
-        let Some(t) = a.as_str() else {
-            skip = false;
-            continue;
-        };
-        if skip {
-            skip = false;
-        } else if t == "--" {
-            return (&rest[..i], help);
-        } else if STASH_VALUE_FLAGS.contains(&t) {
-            skip = true;
-        } else if t == "-h" || t == "--help" {
-            help = true;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            Some("--") => break,
+            Some("--help") => help = true,
+            Some("--message" | "--pathspec-from-file") => {
+                args.next();
+            }
+            Some(option) if option.starts_with("--") => {}
+            Some(option) if arg.is_option() => {
+                // `m` takes the rest of the group, or the next word if it is last.
+                let short = &option[1..];
+                let message = short.split_once('m');
+                let flags = message.map_or(short, |(flags, _)| flags);
+                help |= flags.contains('h');
+                if matches!(message, Some((_, ""))) {
+                    args.next();
+                }
+            }
+            word if !arg.is_option() => {
+                // An unresolved positional still occupies the subcommand slot.
+                subcommand.get_or_insert(word.unwrap_or(""));
+            }
+            _ => {}
         }
     }
-    (rest, help)
+    (subcommand, help)
 }
 
 /// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
