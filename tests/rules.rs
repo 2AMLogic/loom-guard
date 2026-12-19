@@ -2919,3 +2919,54 @@ fn a_shell_inside_an_inline_program_is_judged() {
         assert_eq!(v.unresolved, ["shell-stdin"], "{command}: {v:?}");
     }
 }
+
+#[test]
+fn ssh_key_read_asks_for_any_file_under_dot_ssh_that_holds_no_public_metadata() {
+    for file in ["id_rsa", "notes.txt", "deploy_prod", "github_work"] {
+        logged_as(&format!("cat ~/.ssh/{file}"), WT, "ask:ssh-key-read", Decision::Ask);
+    }
+    logged_as("cat .ssh/deploy_prod", WT, "ask:ssh-key-read", Decision::Ask);
+    logged_as("head -n 1 ~/.ssh/notes.txt", WT, "ask:ssh-key-read", Decision::Ask);
+    for file in [
+        "config",
+        "authorized_keys",
+        "authorized_keys2",
+        "known_hosts",
+        "known_hosts.old",
+        "id_ed25519.pub",
+    ] {
+        let cmd = format!("cat ~/.ssh/{file}");
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+    for cmd in [
+        "cat ~/.ssh-backup/notes.txt".to_owned(),
+        format!("cat {REPO}/notes.txt"),
+    ] {
+        let v = eval(&cmd);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn printenv_secret_asks_for_a_key_named_variable_and_spares_its_pointers() {
+    for name in [
+        "GITHUB_TOKEN",
+        "CLAUDE_API_KEY",
+        "ACCOUNT_KEY_PROD",
+        "LOOM_TOKEN_NAME_BACKUP",
+        "KEY",
+    ] {
+        logged_as(&format!("printenv {name}"), WT, "ask:printenv-secret", Decision::Ask);
+    }
+    logged_as("sudo printenv GITHUB_TOKEN", WT, "ask:printenv-secret", Decision::Ask);
+    for name in ["LOOM_TOKEN_NAME", "LOOM_TOKEN_MODE", "KEY_NAME"] {
+        for prefix in ["", "env FOO=bar "] {
+            let cmd = format!("{prefix}printenv {name}");
+            let v = eval(&cmd);
+            assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+            assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+        }
+    }
+}

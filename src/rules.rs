@@ -482,10 +482,15 @@ fn secret_name(n: &str) -> bool {
     ]
     .iter()
     .any(|s| u.contains(s))
-        || u.ends_with("_KEY");
-    let pointer = ["_NAME", "_ID", "_PATH", "_FILE", "_URL", "_DIR", "_LABEL"]
-        .iter()
-        .any(|s| u.ends_with(s));
+        || u.ends_with("_KEY")
+        || u == "KEY"
+        || u.contains("_KEY_")
+        || u.starts_with("KEY_");
+    let pointer = [
+        "_NAME", "_ID", "_PATH", "_FILE", "_URL", "_DIR", "_LABEL", "_MODE",
+    ]
+    .iter()
+    .any(|s| u.ends_with(s));
     secretish && !pointer
 }
 
@@ -493,9 +498,13 @@ fn is_ssh_private_key(p: &str) -> bool {
     let Some((dir, file)) = p.rsplit_once('/') else {
         return false;
     };
-    dir.ends_with("/.ssh")
+    if file.is_empty() {
+        return false;
+    }
+    (dir == ".ssh" || dir.ends_with("/.ssh"))
         && !file.ends_with(".pub")
-        && (file.starts_with("id_") || file.ends_with(".pem") || file.ends_with(".key"))
+        && !matches!(file, "config" | "authorized_keys" | "authorized_keys2" | "known_hosts")
+        && !file.starts_with("known_hosts.")
 }
 
 /// A whole-disk or partition device node.
