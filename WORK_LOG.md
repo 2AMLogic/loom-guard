@@ -12,6 +12,8 @@ _None yet._
 
 ### 2026-12-19
 
+- **PR #104**: fix: widen the .ssh read and printenv secret rules to bash parity
+- **Issue #103** (closed): Align ask:ssh-key-read and ask:printenv-secret with bash-guard parity corpus
 - **PR #74**: fix: keep a pipeline's stdin through a redirected group or subshell
 - **PR #62**: fix: judge substitutions in a heredoc on an explicit nonzero fd
 - **Issue #69** (closed): A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged
