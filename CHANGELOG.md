@@ -317,8 +317,11 @@ its GitHub Release notes, so a tag cannot be released without one.
   taking a value, so `git stash -m wip` is not read as the subcommand `wip`.
   A command that creates and then recovers (`git stash && <check>;
   git stash pop`) records the create's deny, where it recorded the pop's ask.
+  `--help-all`, `--git-completion-helper` and `--git-completion-helper-all`
+  are read-only queries, so they are not creates either.
   No existing rule id, mode or tier changes. 10 corpus rows: `stash-scope`
-  agrees on 96 of 99 rows, against 86.
+  agrees on 96 of the 99 original rows, against 86 (98 of 101 with the two
+  grouped-option rows added later).
 
 ## [0.1.1] - 2026-12-07
 

@@ -1226,7 +1226,10 @@ fn stash_subcommand_and_help(rest: &[Arg]) -> (Option<&str>, bool) {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             Some("--") => break,
-            Some("--help") => help = true,
+            // Git answers these with help or completion text and exits 0.
+            Some(
+                "--help" | "--help-all" | "--git-completion-helper" | "--git-completion-helper-all",
+            ) => help = true,
             Some("--message" | "--pathspec-from-file") => {
                 args.next();
             }
