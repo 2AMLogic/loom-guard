@@ -17,40 +17,27 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+#[path = "../tests/support/corpus_decode.rs"]
+mod corpus_decode;
+
+/// Where the fixture-path tokens resolve: under the fixture tree on disk.
+/// `None` on any other token.
+fn fixture_path(fx: &Path, tok: &str) -> Option<String> {
+    let rel = match tok {
+        "PLAIN" => "plain",
+        "REPO" => "repo",
+        "WT" => "repo/.loom/worktrees/issue-1",
+        "PEER" => "repo/.loom/worktrees/issue-2",
+        "OUT" => "out",
+        "GONE" => "gone",
+        "HOME" => "home",
+        _ => return None,
+    };
+    Some(fx.join(rel).to_string_lossy().into_owned())
+}
+
 fn decode(s: &str, fx: &Path) -> Option<String> {
-    let p = |rel: &str| fx.join(rel).to_string_lossy().into_owned();
-    let mut out: Vec<u8> = Vec::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("{{") {
-        out.extend_from_slice(&rest.as_bytes()[..i]);
-        rest = &rest[i + 2..];
-        while let Some(r) = rest.strip_prefix('{') {
-            out.push(b'{');
-            rest = r;
-        }
-        let j = rest.find("}}")?;
-        let tok = &rest[..j];
-        rest = &rest[j + 2..];
-        match tok {
-            "" => {}
-            "NL" => out.push(b'\n'),
-            "TAB" => out.push(b'\t'),
-            "LB" => out.extend_from_slice(b"{{"),
-            "PLAIN" => out.extend_from_slice(p("plain").as_bytes()),
-            "REPO" => out.extend_from_slice(p("repo").as_bytes()),
-            "WT" => out.extend_from_slice(p("repo/.loom/worktrees/issue-1").as_bytes()),
-            "PEER" => out.extend_from_slice(p("repo/.loom/worktrees/issue-2").as_bytes()),
-            "OUT" => out.extend_from_slice(p("out").as_bytes()),
-            "GONE" => out.extend_from_slice(p("gone").as_bytes()),
-            "HOME" => out.extend_from_slice(p("home").as_bytes()),
-            t if t.starts_with("X:") && t.len() == 4 => {
-                out.push(u8::from_str_radix(&t[2..], 16).ok()?)
-            }
-            _ => return None,
-        }
-    }
-    out.extend_from_slice(rest.as_bytes());
-    Some(String::from_utf8_lossy(&out).into_owned())
+    corpus_decode::decode(s, |tok| fixture_path(fx, tok), false)
 }
 
 fn build_fixture(fx: &Path) -> std::io::Result<()> {
