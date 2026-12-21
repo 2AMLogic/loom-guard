@@ -10,8 +10,15 @@ _None yet._
 
 ## Entries
 
+### 2026-12-20
+
+- **Issue #107** (closed): Share corpus token decoding between parity tests and latency benchmark
+- **PR #109**: refactor: share the corpus token decoder between test and benchmark
+
 ### 2026-12-19
 
+- **Issue #102** (closed): Deny raw git stash creation inside issue-<N> linked worktrees
+- **PR #105**: feat: record a raw stash create in an issue worktree with a deny
 - **PR #104**: fix: widen the .ssh read and printenv secret rules to bash parity
 - **Issue #103** (closed): Align ask:ssh-key-read and ask:printenv-secret with bash-guard parity corpus
 - **PR #74**: fix: keep a pipeline's stdin through a redirected group or subshell
