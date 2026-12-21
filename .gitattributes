@@ -5,3 +5,6 @@
 # fully re-derived by the next resync regardless of which side "wins".
 .loom/install-metadata.json merge=ours
 # END LOOM-MANAGED (merge drivers, #4528)
+
+# The corpus test compares this generated report byte for byte.
+tests/corpus/REPORT.md text eol=lf

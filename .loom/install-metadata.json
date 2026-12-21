@@ -1,7 +1,7 @@
 {
-  "loom_version": "0.20.136",
-  "loom_commit": "2b5bb2fbbf08de46a5bff323c0b68d99c3175e4f",
-  "requires_daemon": "0.20.123",
+  "loom_version": "0.20.144",
+  "loom_commit": "c360ba3ab1dd45e61e470838eaa199f7d4c84ce7",
+  "requires_daemon": "0.20.141",
   "install_date": "2026-12-07",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
   "installed_files": [
@@ -1085,5 +1085,5 @@
     ".agents/skills/loom-loom/SKILL.md",
     ".loom/hooks/roll-pause.sh"
   ],
-  "last_resync": "2026-12-14"
+  "last_resync": "2026-12-16"
 }

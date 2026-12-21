@@ -10,8 +10,49 @@ _None yet._
 
 ## Entries
 
+### 2026-12-20
+
+- **Issue #107** (closed): Share corpus token decoding between parity tests and latency benchmark
+- **PR #109**: refactor: share the corpus token decoder between test and benchmark
+
+### 2026-12-19
+
+- **Issue #102** (closed): Deny raw git stash creation inside issue-<N> linked worktrees
+- **PR #105**: feat: record a raw stash create in an issue worktree with a deny
+- **PR #104**: fix: widen the .ssh read and printenv secret rules to bash parity
+- **Issue #103** (closed): Align ask:ssh-key-read and ask:printenv-secret with bash-guard parity corpus
+- **PR #74**: fix: keep a pipeline's stdin through a redirected group or subshell
+- **PR #62**: fix: judge substitutions in a heredoc on an explicit nonzero fd
+- **Issue #69** (closed): A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged
+- **Issue #60** (closed): Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged
+
+### 2026-12-17
+
+- **PR #98**: Bump Repo Skills 0.27.17 -> 0.29.20
+
 ### 2026-12-16
 
+- **PR #90**: fix: check out tests/corpus/REPORT.md with LF line endings
+- **Issue #83** (closed): Nothing fails when tests/corpus/REPORT.md goes stale, so its agreement and gap counts drift silently
+- **PR #87**: fix: walk an inline program with the stdin of its command
+- **Issue #80** (closed): A shell inside an inline program (bash -c or eval) is walked without the command's stdin
+- **PR #89**: test: fail when the committed corpus REPORT.md is stale
+- **Issue #84** (closed): Nothing fails when the committed corpus REPORT.md drifts from the corpus
+- **PR #92**: fix: walk an ssh remote program with the stdin of its command
+- **Issue #85** (closed): A remote program in ssh host '...' is walked without the command's stdin
+- **PR #86**: fix: fire the pipe-to-shell rule through a shell function
+- **Issue #81** (closed): A producer piped into a shell function does not reach the shell in its body
+- **PR #77**: fix: feed a shell inside an if, case, for or &&/|| pipeline stage
+- **PR #79**: fix: fire the pipe-to-shell rule through a compound pipeline stage
+- **PR #66**: fix: judge the body of a named-fd heredoc duped onto stdin
+- **Issue #73** (closed): An if, case, for or &&/|| chain as a pipeline stage drops the piped stdin, so its body is never judged
+- **Issue #76** (closed): curl-pipe-shell does not fire through a compound pipeline stage, even a plain brace group
+- **Issue #63** (closed): A named-fd heredoc duped onto stdin (`{f}<<'EOF' bash <&$f`) leaves the body unjudged
+- **PR #70**: fix: judge a here-document on a numbered fd copied onto stdin
+- **PR #68**: fix: parse a {var} redirection after a compound command
+- **Issue #72** (closed): A here-string on a non-zero fd (`bash 3<<<'…'`) is judged as stdin: a confident deny on a body bash never reads
+- **Issue #65** (closed): A here-document on a numbered fd duped onto stdin (bash 3<<'EOF' <&3) leaves the body unjudged
+- **Issue #59** (closed): A {var} redirect after a compound command is a parse error, so nothing on that line is judged
 - **PR #61**: fix: read {var}>file as a named-fd redirection, not a word
 - **Issue #57** (closed): Handle bash {varname} named-fd redirections in parser, walker, and writer_operands
 

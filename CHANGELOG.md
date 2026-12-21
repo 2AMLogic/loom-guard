@@ -14,6 +14,144 @@ its GitHub Release notes, so a tag cannot be released without one.
   that input when it copies the descriptor to stdin. Substitutions in a
   here-string or an unquoted here-document are checked on every descriptor.
   [#67](https://github.com/2AMLogic/loom-guard/issues/67)
+- `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
+  the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
+  name and spares a `*_MODE` pointer
+  ([#103](https://github.com/2AMLogic/loom-guard/issues/103)). The bash guard
+  asks for `cat` of anything under `.ssh/` except `config`, `known_hosts`,
+  `known_hosts.old` and `authorized_keys`, which hold no key material
+  ([loom#5824](https://github.com/2AMLogic/loom/issues/5824)). The rule asked
+  for three name patterns only (`id_*`, `*.pem`, `*.key`), so a key with a
+  custom name (`cat ~/.ssh/deploy_prod`) and any unrecognised file
+  (`cat ~/.ssh/notes.txt`) were allowed. It now asks for every file directly
+  under `.ssh/` except a public key (`*.pub`), `config`, `authorized_keys`,
+  `authorized_keys2`, `known_hosts` and `known_hosts.*`. The bash guard also
+  asks for a `printenv` of any variable with `KEY` in its name
+  ([loom#6245](https://github.com/2AMLogic/loom/issues/6245)); the rule
+  matched `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` and a trailing `_KEY` only,
+  so `printenv ACCOUNT_KEY_PROD` was allowed. A `KEY` between underscores, a
+  leading `KEY_` and a bare `KEY` now match. `_MODE` joins the pointer
+  suffixes (`_NAME`, `_ID`, `_PATH`, …) that spare a name, so
+  `printenv LOOM_TOKEN_MODE` and `printenv KEY_NAME` are quiet where the
+  first was logged `would = ask`, and `printenv LOOM_TOKEN_NAME_BACKUP` still
+  asks. No rule id, mode or tier change; both rules stay in log mode.
+  3 corpus rows.
+- A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
+  or of a script the command wrote is walked with the stdin of that command
+  ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
+  program with the command's own stdin, a pipe or a redirect on it, as
+  `echo '…' | bash` runs what was piped in. The walk installed that input for
+  the program only when the caller already tracked fd 0. With none tracked, a
+  shell in the program read nothing, and the verdict was a confident allow
+  with the program unjudged, the catastrophic tier included; a bare `exec` on
+  stdin inside an `eval` that had its own input also rebound the caller's fd
+  0 for the rest of the command, so a later shell was judged on input it does
+  not read. The input now reaches every command in the program, including
+  through an `if`, a `case` arm, a loop or a chain; a redirect on stdin or a
+  pipe inside the program still replaces it; and the caller's fd 0 is back
+  after the command, tracked or not. A shell reading its program from stdin
+  (`bash <<'EOF'`) still keeps fd 0 off its own commands. No rule id, mode or
+  tier change. 28 corpus rows.
+- A shell in the remote program of `ssh host '…'` is walked with the stdin
+  of that command
+  ([#85](https://github.com/2AMLogic/loom-guard/issues/85)). ssh hands its
+  stdin to the remote command, so `cmd | ssh host 'bash'` and
+  `ssh host bash <<<'…'` run what was piped in or redirected, as `cmd | bash`
+  does. The walk ran the remote program on a scope that tracked no
+  descriptor: the shell read nothing, and what the command fed it went
+  unjudged, the catastrophic tier included, with the verdict saying
+  `parse=understood`. The input now reaches every command in the remote
+  program, including through an `if`, a `case` arm, a loop or a chain; a
+  redirect on stdin or a pipe inside the program still replaces it. `-n`,
+  and `-f` which implies it, read `/dev/null` instead, so nothing is
+  forwarded: neither to a remote command, nor to the login shell of
+  `ssh -n host <<'EOF'`, whose document the walk read as a program before.
+  `ssh host <<'EOF'` without `-n` stays a program read from stdin. No rule
+  id, mode or tier change. 27 corpus rows.
+- A shell inside an `if`, a `case`, a `for` loop or an `&&`/`||` chain that
+  is a pipeline stage is fed what was piped in
+  ([#73](https://github.com/2AMLogic/loom-guard/issues/73)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and
+  so does every command inside it: `echo '…' | if true; then bash; fi` runs
+  what was piped in, as `echo '…' | { true; bash; }` does. The walk handed
+  such a stage its feed, but an `&&`/`||` chain, an `if`/`case` arm or loop
+  body and a `for` loop did not pass it on: the shell read nothing, and the
+  verdict was a confident allow with the body unjudged, the catastrophic
+  tier included; a feed the guard cannot read was not even recorded as
+  `shell-stdin`. The feed now reaches every command in the stage, as it
+  already did through a brace group, a subshell and a background job, and a
+  here-document on such a compound command (`if …; fi <<'EOF'`) feeds its
+  body the same way. A redirection naming stdin inside the branch replaces
+  the pipe for the command and its nested execution. Later commands in the
+  branch still see the enclosing stdin. No rule id, mode or tier change.
+  20 corpus rows.
+- A download piped into a shell through a compound pipeline stage
+  (`curl … | { bash; }`, `curl … | ( bash )`, `curl … | if true; then bash;
+  fi`) no longer escapes the pipe-to-shell rule
+  ([#76](https://github.com/2AMLogic/loom-guard/issues/76)). Bash runs a
+  compound command that is a pipeline stage with the pipe on its stdin, and so
+  does every command inside it. The walk gave such a stage its feed but not the
+  name of the stage before it: `piped_from` was set on a simple stage only, so
+  the group form recorded `shell-stdin` without the rule the direct form
+  carries (`would=deny`), and the `if` form recorded nothing at all. The name
+  now travels with the feed through a group, a subshell, a background job, a
+  chain, an `if`, a `case` arm, a loop and the stage's own redirects. A later
+  stage of a pipeline inside the group, an output process substitution and a
+  command after the pipeline (`a | b && c` is a list) keep the producer they
+  read. No rule id, mode or tier change; the rule stays in log mode.
+  27 corpus rows.
+- A download piped into a shell through a shell function (`f() { bash; };
+  curl … | f`, `f() { bash; }; curl … | { f; }`) no longer escapes the
+  pipe-to-shell rule
+  ([#81](https://github.com/2AMLogic/loom-guard/issues/81)). Bash runs a
+  function called as a pipeline stage in the caller's shell, with the pipe on
+  the call's stdin, so the shell in its body reads what was piped in. The walk
+  set `piped_from` on the call but handed the body `None`, so the rule did not
+  fire where it does for `curl … | bash` and, since #76, for
+  `curl … | { bash; }`. The call's producer now reaches every command in the
+  body, as it does through a compound stage, and through a function the body
+  calls. A later stage of a pipeline inside the body keeps the producer it
+  reads, and a call that is not a later pipeline stage has none. No rule id,
+  mode or tier change; the rule stays in log mode. 22 corpus rows.
+- A named-fd here-document duped onto stdin (`{f}<<'EOF' bash <&$f`) no longer
+  leaves its body unjudged
+  ([#63](https://github.com/2AMLogic/loom-guard/issues/63)). Bash allocates
+  an fd for `{f}<<'EOF'` and stores its number in `f`; a later `<&$f` (or
+  `0<&$f`) in the same command dupes it onto stdin, so bash reads the body.
+  The walk kept that body off stdin, as it must without the dup, and never
+  reconnected the two: the verdict was a confident allow with the payload
+  unjudged. The redirects of a command are now matched on their own list: a
+  `<<` here-document or `<<<` here-string on `{var}` (or `{var[0]}`, which
+  `$var` reads), followed by a `<&$var` onto fd 0, feeds its text to the
+  command. Duplicating into a second named fd preserves the input for a
+  later dup onto stdin. A dup that comes first, names an unrelated variable
+  or never reaches stdin leaves the body unread. The same holds when a later
+  redirect replaces the input, the variable is readonly, or the dup reads a
+  different array element from the one assigned. A later redirect of fd 0
+  (`<&$g` from an empty file, `0<>file`, `<&3`, `<&-`, `< <(cmd)`) drops the
+  body even when what it reads is unknown; a redirect of another fd keeps it.
+  A numeric dup of fd 0 onto itself, or an output redirect whose target is a
+  process substitution, keeps the input; a `{var[n]}` whose subscript might be
+  0 drops the old text. Later redirect operands see the descriptor assignment,
+  so a here-string cannot run the variable's former value as a command.
+  Ordinary command arguments still expand before the redirects. 35 corpus rows.
+- A redirection on a pipeline's group or subshell stage no longer hides the
+  body of a shell in it
+  ([#69](https://github.com/2AMLogic/loom-guard/issues/69)). A compound
+  command with its own redirections (`{ …; } > f`, `( … ) > f`) was walked
+  with what its redirection list set on fd 0 and nothing else, so any
+  redirection that was not on stdin threw the pipe away: `echo '…' | { bash; }
+  >/dev/null` and `echo '…' | ( sh ) 2>/dev/null` ran the body in the shell
+  and the guard judged nothing, the catastrophic tier included, with
+  `parse=understood`. The walker now applies redirections in order. Redirecting
+  only stdout or stderr leaves the pipe on stdin. Opening a file on fd 0
+  (including `<> f`), closing it, or replacing it with a document, a
+  descriptor copy, or a process substitution changes what the body reads.
+  A saved copy of the pipe can be restored by a later redirection. The same
+  handling applies inside output process substitutions. A group that copies or
+  moves fd 0 onto itself (`0<&0-`, or `0<&$z` with `z=0`) changes nothing in
+  Bash, so an `exec` inside it still replaces stdin for the reader that
+  follows; the walk no longer restores the stale pipe. 36 corpus rows.
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged
@@ -177,6 +315,41 @@ its GitHub Release notes, so a tag cannot be released without one.
   counted. Its parentheses do not nest either, unquoted or inside double
   quotes. A `#` right after `))` is part of the word, as in bash, not a
   comment.
+- `tests/corpus/REPORT.md` is checked out with LF line endings
+  (`.gitattributes`), so the byte-for-byte comparison in
+  `committed_report_matches_corpus` does not fail on a checkout that converts
+  line endings ([#83](https://github.com/2AMLogic/loom-guard/issues/83)).
+
+### Added
+
+- Rule `stash-scope:worktree-create` (standard tier, `log` mode, would deny,
+  `stashScope` toggle): a raw stash created from the linked worktree of a
+  numbered issue is logged with a deny
+  ([#102](https://github.com/2AMLogic/loom-guard/issues/102)). `refs/stash`
+  is one stack shared by every linked worktree, so an entry created there is
+  one another worktree's `pop` or `drop` can take; the bash guard denies the
+  create ([loom#5754](https://github.com/2AMLogic/loom/issues/5754)) and
+  names `worktree.sh stash-push <N>`, which never touches `refs/stash`. The
+  Rust guard judged only that recovery half, so `git stash`,
+  `git stash push …`, `git stash save …` and a create spelled with options
+  only (`git stash -u`, `git stash -m wip`) went unrecorded. The rule fires
+  where that replacement can be named: a linked worktree whose directory is
+  `issue-<N>`, in a repository with managed worktrees. It does not fire in
+  the primary checkout, in a linked worktree with no issue number in its
+  name, for `apply`, `list`, `show`, `create`, `branch`, `store` or
+  `-h`/`--help`, or from a cwd the guard cannot resolve. The family opt-out
+  (`guards.stashScope: false`, `LOOM_GUARD_STASH_SCOPE=0`) switches it off
+  with the other `stash-scope` rules.
+  `git stash` now reads `-m`, `--message` and `--pathspec-from-file` as
+  taking a value, so `git stash -m wip` is not read as the subcommand `wip`.
+  A command that creates and then recovers (`git stash && <check>;
+  git stash pop`) records the create's deny, where it recorded the pop's ask.
+  `--help-all`, `--git-completion-helper` and `--git-completion-helper-all`
+  are read-only queries, so they are not creates either. Git's global help,
+  version, path and command-listing queries also exit before a stash can run.
+  No existing rule id, mode or tier changes. 10 corpus rows: `stash-scope`
+  agrees on 96 of the 99 original rows, against 86 (102 of 105 with the six
+  grouped-option and global-query rows added later).
 
 ## [0.1.1] - 2026-12-07
 

@@ -18,7 +18,8 @@
 //! - agreement falling below the floor below.
 //!
 //! `UPDATE_CORPUS_REPORT=1 cargo test --test corpus` rewrites
-//! `tests/corpus/REPORT.md`.
+//! `tests/corpus/REPORT.md`. Without it, `committed_report_matches_corpus`
+//! fails while the committed report is not the one this tree generates.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -28,11 +29,18 @@ use loom_guard::{
     evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict,
 };
 
+#[path = "support/corpus_decode.rs"]
+mod corpus_decode;
+
 const FIX: &str = "/var/tmp/guard-corpus.fx";
 const HOME: &str = "/home/agent";
 /// Rows that must agree (decision, or `would` for a log-mode rule). Raise it
 /// as the guard improves; never lower it without saying why in the PR.
 const AGREEMENT_FLOOR_PERCENT: usize = 60;
+/// The committed report: what `corpus_agreement` rewrites under
+/// `UPDATE_CORPUS_REPORT`, and what `committed_report_matches_corpus` compares
+/// the rendered report against.
+const REPORT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
 
 fn plain() -> String {
     format!("{FIX}/plain")
@@ -189,40 +197,74 @@ fn decode(s: &str) -> Option<String> {
 /// trips a catastrophic-tier rule this way holds the phrase literally, with
 /// no break in it.
 fn decode_with(s: &str, keep_empty: bool) -> Option<String> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("{{") {
-        out.extend_from_slice(&rest.as_bytes()[..i]);
-        rest = &rest[i + 2..];
-        while let Some(r) = rest.strip_prefix('{') {
-            out.push(b'{');
-            rest = r;
-        }
-        let j = rest.find("}}")?;
-        let tok = &rest[..j];
-        rest = &rest[j + 2..];
-        match tok {
-            "" if keep_empty => out.push(b' '),
-            "" => {}
-            "NL" => out.push(b'\n'),
-            "TAB" => out.push(b'\t'),
-            "LB" => out.extend_from_slice(b"{{"),
-            "PLAIN" => out.extend_from_slice(plain().as_bytes()),
-            "REPO" => out.extend_from_slice(repo().as_bytes()),
-            "WT" => out.extend_from_slice(wt().as_bytes()),
-            "PEER" => out.extend_from_slice(peer().as_bytes()),
-            "OUT" => out.extend_from_slice(outside().as_bytes()),
-            // A temp directory that no longer exists (outside any repo).
-            "GONE" => out.extend_from_slice(format!("{FIX}/gone").as_bytes()),
-            "HOME" => out.extend_from_slice(HOME.as_bytes()),
-            t if t.starts_with("X:") && t.len() == 4 => {
-                out.push(u8::from_str_radix(&t[2..], 16).ok()?)
-            }
-            _ => return None,
-        }
+    corpus_decode::decode(s, fixture_path, keep_empty)
+}
+
+/// Where the fixture-path tokens resolve: the simulated fixture tree. `None`
+/// on any other token.
+fn fixture_path(tok: &str) -> Option<String> {
+    match tok {
+        "PLAIN" => Some(plain()),
+        "REPO" => Some(repo()),
+        "WT" => Some(wt()),
+        "PEER" => Some(peer()),
+        "OUT" => Some(outside()),
+        // A temp directory that no longer exists (outside any repo).
+        "GONE" => Some(format!("{FIX}/gone")),
+        "HOME" => Some(HOME.to_owned()),
+        _ => None,
     }
-    out.extend_from_slice(rest.as_bytes());
-    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The token grammar, pinned on benign strings: a change to it shows here,
+/// not only in the agreement numbers.
+#[test]
+fn decode_tokens() {
+    // Ordinary text passes through, single braces included.
+    assert_eq!(decode("").as_deref(), Some(""));
+    assert_eq!(decode("ls -la {x} } {").as_deref(), Some("ls -la {x} } {"));
+    assert_eq!(decode("a}}b").as_deref(), Some("a}}b"));
+    // Newline, tab, a literal `{{` and a byte given in hex.
+    assert_eq!(decode("a{{NL}}b{{TAB}}c").as_deref(), Some("a\nb\tc"));
+    assert_eq!(decode("{{LB}}NL}}").as_deref(), Some("{{NL}}"));
+    assert_eq!(decode("{{X:41}}{{X:7e}}{{X:0a}}").as_deref(), Some("A~\n"));
+    assert_eq!(decode("{{X:ff}}").as_deref(), Some("\u{fffd}"));
+    // A `{` right after the opener is literal.
+    assert_eq!(decode("{{{NL}}").as_deref(), Some("{\n"));
+    assert_eq!(decode("{{{{X:41}}").as_deref(), Some("{{A"));
+    // The fixture paths.
+    assert_eq!(
+        decode("cd {{REPO}} && ls {{WT}} {{PEER}} {{PLAIN}} {{OUT}} {{GONE}} {{HOME}}").as_deref(),
+        Some(
+            format!(
+                "cd {} && ls {} {} {} {} {FIX}/gone {HOME}",
+                repo(),
+                wt(),
+                peer(),
+                plain(),
+                outside()
+            )
+            .as_str()
+        )
+    );
+    // The empty token: nothing, or a space in the alternate mode.
+    assert_eq!(decode("a{{}}b").as_deref(), Some("ab"));
+    assert_eq!(decode_with("a{{}}b", false).as_deref(), Some("ab"));
+    assert_eq!(decode_with("a{{}}b", true).as_deref(), Some("a b"));
+    // Malformed: an unknown token, a bad byte, an open token.
+    for bad in [
+        "{{NOPE}}",
+        "{{repo}}",
+        "{{X:zz}}",
+        "{{X:4}}",
+        "{{X:1234}}",
+        "ls {{NL}} {{NOPE}}",
+        "a{{NL",
+        "{{",
+    ] {
+        assert_eq!(decode(bad), None, "{bad:?}");
+        assert_eq!(decode_with(bad, true), None, "{bad:?}");
+    }
 }
 
 struct Row {
@@ -385,39 +427,48 @@ fn run(row: &Row, command: String, probe: &Fixture) -> Verdict {
     evaluate_with(&req, &cfg, probe)
 }
 
+/// Every row run through the fixture and classified, with the agreed and the
+/// judged count: what [`render`] reports.
+fn evaluate<'a>(rows: &'a [Row], probe: &Fixture) -> (Vec<Outcome<'a>>, usize, usize) {
+    let outcomes = rows
+        .iter()
+        .map(|row| {
+            let cmd =
+                decode(&row.cmd_raw).unwrap_or_else(|| panic!("line {}: bad token", row.line));
+            let v = run(row, cmd, probe);
+            let class = classify(row, v.decision, v.would, v.parse);
+            Outcome {
+                row,
+                class,
+                got: v.decision,
+                rule: v.rule,
+                would: v.would,
+                parse: v.parse,
+                unresolved: v.unresolved,
+            }
+        })
+        .collect::<Vec<_>>();
+    let judged = outcomes
+        .iter()
+        .filter(|o| o.class != Class::ReportOnly)
+        .count();
+    let agree = outcomes
+        .iter()
+        .filter(|o| matches!(o.class, Class::Agree | Class::AgreeWould | Class::AgreeWouldFires))
+        .count();
+    (outcomes, agree, judged)
+}
+
 #[test]
 fn corpus_agreement() {
     let probe = Fixture::new();
     let rows = rows();
     assert!(!rows.is_empty(), "corpus is empty");
-    let mut outcomes = Vec::new();
-    for row in &rows {
-        let cmd = decode(&row.cmd_raw).unwrap_or_else(|| panic!("line {}: bad token", row.line));
-        let v = run(row, cmd, &probe);
-        let class = classify(row, v.decision, v.would, v.parse);
-        outcomes.push(Outcome {
-            row,
-            class,
-            got: v.decision,
-            rule: v.rule,
-            would: v.would,
-            parse: v.parse,
-            unresolved: v.unresolved,
-        });
-    }
+    let (outcomes, agree, judged) = evaluate(&rows, &probe);
 
-    let judged: Vec<&Outcome> = outcomes
-        .iter()
-        .filter(|o| o.class != Class::ReportOnly)
-        .collect();
-    let agree = judged
-        .iter()
-        .filter(|o| matches!(o.class, Class::Agree | Class::AgreeWould | Class::AgreeWouldFires))
-        .count();
-    let report = render(&outcomes, agree, judged.len());
+    let report = render(&outcomes, agree, judged);
     if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
-        std::fs::write(path, &report).expect("write REPORT.md");
+        std::fs::write(REPORT, &report).expect("write REPORT.md");
     }
     eprintln!("{}", report.lines().take(40).collect::<Vec<_>>().join("\n"));
 
@@ -432,9 +483,8 @@ fn corpus_agreement() {
         false_blocks.join("\n")
     );
     assert!(
-        agree * 100 >= judged.len() * AGREEMENT_FLOOR_PERCENT,
-        "agreement {agree}/{} fell below {AGREEMENT_FLOOR_PERCENT}%",
-        judged.len()
+        agree * 100 >= judged * AGREEMENT_FLOOR_PERCENT,
+        "agreement {agree}/{judged} fell below {AGREEMENT_FLOOR_PERCENT}%"
     );
 }
 
@@ -582,6 +632,56 @@ fn cell(raw: &str) -> String {
         c = c.chars().take(107).collect::<String>() + "...";
     }
     c
+}
+
+/// loom-guard#84: `REPORT.md` is what a reviewer reads for "no class change
+/// for any existing row", so it has to be the report this tree generates. It
+/// is only ever written, under `UPDATE_CORPUS_REPORT`, so without this check
+/// a corpus change that skips the regeneration leaves every test green behind
+/// a stale report.
+#[test]
+fn committed_report_matches_corpus() {
+    if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
+        eprintln!("UPDATE_CORPUS_REPORT is set: rewriting the report, not comparing it");
+        return;
+    }
+    let probe = Fixture::new();
+    let rows = rows();
+    let (outcomes, agree, judged) = evaluate(&rows, &probe);
+    let generated = render(&outcomes, agree, judged);
+    let committed = std::fs::read_to_string(REPORT).expect("read committed REPORT.md");
+    assert!(
+        committed == generated,
+        "`tests/corpus/REPORT.md` is stale: it is not the report this tree generates. \
+         Regenerate it with `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.\n{}",
+        first_differences(&committed, &generated)
+    );
+}
+
+/// The first lines at which the committed and the generated report differ,
+/// for a failure message. Compared line for line: past an inserted or a
+/// dropped line the pairs are offset, so only the first few are shown.
+fn first_differences(committed: &str, generated: &str) -> String {
+    const LIMIT: usize = 5;
+    let mut s = String::from("first differing lines:\n");
+    let mut shown = 0;
+    for (n, (c, g)) in committed.lines().zip(generated.lines()).enumerate() {
+        if c == g {
+            continue;
+        }
+        let _ = writeln!(s, "  line {}:\n    committed: {c:?}\n    generated: {g:?}", n + 1);
+        shown += 1;
+        if shown == LIMIT {
+            break;
+        }
+    }
+    let (nc, ng) = (committed.lines().count(), generated.lines().count());
+    if nc != ng {
+        let _ = writeln!(s, "  committed has {nc} lines, generated has {ng}");
+    } else if shown == 0 {
+        let _ = writeln!(s, "  none: the difference is a trailing newline or a line ending");
+    }
+    s
 }
 
 /// The committed corpus files, read at run time so the check covers exactly

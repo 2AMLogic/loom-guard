@@ -30,9 +30,22 @@ pub enum Node {
     /// joined to what precedes it ([`Join`]). A `cd` in a later one holds
     /// for the rest of the chain, and is uncertain after.
     AndOr(Box<Node>, Vec<(Join, Node)>),
-    /// Alternatives that may or may not run (`if`/`case` arms, loop bodies).
-    /// What they change is uncertain afterwards.
-    Cond(Vec<Node>),
+    /// Alternatives whose bodies are walked independently, as in `case`.
+    Cond {
+        arms: Vec<(Node, bool, Fall)>,
+        may_skip: bool,
+    },
+    If {
+        condition: Box<Node>,
+        then: Box<Node>,
+        otherwise: Option<Box<Node>>,
+    },
+    Loop {
+        condition: Box<Node>,
+        body: Box<Node>,
+        until: bool,
+    },
+    Negated(Box<Node>),
     /// `cmd &`: runs in a child shell, in the background.
     Async(Box<Node>),
     /// `for var in words; do body; done`.
@@ -58,6 +71,18 @@ pub enum Node {
         construct: &'static str,
         words: Vec<Word>,
     },
+}
+
+/// What a `case` arm does after its body. Only an arm that falls through hands
+/// its stdin to the next arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fall {
+    /// `;;`, or the last arm.
+    No,
+    /// `;&`: the next arm's body runs next.
+    Always,
+    /// `;;&`: the remaining patterns are tested next.
+    Test,
 }
 
 /// How a later command of an `&&`/`||` chain is joined to what precedes it.
@@ -127,16 +152,14 @@ pub enum RedirectOp {
     Write,
     /// `>>`.
     Append,
-    /// `&>file` or `>&file`: both standard output descriptors.
+    /// `&>` opens stdout and copies it onto stderr.
     WriteBoth,
-    /// `&>>file`.
+    /// `&>>` does the same in append mode.
     AppendBoth,
     /// `<>`.
     ReadWrite,
     /// `<`.
     Read,
-    /// `>&word` / `<&word` with a word that is not an fd number.
-    Dup,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +178,14 @@ pub enum Redirect {
         from: Option<i32>,
         close_from: bool,
     },
+    /// A descriptor operand that needs expansion. Output duplication may
+    /// also name a file. A move's trailing dash is syntax in the original word.
+    DupWord {
+        fd: Option<i32>,
+        output: bool,
+        target: Word,
+        move_source: bool,
+    },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
         fd: Option<i32>,
@@ -166,13 +197,16 @@ pub enum Redirect {
     HereString { fd: Option<i32>, word: Word },
     /// `> >(cmd)` (`output`: the command reads what is written) or
     /// `< <(cmd)`.
+    /// `fd` is the descriptor the redirect replaces: the explicit left-hand
+    /// one, else the operator's default (0 for `<`, 1 for `>`), whichever way
+    /// the substitution itself points.
     ProcSub {
         fd: i32,
         node: Box<Node>,
         output: bool,
     },
     /// `{var}>out`: `inner` on an fd bash allocates (10 or above) and stores
-    /// in `var` once the redirection succeeds. It is never fd 0.
+    /// in `var`. A close uses the fd already held in the variable.
     NamedFd { var: FdVar, inner: Box<Redirect> },
 }
 
@@ -365,12 +399,18 @@ fn and_or(a: &ast::AndOrList, src: &str, blanked: &[NamedFd]) -> Node {
 }
 
 fn pipeline(p: &ast::Pipeline, src: &str, blanked: &[NamedFd]) -> Node {
-    if p.seq.len() == 1 {
+    let node = if p.seq.len() == 1 {
         // A lone command runs in the current shell (`cd x` sticks).
-        return command(&p.seq[0], src, blanked);
+        command(&p.seq[0], src, blanked)
+    } else {
+        // Every stage of a multi-stage pipeline runs in a subshell (no lastpipe).
+        Node::Pipeline(p.seq.iter().map(|c| command(c, src, blanked)).collect())
+    };
+    if p.bang {
+        Node::Negated(Box::new(node))
+    } else {
+        node
     }
-    // Every stage of a multi-stage pipeline runs in a subshell (no lastpipe).
-    Node::Pipeline(p.seq.iter().map(|c| command(c, src, blanked)).collect())
 }
 
 fn command(c: &Command, src: &str, blanked: &[NamedFd]) -> Node {
@@ -417,15 +457,15 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
             construct: "extended-test",
             words: vec![],
         },
-        CC::ArithmeticForClause(f) => Node::Cond(vec![list(&f.body.list, src, blanked)]),
+        CC::ArithmeticForClause(f) => Node::Cond {
+            arms: vec![(list(&f.body.list, src, blanked), true, Fall::No)],
+            may_skip: true,
+        },
         CC::BraceGroup(b) => list(&b.list, src, blanked),
         CC::Subshell(s) => Node::Child(Box::new(list(&s.list, src, blanked))),
         CC::ForClause(f) => Node::For {
             var: f.variable_name.clone(),
-            words: f
-                .values
-                .as_ref()
-                .map(|v| v.iter().map(|w| mk_word(&w.value)).collect()),
+            words: for_words(f, src),
             body: Box::new(list(&f.body.list, src, blanked)),
         },
         CC::CaseClause(c) => {
@@ -433,33 +473,96 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
                 construct: "case-value",
                 words: vec![mk_word(&c.value.value)],
             }];
+            let exits_after_match = c
+                .cases
+                .iter()
+                .all(|item| matches!(item.post_action, ast::CaseItemPostAction::ExitCase));
+            let mut may_skip = true;
             let arms = c
                 .cases
                 .iter()
-                .filter_map(|i| i.cmd.as_ref())
-                .map(|i| list(i, src, blanked))
+                .map(|item| {
+                    let mut matches = item
+                        .patterns
+                        .iter()
+                        .map(|p| case_match(&c.value.value, &p.value));
+                    let binding_reachable = !exits_after_match
+                        || (may_skip && matches.clone().any(|m| m != Some(false)));
+                    may_skip &= !exits_after_match || !matches.any(|m| m == Some(true));
+                    let body = item
+                        .cmd
+                        .as_ref()
+                        .map_or(Node::Seq(vec![]), |cmd| list(cmd, src, blanked));
+                    let fall = match item.post_action {
+                        ast::CaseItemPostAction::ExitCase => Fall::No,
+                        ast::CaseItemPostAction::UnconditionallyExecuteNextCaseItem => Fall::Always,
+                        ast::CaseItemPostAction::ContinueEvaluatingCases => Fall::Test,
+                    };
+                    (body, binding_reachable, fall)
+                })
                 .collect();
-            v.push(Node::Cond(arms));
+            v.push(Node::Cond { arms, may_skip });
             Node::Seq(v)
         }
         CC::IfClause(i) => {
-            // The first condition always runs; the rest may not.
-            let mut arms = vec![list(&i.then, src, blanked)];
-            for e in i.elses.iter().flatten() {
-                let mut arm = Vec::new();
-                if let Some(c) = &e.condition {
-                    arm.push(list(c, src, blanked));
-                }
-                arm.push(list(&e.body, src, blanked));
-                arms.push(Node::Seq(arm));
+            let mut otherwise = None;
+            for e in i.elses.iter().flatten().rev() {
+                let then = list(&e.body, src, blanked);
+                let arm = match &e.condition {
+                    Some(c) => Node::If {
+                        condition: Box::new(list(c, src, blanked)),
+                        then: Box::new(then),
+                        otherwise,
+                    },
+                    None => then,
+                };
+                otherwise = Some(Box::new(arm));
             }
-            Node::Seq(vec![list(&i.condition, src, blanked), Node::Cond(arms)])
+            Node::If {
+                condition: Box::new(list(&i.condition, src, blanked)),
+                then: Box::new(list(&i.then, src, blanked)),
+                otherwise,
+            }
         }
-        CC::WhileClause(w) | CC::UntilClause(w) => Node::Seq(vec![
-            list(&w.0, src, blanked),
-            Node::Cond(vec![list(&w.1.list, src, blanked)]),
-        ]),
+        CC::WhileClause(w) | CC::UntilClause(w) => Node::Loop {
+            condition: Box::new(list(&w.0, src, blanked)),
+            body: Box::new(list(&w.1.list, src, blanked)),
+            until: matches!(cc, CC::UntilClause(_)),
+        },
         CC::Coprocess(c) => Node::Child(Box::new(command(&c.body, src, blanked))),
+    }
+}
+
+/// The parser represents both an empty `in` list and implicit positional
+/// parameters as `None`. Recover the distinction from the parsed header.
+fn for_words(f: &ast::ForClauseCommand, src: &str) -> Option<Vec<Word>> {
+    if let Some(values) = &f.values {
+        return Some(values.iter().map(|w| mk_word(&w.value)).collect());
+    }
+    let header = src.get(f.loc.start.byte_offset..f.body.loc.start.byte_offset)?;
+    let tokens =
+        brush_parser::uncached_tokenize_str(header, &options().tokenizer_options()).ok()?;
+    tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Word(word, _) => Some(word.as_str()),
+            _ => None,
+        })
+        .nth(2)
+        .filter(|word| *word == "in")
+        .map(|_| Vec::new())
+}
+
+/// Mandatory matches for a catch-all or an exact plain word. When the plain
+/// words differ only in case, `nocasematch` can decide the outcome.
+fn case_match(value: &str, pattern: &str) -> Option<bool> {
+    let plain = |word: &str| word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if pattern == "*" || (value == pattern && plain(value)) {
+        Some(true)
+    } else if plain(value) && plain(pattern) && !value.eq_ignore_ascii_case(pattern) {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -535,11 +638,7 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
     }
 }
 
-fn is_fd_word(s: &str) -> bool {
-    s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
-}
-
-/// The explicit descriptor, or the default for this redirection operator.
+/// Use the explicit left-hand fd, or the default for this operator.
 fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     fd.unwrap_or(match kind {
         K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
@@ -547,14 +646,20 @@ fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     })
 }
 
-/// The descriptor a `>&word` / `<&word` copies, for a word bash reads as
-/// one: `-` closes, `N-` copies `N` and then closes it.
-fn dup_from(s: &str) -> (Option<i32>, bool) {
-    match s.strip_suffix('-') {
-        None => (s.parse().ok(), false),
-        Some("") => (None, false),
-        Some(n) => (n.parse().ok(), true),
+/// `-` closes the descriptor. A move strips the suffix written in the
+/// original operand before interpreting the expanded descriptor number.
+pub(crate) fn dup_from(s: &str, move_source: bool) -> Option<Option<i32>> {
+    let digits = if move_source {
+        s.strip_suffix('-')?
+    } else if s == "-" {
+        return Some(None);
+    } else {
+        s
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    Some(Some(digits.parse().ok()?))
 }
 
 /// `{f}>out`: the redirection `io` with the variable its fd goes to, when
@@ -675,10 +780,10 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                 from: Some(*n),
                 close_from: false,
             },
-            T::ProcessSubstitution(direction, sub) => Redirect::ProcSub {
+            T::ProcessSubstitution(sub_kind, sub) => Redirect::ProcSub {
                 fd: redirect_fd(*fd, kind),
                 node: Box::new(list(&sub.list, src, blanked)),
-                output: matches!(direction, ast::ProcessSubstitutionKind::Write),
+                output: matches!(sub_kind, ast::ProcessSubstitutionKind::Write),
             },
             T::Filename(w) | T::Duplicate(w) => {
                 let op = match kind {
@@ -687,22 +792,20 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                     K::ReadAndWrite => RedirectOp::ReadWrite,
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
-                        if is_fd_word(&w.value) {
-                            let (from, close_from) = dup_from(&w.value);
+                        let move_source = w.value != "-" && w.value.ends_with('-');
+                        if let Some(from) = dup_from(&w.value, move_source) {
                             return Redirect::FdDup {
                                 to: redirect_fd(*fd, kind),
                                 from,
-                                close_from,
+                                close_from: move_source,
                             };
                         }
-                        // `>&file` writes stdout and stderr to the file.
-                        if matches!(kind, K::DuplicateOutput) && fd.is_none() {
-                            RedirectOp::WriteBoth
-                        } else if matches!(kind, K::DuplicateOutput) {
-                            RedirectOp::Write
-                        } else {
-                            RedirectOp::Dup
-                        }
+                        return Redirect::DupWord {
+                            fd: *fd,
+                            output: matches!(kind, K::DuplicateOutput),
+                            target: mk_word(&w.value),
+                            move_source,
+                        };
                     }
                 };
                 Redirect::File {
@@ -933,6 +1036,7 @@ mod tests {
                 format!("{{{}{sub}}}{}", var.name, show(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
+            Redirect::DupWord { fd, target, .. } => format!("{fd:?}Dup{}", target.raw),
             Redirect::FdDup {
                 to,
                 from,
@@ -1201,7 +1305,8 @@ mod named_fd_tests {
                 format!("{{{}{sub}}}{}", var.name, redir(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
-            Redirect::FdDup { .. } => "dup".into(),
+            Redirect::DupWord { fd, target, .. } => format!("{fd:?}dup{}", target.raw),
+            Redirect::FdDup { to, .. } => format!("dup({to})"),
             Redirect::HereDoc {
                 fd, expand, body, ..
             } => format!("{fd:?}<<{expand:?}:{:?}", body.trim_end()),
@@ -1235,7 +1340,30 @@ mod named_fd_tests {
             }
             Node::Function(name, body) => format!("{name}() {}", render(body)),
             Node::For { var, body, .. } => format!("for {var} {}", render(body)),
-            Node::Cond(v) => format!("cond({})", render(&Node::Seq(v.clone()))),
+            Node::Cond { arms, .. } => format!(
+                "cond({})",
+                arms.iter()
+                    .map(|(arm, ..)| render(arm))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            Node::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let mut arms = render(then);
+                if let Some(otherwise) = otherwise {
+                    arms.push_str("; ");
+                    arms.push_str(&render(otherwise));
+                }
+                format!("{}; cond({arms})", render(condition))
+            }
+            Node::Loop {
+                condition, body, ..
+            } => {
+                format!("{}; cond({})", render(condition), render(body))
+            }
             Node::Opaque { construct, .. } => construct.to_string(),
             other => format!("{other:?}").chars().take(30).collect::<String>(),
         }
@@ -1280,7 +1408,7 @@ mod named_fd_tests {
             ("for i in 1; do :; done {fd}>>out", "{ for i :; } {fd}NoneAppendout"),
             (
                 "if false; then :; elif true; then :; else :; fi {fd}>|out",
-                "{ false; cond(:; true; :; :); } {fd}NoneWriteout",
+                "{ false; cond(:; true; cond(:; :)); } {fd}NoneWriteout",
             ),
             (
                 "case $x in x) : ;; y) : ;; esac {fd}<>out",
@@ -1293,7 +1421,7 @@ mod named_fd_tests {
             ("{ :; } {f}\\\n>/dev/null", "{ :; } {f}NoneWrite/dev/null"),
             ("{ :; } {f}>\\\n/dev/null", "{ :; } {f}NoneWrite/dev/null"),
             ("{ :; } {f}>\t/dev/null", "{ :; } {f}NoneWrite/dev/null"),
-            ("{ :; } {f}>&2", "{ :; } {f}dup"),
+            ("{ :; } {f}>&2", "{ :; } {f}dup(1)"),
             ("{ :; } {f}<<<word", "{ :; } {f}<<<word"),
             ("{ :; } {f}> >(cat)", "{ :; } {f}procsub(true)"),
             ("{ :; } {f}< <(cat)", "{ :; } {f}procsub(false)"),
@@ -1412,7 +1540,7 @@ mod named_fd_tests {
     #[test]
     fn a_redirected_subshell_is_a_subshell_of_the_redirected_body() {
         assert_eq!(shape("( echo ) >out"), "({ echo; } NoneWriteout)");
-        assert_eq!(shape("( echo ) 2>&1 </dev/null"), "({ echo; } dup NoneRead/dev/null)");
+        assert_eq!(shape("( echo ) 2>&1 </dev/null"), "({ echo; } dup(2) NoneRead/dev/null)");
         assert_eq!(shape("{ echo; } >out"), "{ echo; } NoneWriteout");
         assert_eq!(shape("coproc c { echo; } >out"), "({ echo; } NoneWriteout)");
     }

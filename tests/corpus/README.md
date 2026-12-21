@@ -58,8 +58,10 @@ both are permitted. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`,
 from Loom) carries its log-mode `would=deny` again.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
-newline, `{{REPO}}` the fixture's primary checkout, and so on); `tests/corpus.rs`
-decodes them at run time. Never add a decoded row to this directory.
+newline, `{{REPO}}` the fixture's primary checkout, and so on);
+`tests/support/corpus_decode.rs` decodes them at run time, for `tests/corpus.rs`
+and the latency example (`examples/latency.rs`) alike. Never add a decoded row
+to this directory.
 
 `tests/corpus.rs` runs every row through `evaluate_with` against a simulated
 fixture (no filesystem access) and classifies the result. `REPORT.md` is that
@@ -68,6 +70,10 @@ classification; regenerate it with:
 ```sh
 UPDATE_CORPUS_REPORT=1 cargo test --test corpus
 ```
+
+`committed_report_matches_corpus` (in `tests/corpus.rs`) renders the report again
+and fails while `REPORT.md` differs from it, naming the first differing lines,
+so a corpus change that skips the regeneration does not pass CI.
 
 The agreement test fails only if an enforced (non-log) rule blocks a row the
 bash guard allows (excluding `status=open-bug` rows), or if agreement drops
