@@ -14,7 +14,7 @@
 //! entered. Configuration arrives resolved ([`config::Config`]).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -255,9 +255,13 @@ enum Frame {
     /// `${…}`: its `}` closes it, and `<<` inside it is not a heredoc.
     /// `quoted` is true when opened inside `"…"` (where `'` is literal).
     Param { start: usize, quoted: bool },
-    /// `$((…))`, opened at its `$`, with its own `(` still unclosed: `(` and
-    /// `)` are arithmetic and `<<` a shift, so nothing in it nests.
-    Arith { start: usize, parens: usize },
+    /// Arithmetic expansion or command. Both read `<<` as a shift. Only the
+    /// command parser recurses through the expression's grouping parentheses.
+    Arith {
+        start: usize,
+        parens: usize,
+        command: bool,
+    },
     /// `$(…)` or `` `…` ``: code, ended by the `)` or `` ` `` that takes depth
     /// below `level`.
     Sub { level: usize, backtick: bool },
@@ -336,6 +340,64 @@ fn skip_line_continuations(b: &[u8], mut at: usize) -> usize {
     at
 }
 
+/// For a possible arithmetic command, the close of the inner `(` must be
+/// immediately followed by another `)`. Otherwise both openers are subshells.
+/// Remember the answer for nested parentheses as we pass them, including
+/// unmatched ones, so a run of ambiguous openers needs only one lookahead.
+fn arithmetic_pair(b: &[u8], inner: usize, pairs: &mut HashMap<usize, bool>) -> bool {
+    if let Some(&paired) = pairs.get(&inner) {
+        return paired;
+    }
+    // Each entry holds the opener and its closing byte. An ANSI-C string
+    // uses its '$' as the opener, to distinguish its escapes from plain ''.
+    let mut stack = vec![(inner, b')')];
+    let mut at = inner + 1;
+    while let (Some(&c), Some(&(open, close))) = (b.get(at), stack.last()) {
+        if c == close {
+            stack.pop();
+            if close == b')' {
+                let paired = b.get(at + 1) == Some(&b')');
+                if open == inner {
+                    return paired;
+                }
+                pairs.insert(open, paired);
+            }
+        } else if c == b'\\' && (close != b'\'' || b[open] == b'$') {
+            at += 1;
+        } else if close != b'\'' {
+            let quoted = matches!(close, b'"' | b'`');
+            match c {
+                b'$' => match b.get(at + 1) {
+                    Some(b'{') => {
+                        stack.push((at + 1, b'}'));
+                        at += 1;
+                    }
+                    Some(b'(') => {
+                        stack.push((at + 1, b')'));
+                        at += 1;
+                    }
+                    Some(b'\'') if !quoted => {
+                        stack.push((at, b'\''));
+                        at += 1;
+                    }
+                    _ => {}
+                },
+                b'(' if close == b')' => stack.push((at, b')')),
+                b'\'' | b'"' if !quoted => stack.push((at, c)),
+                b'`' => stack.push((at, c)),
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    for (open, close) in stack {
+        if close == b')' {
+            pairs.insert(open, false);
+        }
+    }
+    false
+}
+
 /// Opens one nesting level inside a quote or arithmetic. The level belongs to
 /// the construct it sits in, so that is where the cut of an over-deep segment
 /// starts and the head kept parses on its own.
@@ -355,6 +417,8 @@ fn open(depth: &mut usize, start_at_zero: &mut usize, stack: &mut Vec<Frame>, fr
 /// depth is counted as the shell reads it: a bracket inside `'…'` or `"…"` is
 /// text, and nothing in `$((…))` nests (its `<<` is a shift); only code put
 /// inside a quote (`"$( { … } )"`, `` "`{ … }`" ``) and `${…}` open there.
+/// In a `((…))` command or `for ((…))` header, shifts have the same meaning
+/// but grouping parentheses count toward the command parser's depth limit.
 /// Depth errs high (a `case` arm's `)` lowers it, never below zero). A segment
 /// ends at a newline or a control operator (`;`, `&`, `|`, and the
 /// two-character `&&`, `||`, `|&`, `;;`, `;&`) met at depth zero outside
@@ -390,6 +454,7 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
     let mut i = 0;
     let mut word_start = true;
     let mut pending: Vec<PendingHereDoc> = Vec::new();
+    let mut arithmetic_pairs = HashMap::new();
     // The quotes and expansions being read, innermost last.
     let mut stack: Vec<Frame> = Vec::new();
     let over = |depth: usize, start_at_zero: usize, seg: &mut Segment| {
@@ -447,13 +512,14 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
             stack.push(Frame::Arith {
                 start: i,
                 parens: 0,
+                command: false,
             });
             i += 3;
             word_start = false;
             continue;
         }
         let mut popped = false;
-        match stack.last().copied() {
+        match stack.last_mut() {
             Some(Frame::Single) => {
                 if c == b'\'' {
                     stack.pop();
@@ -471,6 +537,34 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
                     popped = true;
                 }
             }
+            Some(Frame::Arith {
+                parens, command, ..
+            }) if c == b'(' => {
+                *parens += 1;
+                if *command {
+                    depth += 1;
+                }
+            }
+            Some(Frame::Arith {
+                parens, command, ..
+            }) if c == b')' => {
+                if *parens > 0 {
+                    *parens -= 1;
+                    if *command {
+                        depth = depth.saturating_sub(1);
+                    }
+                } else {
+                    // A lone ')' also ends an incomplete expansion.
+                    if *command {
+                        depth = depth.saturating_sub(2);
+                    }
+                    stack.pop();
+                    popped = true;
+                    if next == Some(b')') {
+                        i += 1;
+                    }
+                }
+            }
             Some(Frame::Double(_)) | Some(Frame::Param { .. }) | Some(Frame::Arith { .. }) => {
                 let arith = matches!(stack.last(), Some(Frame::Arith { .. }));
                 let param = matches!(stack.last(), Some(Frame::Param { .. }));
@@ -478,27 +572,6 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
                     matches!(stack.last(), Some(Frame::Param { quoted: false, .. }));
                 match c {
                     b'\\' => i += 1,
-                    b'(' if arith => {
-                        if let Some(Frame::Arith { parens, .. }) = stack.last_mut() {
-                            *parens += 1;
-                        }
-                    }
-                    b')' if arith
-                        && matches!(stack.last(), Some(Frame::Arith { parens: 1.., .. })) =>
-                    {
-                        if let Some(Frame::Arith { parens, .. }) = stack.last_mut() {
-                            *parens -= 1;
-                        }
-                    }
-                    // `))` closes the arithmetic; a lone `)` is taken as its
-                    // end too, so nothing after it is left unread.
-                    b')' if arith => {
-                        stack.pop();
-                        popped = true;
-                        if next == Some(b')') {
-                            i += 1;
-                        }
-                    }
                     b'}' if param => {
                         depth = depth.saturating_sub(1);
                         stack.pop();
@@ -607,7 +680,7 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
                 }
                 b'\\' => {
                     i += 2;
-                    word_start = false;
+                    word_start &= next == Some(b'\n');
                     continue;
                 }
                 b'$' => {
@@ -654,6 +727,23 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
                         start_at_zero = i;
                     }
                     depth += 1;
+                    if c == b'(' && word_start {
+                        let inner = skip_line_continuations(b, i + 1);
+                        if b.get(inner) == Some(&b'(')
+                            && arithmetic_pair(b, inner, &mut arithmetic_pairs)
+                        {
+                            stack.push(Frame::Arith {
+                                start: i,
+                                parens: 0,
+                                command: true,
+                            });
+                            depth += 1;
+                            over(depth, start_at_zero, &mut seg);
+                            i = inner + 1;
+                            word_start = false;
+                            continue;
+                        }
+                    }
                 }
                 b'`' if matches!(stack.last(), Some(Frame::Sub { backtick: true, .. })) => {
                     depth = depth.saturating_sub(1)
@@ -711,8 +801,21 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
                         _ => {}
                     }
                     over(depth, start_at_zero, &mut seg);
+                    // A reserved word can touch the opener (e.g. `for((…))`).
+                    word_start = b.get(skip_line_continuations(b, end)) == Some(&b'(')
+                        && matches!(
+                            &src[i..end],
+                            "if" | "elif"
+                                | "then"
+                                | "else"
+                                | "while"
+                                | "until"
+                                | "do"
+                                | "for"
+                                | "time"
+                                | "coproc"
+                        );
                     i = end;
-                    word_start = false;
                     continue;
                 }
                 _ => {}
@@ -731,7 +834,7 @@ fn scan_heredocs(src: &str, mode: UnicodeDelimMode) -> ScanResult {
         word_start = !popped
             && matches!(
                 c,
-                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!'
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'!' | b'`'
             );
         i += 1;
     }
@@ -1541,6 +1644,52 @@ mod tests {
         );
         // `<<<` is a here-string, not a heredoc.
         assert_eq!(scan("cat <<< x\ny").len(), 2);
+    }
+
+    #[test]
+    fn scan_arithmetic_commands_and_nested_subshells() {
+        for head in [
+            "(( 1 << 2 ))",
+            "((n<<=2))",
+            "(( (1 + 2) << 2 ))",
+            "(( n = \"$(printf '%s' ')')\" << 2 ))",
+            "(( n = ${value:-')'} << 2 ))",
+            "(\\\n( 1 << 2 ))",
+            "for (( i = 1 << 2; i < 9; i++ )); do :; done",
+            "for((i = 1 << 2; i < 9; i++)); do :; done",
+            "for\\\n((i = 1 << 2; i < 9; i++)); do :; done",
+            "if (( 1 << 2 )); then :; fi",
+            "x=$( (( 1 << 2 )); echo done )",
+            r#"echo "$( (( 1 << 2 )) )""#,
+        ] {
+            let src = format!("{head}\nx\n2\ny");
+            let parts: Vec<_> = scan(&src).iter().map(|s| &src[s.start..s.end]).collect();
+            assert_eq!(parts, [head, "x", "2", "y"]);
+        }
+        for head in [
+            "((cat <<E) | cat)",
+            "( (cat <<E) | cat)",
+            "((printf '%s' '))'; cat <<E) | cat)",
+            "cat <((cat <<E))",
+        ] {
+            let doc = format!("{head}\nx\nE");
+            let src = format!("{doc}\ny");
+            let parts: Vec<_> = scan(&src).iter().map(|s| &src[s.start..s.end]).collect();
+            assert_eq!(parts, [doc.as_str(), "y"]);
+        }
+    }
+
+    #[test]
+    fn scan_bounds_grouping_in_arithmetic_commands() {
+        // brush-parser recurses on these parentheses in a command, even
+        // though the same grouping in an arithmetic expansion is just text.
+        let grouped = format!("{}1{}", "(".repeat(MAX_NESTING), ")".repeat(MAX_NESTING));
+        let src = format!("(( {grouped} << 2 ))\nprintf done");
+        assert_eq!(without_deep_segments(&src).as_deref(), Some(":\nprintf done"));
+
+        // Exercise the cached negative answers when none of the openers match.
+        let unclosed = "(".repeat(MAX_OPENERS + 1);
+        assert_eq!(without_deep_segments(&unclosed).as_deref(), Some(":"));
     }
 
     #[test]

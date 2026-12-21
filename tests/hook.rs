@@ -43,6 +43,25 @@ fn run_as(cwd: &str, env: &[(&str, &str)], command: &str, args: &[&str]) -> (i32
 }
 
 #[test]
+fn arithmetic_commands_preserve_later_segments() {
+    let rf = ["rm -r", "f /"].concat();
+    let count = loom_guard::MAX_OPENERS + 1;
+    let deep = format!("{}:{}", "{ ".repeat(count), "; }".repeat(count));
+    for head in ["((1 << 2))", "for ((i = 1 << 2; i < 9; i++)); do :; done"] {
+        let cmd = format!("{head}\n{deep}\n{rf}");
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0, "{head}");
+        assert!(stdout.contains("\"deny\""), "{head}: {stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0, "{head}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{head}: {stdout}");
+        assert_eq!(v["rule"], "catastrophic:rm-root", "{head}: {stdout}");
+        assert_eq!(v["parse"], "failed", "{head}: {stdout}");
+    }
+}
+
+#[test]
 fn deep_nesting_exits_zero_with_no_output() {
     for (open, close) in [
         ("{ ", "; }"),

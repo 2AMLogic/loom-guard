@@ -50,6 +50,12 @@ every decoded command is unchanged.
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
+The eight `loom-guard#117` rows exercise standalone arithmetic commands and
+arithmetic `for` headers before an ANSI-C quoted here-document. Each form
+has a left-shift case and a control. Four rows end in the encoded catastrophic
+command and expect its deny. The other four end in a read of a fixture
+variable, which records in log mode whether the walker reached the last line.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):
