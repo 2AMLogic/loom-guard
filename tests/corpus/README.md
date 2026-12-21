@@ -58,8 +58,10 @@ both are permitted. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`,
 from Loom) carries its log-mode `would=deny` again.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
-newline, `{{REPO}}` the fixture's primary checkout, and so on); `tests/corpus.rs`
-decodes them at run time. Never add a decoded row to this directory.
+newline, `{{REPO}}` the fixture's primary checkout, and so on);
+`tests/support/corpus_decode.rs` decodes them at run time, for `tests/corpus.rs`
+and the latency example (`examples/latency.rs`) alike. Never add a decoded row
+to this directory.
 
 `tests/corpus.rs` runs every row through `evaluate_with` against a simulated
 fixture (no filesystem access) and classifies the result. `REPORT.md` is that

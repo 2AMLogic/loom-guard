@@ -100,7 +100,7 @@ pub enum Stdin {
     /// A heredoc or here-string body, or the literal output of an
     /// `echo`/`printf` stage piped in.
     Text(String),
-    /// Something is fed, but its text is not known.
+    /// The walker cannot read the input text, including when the fd is closed.
     Unknown,
     /// Several inputs can reach this reader. An untracked input is possible
     /// when a path has no binding or exceeds the limit on retained texts.
@@ -206,6 +206,25 @@ impl ChainExits {
     }
 }
 
+/// What the walker knows about a command's exit status and a failed cd's
+/// target, which is used to judge a guarded command from a speculative cwd.
+#[derive(Default)]
+struct CommandOutcome {
+    status: Option<bool>,
+    failed_cd: Option<String>,
+}
+
+impl CommandOutcome {
+    fn join(self, other: Self) -> Self {
+        Self {
+            status: self.status.filter(|_| self.status == other.status),
+            failed_cd: self
+                .failed_cd
+                .filter(|target| other.failed_cd.as_ref() == Some(target)),
+        }
+    }
+}
+
 /// One simple command that would execute.
 #[derive(Debug, Clone)]
 pub struct Invocation {
@@ -224,6 +243,9 @@ pub struct Invocation {
     /// later stage: as that stage itself, or inside a compound stage or a
     /// function called as one.
     pub piped_from: Option<String>,
+    /// Other reachable producer names when the preceding stage may dispatch
+    /// to either a function or a peeled command.
+    pub piped_from_alternatives: Vec<String>,
     /// Whether argv carries input only known at run time (`xargs`, `find
     /// -exec`'s `{}`), beyond the unresolved words themselves.
     pub runtime_args: bool,
@@ -244,6 +266,7 @@ impl Invocation {
             writes: vec![],
             stdin: None,
             piped_from: None,
+            piped_from_alternatives: Vec::new(),
             runtime_args: false,
             xargs_input: None,
             speculative: false,
@@ -548,11 +571,11 @@ pub fn walk(
         physical,
         created: HashSet::new(),
         cd_chained: false,
-        failed_cd: None,
+        outcome: CommandOutcome::default(),
         missing_cd: false,
         last_missing: None,
     };
-    w.node(root, &mut scope, None);
+    w.node(root, &mut scope, &[]);
     w.out
 }
 
@@ -569,10 +592,9 @@ struct Walker<'a> {
     /// is missing fails it, unless something this walk cannot see creates it:
     /// see `missing_cd`.
     cd_chained: bool,
-    /// Set by a `cd` that cannot enter its target, and by `eval` and `source`
-    /// for a payload that ends with one. `simple` reads it as soon as the
-    /// command is walked, so it is never set between commands.
-    failed_cd: Option<String>,
+    /// Set by a failed `cd`, or by `eval` and `source` for their payload.
+    /// Consumed as soon as the invocation finishes.
+    outcome: CommandOutcome,
     /// A `cd` in the chain being walked has a target that does not exist.
     missing_cd: bool,
     /// The target of the most recent such `cd`.
@@ -608,8 +630,8 @@ pub fn is_interpreter(name: &str) -> bool {
 }
 
 /// What a simple command hands on: its known stdout (for a pipe or an
-/// output process substitution) and its name.
-type Feed = Option<(Stdin, String)>;
+/// output process substitution) and its possible producer names.
+type Feed = Option<(Stdin, Vec<String>)>;
 
 impl Walker<'_> {
     /// A directory this command made before using it.
@@ -636,15 +658,26 @@ impl Walker<'_> {
 
     /// A compound pipeline stage keeps its stdin in the scope's fd 0.
     /// `from` names its preceding stage for the invocations inside it.
-    /// Returns the target of a `cd` that cannot be entered when that failure
-    /// is the status of the last command that ran in this shell.
-    fn node(&mut self, n: &Node, sc: &mut Scope, from: Option<&str>) -> Option<String> {
+    /// Returns the reachable exit status and any failed-cd target.
+    fn node(&mut self, n: &Node, sc: &mut Scope, from: &[String]) -> CommandOutcome {
         match n {
-            Node::Simple(s) => self.simple(s, sc, None, from.map(str::to_owned)).1,
+            Node::Simple(s) => {
+                let status = known_status(n, sc);
+                let mut outcome = self.simple(s, sc, None, from).1;
+                outcome.status = outcome.status.or(status);
+                outcome
+            }
             Node::Seq(v) => {
-                let mut last = None;
+                let mut last = CommandOutcome::default();
+                let mut known = true;
                 for c in v {
                     last = self.node(c, sc, from);
+                    known &= last.status.is_some();
+                }
+                // A command of unknown status could leave a function early
+                // (for instance via return). Keep the enclosing status open.
+                if !known {
+                    last.status = None;
                 }
                 last
             }
@@ -653,20 +686,12 @@ impl Walker<'_> {
                 // the cd worked; the rest is judged from where it started.
                 let outer_missing = std::mem::take(&mut self.missing_cd);
                 self.cd_chained = matches!(first.as_ref(), Node::Simple(_));
-                let first_status = known_status(first, sc);
                 let mut last = self.node(first, sc, from);
                 self.cd_chained = false;
-                let first_status = if matches!(first.as_ref(), Node::Simple(_))
-                    && last.is_some()
-                    && !self.missing_cd
-                {
-                    Some(false)
-                } else {
-                    first_status
-                };
-                let mut exits = ChainExits::after(FlowState::from_scope(sc), first_status);
+                let mut exits = ChainExits::after(FlowState::from_scope(sc), last.status);
+                let mut known = last.status.is_some();
                 let mut path = sc.clone();
-                let mut as_if = Self::as_if(&path, last.clone());
+                let mut as_if = Self::as_if(&path, last.failed_cd.clone());
                 for (i, (join, c)) in rest.iter().enumerate() {
                     self.cd_chained = i + 1 < rest.len() && matches!(c, Node::Simple(_));
                     let reachable = match join {
@@ -700,20 +725,17 @@ impl Walker<'_> {
                         path.set_stdin(before.stdin.clone());
                         path.functions = before.functions.clone();
                     }
-                    let status = known_status(c, &path);
-                    last = self.node(c, &mut path, from);
+                    let outcome = self.node(c, &mut path, from);
                     if reachable.is_some() {
-                        let status =
-                            if matches!(c, Node::Simple(_)) && last.is_some() && !self.missing_cd {
-                                Some(false)
-                            } else {
-                                status
-                            };
-                        exits
-                            .record(*join, ChainExits::after(FlowState::from_scope(&path), status));
+                        exits.record(
+                            *join,
+                            ChainExits::after(FlowState::from_scope(&path), outcome.status),
+                        );
+                        known &= outcome.status.is_some();
+                        last = outcome;
                     }
                     self.cd_chained = false;
-                    as_if = Self::as_if(&path, last.clone());
+                    as_if = Self::as_if(&path, last.failed_cd.clone());
                 }
                 if std::mem::replace(&mut self.missing_cd, outer_missing) {
                     // Whether the cd worked is not known after the chain: the
@@ -733,6 +755,14 @@ impl Walker<'_> {
                 // Keep the existing cwd analysis separately from the reachable
                 // exits used for stdin and function definitions.
                 sc.maybe_cwd = path.maybe_cwd.clone();
+                last.status = match (known, exits.success.is_some(), exits.failure.is_some()) {
+                    (true, true, false) => Some(true),
+                    (true, false, true) => Some(false),
+                    _ => None,
+                };
+                if last.status == Some(true) {
+                    last.failed_cd = None;
+                }
                 let flow = exits
                     .success
                     .into_iter()
@@ -792,7 +822,7 @@ impl Walker<'_> {
                 }
                 sc.functions = FunctionDefs::join(&definitions);
                 sc.merge_effects(outcomes, Stdin::join(inputs));
-                None
+                CommandOutcome::default()
             }
             Node::If {
                 condition,
@@ -821,7 +851,7 @@ impl Walker<'_> {
                     None => FunctionDefs::join([&yes.functions, &no.functions]),
                 };
                 sc.merge_effects(vec![yes, no], stdin);
-                None
+                CommandOutcome::default()
             }
             Node::Loop {
                 condition,
@@ -839,13 +869,16 @@ impl Walker<'_> {
                     _ => Stdin::join([sc.stdin(), inner.stdin()]),
                 };
                 sc.merge(vec![inner], stdin);
-                None
+                CommandOutcome::default()
             }
-            Node::Negated(body) => self.node(body, sc, from),
+            Node::Negated(body) => CommandOutcome {
+                status: self.node(body, sc, from).status.map(|success| !success),
+                failed_cd: None,
+            },
             Node::Async(c) => {
                 let mut inner = sc.clone();
                 self.node(c, &mut inner, from);
-                None
+                CommandOutcome::default()
             }
             // A subshell's status is its last command's; its cwd is not kept.
             Node::Child(c) => {
@@ -854,44 +887,46 @@ impl Walker<'_> {
             }
             Node::For { var, words, body } => {
                 self.for_loop(var, words.as_deref(), body, sc, from);
-                None
+                CommandOutcome::default()
             }
             Node::Pipeline(stages) => {
                 let mut feed: Feed = None;
                 for (i, st) in stages.iter().enumerate() {
                     let mut inner = sc.clone();
                     let (stdin, from) = match feed.take() {
-                        Some((s, f)) => (Some(s), Some(f)),
-                        None if i > 0 => (Some(Stdin::Unknown), None),
-                        None => (None, None),
+                        Some((s, f)) => (Some(s), f),
+                        None if i > 0 => (Some(Stdin::Unknown), Vec::new()),
+                        None => (None, Vec::new()),
                     };
                     feed = match st {
-                        Node::Simple(s) => self.simple(s, &mut inner, stdin, from).0,
+                        Node::Simple(s) => self.simple(s, &mut inner, stdin, &from).0,
                         other => {
                             // Install the pipe at entry so a bare `exec` can
                             // replace fd 0 for the commands that follow it.
                             if let Some(stdin) = stdin {
                                 inner.fds.insert(0, stdin);
                             }
-                            self.node(other, &mut inner, from.as_deref());
+                            self.node(other, &mut inner, &from);
                             None
                         }
                     };
                 }
-                None
+                CommandOutcome::default()
             }
             Node::Redirected(body, redirs) => {
                 let r = self.redirects(redirs, sc, None);
                 let start = self.out.invocations.len();
-                let last = if r.fds.contains_key(&0) {
-                    sc.with_stdin(r.stdin, |sc| self.node(body, sc, from))
+                // Only a redirection that binds fd 0 replaces the enclosing
+                // input (a pipe, or an `exec`'d descriptor) for the body.
+                let mut last = if let Some(input) = r.fds.get(&0).cloned() {
+                    sc.with_stdin(Some(input), |sc| self.node(body, sc, from))
                 } else {
                     self.node(body, sc, from)
                 };
                 for p in r.out_procsubs {
                     let mut inner = sc.clone();
                     inner.fds.insert(0, Stdin::Unknown);
-                    self.node(&p, &mut inner, None);
+                    self.node(&p, &mut inner, &[]);
                 }
                 // A group's redirect applies to every command in it; give it
                 // to the first so a rule sees it once.
@@ -902,6 +937,9 @@ impl Walker<'_> {
                     inv.writes = r.writes;
                     self.out.invocations.push(inv);
                 }
+                if r.fails {
+                    last.status = None;
+                }
                 last
             }
             Node::Function(name, body) => {
@@ -909,7 +947,10 @@ impl Walker<'_> {
                     .bodies
                     .insert(name.clone(), vec![Rc::new((**body).clone())]);
                 sc.functions.optional.remove(name);
-                None
+                CommandOutcome {
+                    status: Some(true),
+                    ..CommandOutcome::default()
+                }
             }
             Node::Opaque {
                 construct: _,
@@ -918,7 +959,7 @@ impl Walker<'_> {
                 for w in words {
                     self.word_subs(w, sc);
                 }
-                None
+                CommandOutcome::default()
             }
         }
     }
@@ -929,7 +970,7 @@ impl Walker<'_> {
         words: Option<&[Word]>,
         body: &Node,
         sc: &mut Scope,
-        from: Option<&str>,
+        from: &[String],
     ) {
         let mut values: Option<Vec<String>> = Some(Vec::new());
         match words {
@@ -996,28 +1037,28 @@ impl Walker<'_> {
         sc: &mut Scope,
         same_shell: bool,
         class: &'static str,
-    ) -> Option<String> {
+    ) -> CommandOutcome {
         if self.depth >= MAX_DEPTH {
             self.out.note("nesting-depth");
-            return None;
+            return CommandOutcome::default();
         }
         match crate::normalize_heredoc_delimiters_all(src) {
             crate::NormalizedHeredocs::Single(norm) => match parse::parse_program_raw(&norm) {
                 Ok(n) => {
                     self.depth += 1;
                     let last = if same_shell {
-                        self.node(&n, sc, None)
+                        self.node(&n, sc, &[])
                     } else {
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
-                        None
+                        self.node(&n, &mut inner, &[]);
+                        CommandOutcome::default()
                     };
                     self.depth -= 1;
                     last
                 }
                 Err(_) => {
                     self.out.note(class);
-                    None
+                    CommandOutcome::default()
                 }
             },
             crate::NormalizedHeredocs::Ambiguous(candidates) => {
@@ -1034,7 +1075,7 @@ impl Walker<'_> {
                     if let Ok(n) = parsed {
                         any_parsed = true;
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.node(&n, &mut inner, &[]);
                         if same_shell {
                             outcomes.push(inner);
                         }
@@ -1051,7 +1092,7 @@ impl Walker<'_> {
                         sc.merge(it.collect(), stdin);
                     }
                 }
-                None
+                CommandOutcome::default()
             }
         }
     }
@@ -1151,14 +1192,11 @@ impl Walker<'_> {
 
     /// Resolve redirects. `stdin` is what the command reads before them: a
     /// pipe, or an enclosing group's document.
-    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope, stdin: Option<Stdin>) -> Redirs {
+    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope, stdin: Option<&Stdin>) -> Redirs {
         let mut r = Redirs::default();
-        // Bash assigns named descriptors in redirect order on this command.
-        let mut named_inputs = HashMap::new();
+        // Track bindings whose descriptor number Bash allocates at runtime.
+        let mut named_inputs: HashMap<&str, Stdin> = HashMap::new();
         for red in rs {
-            // `{var}>out`: an fd bash allocates (10 or above) and stores in
-            // `var`. The subscript's substitutions run now; the variable
-            // changes once the command's words are expanded.
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
@@ -1168,69 +1206,91 @@ impl Walker<'_> {
                 }
                 red => (None, red),
             };
-            let (to, input) = match red {
+            let mut dup = None;
+            let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc);
-                    let a = self.resolve(target, sc);
-                    let path = self.abs(&a, sc);
-                    match op {
-                        RedirectOp::Write | RedirectOp::Append | RedirectOp::ReadWrite => {
-                            match &path {
-                                None => self.out.note("redirect-target"),
-                                Some(p) => {
-                                    let parent = p.rsplit_once('/').map_or("/", |(d, _)| {
-                                        if d.is_empty() {
-                                            "/"
-                                        } else {
-                                            d
-                                        }
-                                    });
-                                    if !self.dir_exists(parent) && !parent.starts_with("/dev") {
-                                        r.fails = true;
-                                    }
-                                }
-                            }
-                            r.writes.push(Target {
-                                path,
-                                raw: target.raw.clone(),
-                            });
-                        }
-                        RedirectOp::Read if var.is_none() && (fd.is_none() || *fd == Some(0)) => {
-                            if let Some(p) = &path {
-                                if !(self.exists)(p) && !sc.files.contains_key(p) {
-                                    r.fails = true;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    let target = self.resolve(target, sc);
                     let to = fd.unwrap_or(match op {
-                        RedirectOp::Write | RedirectOp::Append => 1,
-                        _ => 0,
+                        RedirectOp::Read | RedirectOp::ReadWrite => 0,
+                        _ => 1,
                     });
-                    let input = match (op, target.parts.as_deref()) {
-                        (RedirectOp::Dup, Some([Part::Var(name, _)])) => named_inputs
-                            .get(name.as_str())
-                            .cloned()
-                            .unwrap_or(Stdin::Unknown),
-                        _ => Stdin::Unknown,
+                    if matches!(op, RedirectOp::Read) {
+                        if var.is_none() && to == 0 {
+                            if let Some(path) = self.abs(&target, sc) {
+                                r.fails |= !(self.exists)(&path) && !sc.files.contains_key(&path);
+                            }
+                        }
+                    } else {
+                        self.record_redirect_write(&mut r, &target, sc);
+                        if matches!(op, RedirectOp::WriteBoth | RedirectOp::AppendBoth) {
+                            r.fds.insert(2, Stdin::Unknown);
+                        }
+                    }
+                    (to, Stdin::Unknown)
+                }
+                Redirect::DupWord {
+                    fd,
+                    output,
+                    target,
+                    move_source,
+                } => {
+                    self.word_subs(target, sc);
+                    let to = fd.unwrap_or(if *output { 1 } else { 0 });
+                    let source = match (move_source, target.parts.as_deref()) {
+                        (false, Some([Part::Var(name, _)])) => Some(name.as_str()),
+                        (true, Some([Part::Var(name, _), Part::Lit { text, .. }]))
+                            if text == "-" =>
+                        {
+                            Some(name.as_str())
+                        }
+                        _ => None,
                     };
-                    (to, input)
+                    let named_input = source.and_then(|name| {
+                        if *move_source {
+                            named_inputs.remove(name)
+                        } else {
+                            named_inputs.get(name).cloned()
+                        }
+                    });
+                    if let Some(input) = named_input {
+                        (to, input)
+                    } else {
+                        let target = self.resolve(target, sc);
+                        dup = target
+                            .as_str()
+                            .and_then(|text| parse::dup_from(text, *move_source))
+                            .map(|from| (from, *move_source));
+                        if dup.is_none() && *output && !move_source {
+                            self.record_redirect_write(&mut r, &target, sc);
+                            if matches!(fd, None | Some(1)) && var.is_none() {
+                                // `>&file` and `1>&file` both redirect stdout and stderr.
+                                r.fds.insert(2, Stdin::Unknown);
+                            }
+                        }
+                        (to, Stdin::Unknown)
+                    }
                 }
                 Redirect::FdDup {
                     to: 0,
                     from: Some(0),
                     close_from: false,
                 } if var.is_none() => {
-                    // The invocation still reads fd 0, but duplicating it onto
-                    // itself does not arrange to restore it after the command.
-                    if r.stdin.is_none() {
-                        r.stdin = Some(held(&r, sc, &stdin, 0));
+                    // `0<&0` leaves fd 0 as it was: the command still reads it,
+                    // but nothing arranges to restore it afterwards, so it is
+                    // not recorded as a binding of its own.
+                    if !r.fds.contains_key(&0) {
+                        r.inherited = Some(r.held(0, sc, stdin));
                     }
                     continue;
                 }
-                Redirect::FdDup { to, from, .. } => {
-                    (*to, from.map_or(Stdin::Unknown, |n| held(&r, sc, &stdin, n)))
+                Redirect::FdDup {
+                    to,
+                    from,
+                    close_from,
+                } => {
+                    dup = Some((*from, *close_from));
+                    (*to, Stdin::Unknown)
                 }
                 Redirect::HereDoc {
                     fd,
@@ -1274,23 +1334,50 @@ impl Walker<'_> {
                         r.out_procsubs.push((**node).clone());
                     } else {
                         let mut inner = sc.clone();
-                        self.node(node, &mut inner, None);
+                        self.node(node, &mut inner, &[]);
                     }
                     (*fd, Stdin::Unknown)
                 }
                 Redirect::NamedFd { .. } => continue, // unwrapped above
             };
 
+            let mut moved_from = None;
+            if let Some((from, close_from)) = dup {
+                if let Some(from) = from {
+                    if var.is_none() && to == 0 && from == 0 {
+                        // `0<&0-`, or a copy whose source expands to 0: Bash
+                        // makes no change to fd 0 (the move closes nothing),
+                        // so it is not a binding to restore. Keep any binding
+                        // an earlier redirect in the list set.
+                        if !r.fds.contains_key(&0) {
+                            r.inherited = Some(r.held(0, sc, stdin));
+                        }
+                        continue;
+                    }
+                    input = r.held(from, sc, stdin);
+                    if close_from && (var.is_some() || from != to) {
+                        moved_from = Some(from);
+                    }
+                } else if let Some(var) = var {
+                    // Closing a named fd uses its current value without assigning it.
+                    if writes_scalar(var) == Some(true) {
+                        named_inputs.remove(var.name.as_str());
+                        if let Some(fd) =
+                            sc.vars.get(&var.name).and_then(|value| value.parse().ok())
+                        {
+                            r.fds.insert(fd, Stdin::Unknown);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             // Read the source before rebinding the destination (including `{f}<&$f`).
             if let Some(var) = var {
                 let scalar = writes_scalar(var);
                 if scalar != Some(false) && !sc.readonly.contains(&var.name) {
                     let name = var.name.as_str();
-                    // Later operands see the allocated number. Closing an fd
-                    // through its variable uses the value without assigning it.
-                    if !matches!(red, Redirect::FdDup { from: None, .. }) {
-                        sc.vars.remove(name);
-                    }
+                    sc.vars.remove(name);
                     if scalar == Some(true) {
                         named_inputs.insert(name, input);
                     } else {
@@ -1298,18 +1385,30 @@ impl Walker<'_> {
                     }
                 }
             } else {
-                bind(&mut r, to, input);
+                r.fds.insert(to, input);
             }
-            if let Redirect::FdDup {
-                from: Some(n),
-                close_from: true,
-                ..
-            } = red
-            {
-                bind(&mut r, *n, Stdin::Unknown);
+            if let Some(from) = moved_from {
+                r.fds.insert(from, Stdin::Unknown);
             }
         }
         r
+    }
+
+    fn record_redirect_write(&mut self, r: &mut Redirs, target: &Arg, sc: &Scope) {
+        let path = self.abs(target, sc);
+        match &path {
+            None => self.out.note("redirect-target"),
+            Some(p) => {
+                let parent = p
+                    .rsplit_once('/')
+                    .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+                r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
+            }
+        }
+        r.writes.push(Target {
+            path,
+            raw: target.raw.clone(),
+        });
     }
 
     /// Walk one simple command. Returns what it feeds a following pipeline
@@ -1321,8 +1420,8 @@ impl Walker<'_> {
         s: &Simple,
         sc: &mut Scope,
         piped: Option<Stdin>,
-        from: Option<String>,
-    ) -> (Feed, Option<String>) {
+        from: &[String],
+    ) -> (Feed, CommandOutcome) {
         // After a failed-cd chain the cwd may be either of two directories:
         // judge the command from the other one too, on a scope that is
         // dropped afterwards.
@@ -1336,10 +1435,12 @@ impl Walker<'_> {
             other.cwd = Some(target);
             other.spelled = None;
             let start = self.out.invocations.len();
-            self.simple_at(s, &mut other, piped.clone(), from.clone());
+            let (_, alternate) = self.simple_at(s, &mut other, piped.clone(), from);
             for inv in &mut self.out.invocations[start..] {
                 inv.speculative = true;
             }
+            let (feed, outcome) = self.simple_at(s, sc, piped, from);
+            return (feed, outcome.join(alternate));
         }
         self.simple_at(s, sc, piped, from)
     }
@@ -1349,8 +1450,8 @@ impl Walker<'_> {
         s: &Simple,
         sc: &mut Scope,
         piped: Option<Stdin>,
-        from: Option<String>,
-    ) -> (Feed, Option<String>) {
+        from: &[String],
+    ) -> (Feed, CommandOutcome) {
         // Substitutions run first, in the current cwd.
         for a in &s.assigns {
             if let Some(v) = &a.value {
@@ -1362,7 +1463,7 @@ impl Walker<'_> {
         }
         for p in &s.procsubs {
             let mut inner = sc.clone();
-            self.node(p, &mut inner, None);
+            self.node(p, &mut inner, &[]);
         }
         let assigns: Vec<(String, Arg)> = s
             .assigns
@@ -1395,7 +1496,7 @@ impl Walker<'_> {
         } else {
             &mut *sc
         };
-        let mut r = self.redirects(&s.redirects, redirect_scope, piped.clone());
+        let mut r = self.redirects(&s.redirects, redirect_scope, piped.as_ref());
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
@@ -1408,15 +1509,25 @@ impl Walker<'_> {
                 inv.writes = r.writes;
                 self.out.invocations.push(inv);
             }
-            return (None, None);
+            return (None, CommandOutcome::default());
         }
 
         let local_stdin = r.fds.contains_key(&0) || piped.is_some();
+        // Inherit the enclosing input or persistent stdin when fd 0 was left alone.
+        let stdin = r
+            .fds
+            .get(&0)
+            .cloned()
+            .or(r.inherited.take())
+            .or(piped)
+            .or_else(|| sc.fds.get(&0).cloned());
+
         let mut inv = Invocation::new(argv, sc.cwd.clone());
         inv.assigns = assigns;
         inv.writes = std::mem::take(&mut r.writes);
-        inv.stdin = r.stdin.take().or(piped).or_else(|| sc.fds.get(&0).cloned());
-        inv.piped_from = from;
+        inv.stdin = stdin;
+        inv.piped_from = from.first().cloned();
+        inv.piped_from_alternatives = from.iter().skip(1).cloned().collect();
         let mut extra = Vec::new();
         // A function of that name runs before any launcher or builtin does,
         // with its arguments as they are. If its definition may not have run,
@@ -1449,14 +1560,20 @@ impl Walker<'_> {
             .and_then(Arg::as_str)
             .filter(|_| inv.via.is_empty())
             .and_then(|n| sc.functions.bodies.get(n).cloned());
-        let (mut feed, mut failed_cd) = self.invoke(&inv, sc, &r, local_stdin, func.as_deref());
+        let (mut feed, mut outcome) = self.invoke(&inv, sc, &r, local_stdin, func.as_deref(), from);
+        let mut alternative_producer = None;
         // Apply both dispatch outcomes from the same starting scope, then
         // join their results before walking the next command: what the call
         // hands a pipeline, and whether it failed, hold only if both do.
         if let Some((alt, mut alt_sc)) = alternative {
-            let (alt_feed, alt_failed) = self.invoke(&alt, &mut alt_sc, &r, local_stdin, None);
+            let (alt_feed, alt_outcome) =
+                self.invoke(&alt, &mut alt_sc, &r, local_stdin, None, from);
+            alternative_producer = alt
+                .name()
+                .filter(|n| Some(*n) != name.as_deref())
+                .map(str::to_owned);
             feed = Stdin::join([feed, alt_feed]);
-            failed_cd = failed_cd.filter(|_| alt_failed.is_some());
+            outcome = outcome.join(alt_outcome);
             let fds = sc
                 .fds
                 .keys()
@@ -1492,9 +1609,13 @@ impl Walker<'_> {
         for p in r.out_procsubs {
             let mut inner = sc.clone();
             inner.fds.insert(0, piped_out.clone());
-            self.node(&p, &mut inner, None);
+            self.node(&p, &mut inner, &[]);
         }
-        (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), failed_cd)
+        // The peeled name is first, as in the ordinary builtin path. Both
+        // names travel with the joined stdin to the next pipeline stage.
+        let producers: Vec<String> = alternative_producer.into_iter().chain(name).collect();
+        let feed = (!producers.is_empty()).then(|| (feed.unwrap_or(Stdin::Unknown), producers));
+        (feed, outcome)
     }
 
     fn invoke(
@@ -1504,19 +1625,20 @@ impl Walker<'_> {
         redirects: &Redirs,
         local_stdin: bool,
         function: Option<&[Rc<Node>]>,
-    ) -> (Option<Stdin>, Option<String>) {
+        from: &[String],
+    ) -> (Option<Stdin>, CommandOutcome) {
         let mut run = |sc: &mut Scope| {
             if redirects.fails && matches!(inv.name(), Some("cd" | "pushd" | "popd")) {
                 // An unavailable redirect stops the command. Its cwd effect
                 // is uncertain if the redirect becomes available.
                 self.out.note("cd-target");
                 sc.cwd = None;
-                (None, None)
+                (None, CommandOutcome::default())
             } else if let Some(bodies) = function {
-                (None, self.call(bodies, sc, inv.piped_from.as_deref()))
+                (None, self.call(bodies, sc, from))
             } else {
                 let feed = self.semantics(inv, sc);
-                (feed, self.failed_cd.take())
+                (feed, std::mem::take(&mut self.outcome))
             }
         };
         // A command with stdin of its own, a pipe or a redirect on it, runs
@@ -1527,7 +1649,7 @@ impl Walker<'_> {
         // xargs has already taken stdin for its arguments.
         let temporary_stdin =
             local_stdin || (sc.fds.contains_key(&0) && inv.via.contains(&"xargs"));
-        let outcome = if temporary_stdin {
+        let (feed, mut outcome) = if temporary_stdin {
             sc.with_stdin(inv.stdin.clone(), run)
         } else {
             run(sc)
@@ -1541,16 +1663,19 @@ impl Walker<'_> {
             sc.fds
                 .extend(redirects.fds.iter().map(|(fd, input)| (*fd, input.clone())));
         }
-        outcome
+        if redirects.fails {
+            outcome.status = None;
+        }
+        (feed, outcome)
     }
 
     /// Run a shell function's body in the caller's shell, where it reads
     /// what a pipeline hands the call: `from` names the stage before it.
     /// Returns what [`Walker::node`] does for the body.
-    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope, from: Option<&str>) -> Option<String> {
+    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope, from: &[String]) -> CommandOutcome {
         if self.depth >= MAX_DEPTH {
             self.out.note("function-recursion");
-            return None;
+            return CommandOutcome::default();
         }
         self.depth += 1;
         let last = if let [body] = bodies {
@@ -1565,7 +1690,7 @@ impl Walker<'_> {
             let stdin =
                 Stdin::join(std::iter::once(sc.stdin()).chain(outcomes.iter().map(Scope::stdin)));
             sc.merge(outcomes, stdin);
-            None
+            CommandOutcome::default()
         };
         self.depth -= 1;
         last
@@ -1628,7 +1753,7 @@ impl Walker<'_> {
                 let script = args.first().and_then(|a| inv.path(a));
                 match script.and_then(|p| sc.files.get(&p).cloned()) {
                     // The payload runs in this shell: its last command decides the status.
-                    Some(src) => self.failed_cd = self.payload(&src, sc, true, "shell-payload"),
+                    Some(src) => self.outcome = self.payload(&src, sc, true, "shell-payload"),
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
@@ -1643,7 +1768,7 @@ impl Walker<'_> {
             "eval" => {
                 if args.iter().all(|a| a.text.is_some()) {
                     let src: Vec<&str> = args.iter().filter_map(Arg::as_str).collect();
-                    self.failed_cd = self.payload(&src.join(" "), sc, true, "eval-payload");
+                    self.outcome = self.payload(&src.join(" "), sc, true, "eval-payload");
                 } else {
                     self.out.note("eval-computed");
                 }
@@ -1839,7 +1964,10 @@ impl Walker<'_> {
             if self.dir_exists(&target) {
                 // Not a directory, or one this process cannot enter: bash's
                 // cd fails and keeps the cwd.
-                self.failed_cd = Some(target);
+                self.outcome = CommandOutcome {
+                    status: Some(false),
+                    failed_cd: Some(target),
+                };
                 return;
             }
             if !self.cd_chained {
@@ -1854,7 +1982,10 @@ impl Walker<'_> {
             // something this walk cannot see created the target: the chain
             // leaves the cwd unknown.
             self.last_missing = Some(target.clone());
-            self.failed_cd = Some(target);
+            self.outcome = CommandOutcome {
+                status: None,
+                failed_cd: Some(target),
+            };
             self.missing_cd = true;
             return;
         }
@@ -2422,36 +2553,31 @@ impl Walker<'_> {
 #[derive(Default)]
 struct Redirs {
     writes: Vec<Target>,
-    stdin: Option<Stdin>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
     out_procsubs: Vec<Node>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
-    /// `<<<` on it, or unknown. A later `<&N` on the same command copies
+    /// `<<<` on it, or unknown. An absent entry leaves the fd inherited.
+    /// A later `<&N` on the same command copies
     /// it, and a bare `exec` keeps it for the rest of the shell.
     fds: HashMap<i32, Stdin>,
+    /// What the command reads after `0<&0`: fd 0 as it already was, which
+    /// is not a binding to restore, so it stays out of `fds`.
+    inherited: Option<Stdin>,
 }
 
-/// Descriptor `n` comes to hold `text`: the command's stdin when `n` is 0.
-fn bind(r: &mut Redirs, n: i32, text: Stdin) {
-    r.fds.insert(n, text.clone());
-    if n == 0 {
-        r.stdin = Some(text);
+impl Redirs {
+    /// A copy reads the latest binding, falling back to the incoming pipe
+    /// for fd 0 or a descriptor kept open by exec.
+    fn held(&self, fd: i32, sc: &Scope, stdin: Option<&Stdin>) -> Stdin {
+        self.fds
+            .get(&fd)
+            .or(if fd == 0 { stdin } else { None })
+            .or_else(|| sc.fds.get(&fd))
+            .cloned()
+            .unwrap_or(Stdin::Unknown)
     }
-}
-
-/// What descriptor `n` holds when a redirect copies it (`<&N`): what an
-/// earlier redirect of the same command bound it to, else what the command
-/// reads (for descriptor 0), else what a bare `exec` bound it to in this
-/// shell. A descriptor the guard cannot follow holds text it cannot read.
-fn held(r: &Redirs, sc: &Scope, stdin: &Option<Stdin>, n: i32) -> Stdin {
-    r.fds
-        .get(&n)
-        .cloned()
-        .or_else(|| if n == 0 { stdin.clone() } else { None })
-        .or_else(|| sc.fds.get(&n).cloned())
-        .unwrap_or(Stdin::Unknown)
 }
 
 /// Whether `{name[subscript]}` assigns element 0, which `$name` reads: `Some`
@@ -2852,6 +2978,38 @@ mod tests {
         assert!(names(&w).contains(&"rm -rf e".to_string()), "{:?}", names(&w));
         let w = run("ssh h 'rm -rf f'", "/s");
         assert!(names(&w).contains(&"rm -rf f".to_string()), "{:?}", names(&w));
+    }
+
+    #[test]
+    fn heredoc_on_a_non_std_fd_still_visits_its_substitutions() {
+        // Bash expands an unquoted-delimiter body whatever fd it feeds.
+        let w = run("cat 3<<EOF\n$(touch a)\nEOF", "/s");
+        assert!(names(&w).contains(&"touch a".to_string()), "{:?}", names(&w));
+        let w = run("cat 3<<EOF\n`touch b`\nEOF", "/s");
+        assert!(names(&w).contains(&"touch b".to_string()), "{:?}", names(&w));
+        let w = run("cd /a && cat 3<<EOF\n$(touch c)\nEOF", "/s");
+        assert_eq!(cwd_of(&w, "touch c").as_deref(), Some("/a"));
+        // A quoted delimiter keeps the body literal.
+        let w = run("cat 3<<'EOF'\n$(touch d)\nEOF", "/s");
+        assert!(!names(&w).contains(&"touch d".to_string()), "{:?}", names(&w));
+        assert!(w.unresolved.is_empty(), "{:?}", w.unresolved);
+        // The body is not the command's stdin: a shell does not read it.
+        fn bash(w: &Walk) -> &Invocation {
+            w.invocations
+                .iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap()
+        }
+        let w = run("bash 3<<EOF\ntouch e\nEOF", "/s");
+        assert_eq!(names(&w), ["bash".to_string()]);
+        assert_eq!(bash(&w).stdin, None);
+        let w = run("bash <<EOF\ntouch f\nEOF", "/s");
+        assert!(names(&w).contains(&"touch f".to_string()), "{:?}", names(&w));
+        assert_eq!(bash(&w).stdin, Some(Stdin::Text("touch f\n".into())));
+        // A body the walker cannot parse is recorded, not skipped.
+        let deep = format!("{}touch g{}", "$(".repeat(33), ")".repeat(33));
+        let w = run(&format!("cat 3<<EOF\n{deep}\nEOF"), "/s");
+        assert!(w.unresolved.contains(&"nested-parse-error"), "{:?}", w.unresolved);
     }
 
     #[test]
@@ -3390,6 +3548,36 @@ mod tests {
     }
 
     #[test]
+    fn output_duplication_records_filenames_with_a_quoted_or_expanded_dash() {
+        for src in [
+            r#"echo marker >&"2-""#,
+            r#"echo marker >&2"-""#,
+            r#"file=2-; echo marker >&"$file""#,
+            r#"file=2-; { echo marker; } >&"$file""#,
+        ] {
+            let w = run(src, "/s");
+            let writes = &w.invocations[0].writes;
+            assert_eq!(writes.len(), 1, "{src}");
+            assert_eq!(writes[0].path.as_deref(), Some("/s/2-"), "{src}");
+        }
+    }
+
+    #[test]
+    fn input_duplication_moves_only_with_a_dash_in_the_original_syntax() {
+        let text = Stdin::Text("marker".into());
+        for (src, expected) in [
+            (r#"fd=3-; cat 3<<<marker <&"$fd""#, Stdin::Unknown),
+            (r#"cat 3<<<marker <&"3-""#, Stdin::Unknown),
+            (r#"fd=3; cat 3<<<marker <&"$fd"-"#, text.clone()),
+            (r#"fd=3; cat 3<<<marker 4<&"$fd"- <&4"#, text),
+            (r#"fd=3; cat 3<<<marker 4<&"$fd"- <&3"#, Stdin::Unknown),
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(w.invocations[0].stdin.as_ref(), Some(&expected), "{src}");
+        }
+    }
+
+    #[test]
     fn a_bare_exec_rebinds_stdin_inside_a_compound_stage() {
         for stage in [
             "if true; then exec <<<'replacement'; read -r value; fi",
@@ -3431,6 +3619,50 @@ mod tests {
                 .map(|text| Some(Stdin::Text(text.into())))
                 .collect();
             assert_eq!(inputs, expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn redirected_stage_reads_the_final_binding_of_fd_zero() {
+        let pipe = Stdin::Text("pipe_marker\n".into());
+        let replacement = Stdin::Text("replacement".into());
+        for (redirs, expected) in [
+            ("2>/dev/null", &pipe),
+            ("<>/dev/null", &Stdin::Unknown),
+            ("0<>/dev/null", &Stdin::Unknown),
+            ("<<<replacement 0>/dev/null", &Stdin::Unknown),
+            ("<&-", &Stdin::Unknown),
+            ("3<&0-", &Stdin::Unknown),
+            ("{saved}<&0-", &Stdin::Unknown),
+            ("3<&0- <&3", &pipe),
+            ("0<&0-", &pipe),
+            ("{zero}<&-", &Stdin::Unknown),
+            ("3<&\"$zero\"-", &Stdin::Unknown),
+            ("<&\"$unknown\"", &Stdin::Unknown),
+            ("{zero}</dev/null <&\"$zero\"", &Stdin::Unknown),
+            ("3<<<replacement 0>&\"$fd\"", &replacement),
+            ("2<&0 &>/dev/null <&2", &Stdin::Unknown),
+            ("2<&0 >&/dev/null <&2", &Stdin::Unknown),
+            ("2<&0 1>&/dev/null <&2", &Stdin::Unknown),
+            ("3<&0 <>/dev/null <&3", &pipe),
+            ("3</dev/null <&\"$fd\"", &Stdin::Unknown),
+            ("3<<<replacement <&\"$fd\"", &replacement),
+            ("< <(echo replacement)", &Stdin::Unknown),
+            ("3< <(echo replacement)", &pipe),
+            ("3<<<replacement 3< <(echo other) <&3", &Stdin::Unknown),
+            ("0> >(true)", &Stdin::Unknown),
+            ("< <(echo other) <<<replacement", &replacement),
+        ] {
+            for stage in ["{ cat; }", "( cat )"] {
+                let src = format!("fd=3; zero=0; echo pipe_marker | {stage} {redirs}");
+                let w = run(&src, "/s");
+                let cat = w
+                    .invocations
+                    .iter()
+                    .find(|i| i.name() == Some("cat"))
+                    .unwrap();
+                assert_eq!(cat.stdin.as_ref(), Some(expected), "{src}");
+            }
         }
     }
 
@@ -3540,6 +3772,53 @@ mod tests {
     }
 
     #[test]
+    fn a_redirected_pipeline_stage_keeps_the_pipe_unless_fd_0_is_redirected() {
+        for src in [
+            "echo 'touch a' | { cat; } >/dev/null",
+            "echo 'touch a' | ( cat ) >/dev/null",
+            "echo 'touch a' | { cat; } 2>/dev/null",
+            "echo 'touch a' | ( cat ) >out 2>&1",
+            "echo 'touch a' | { cat; } {f}</s/f",
+            "echo 'touch a' | ( cat ) 3>/dev/null",
+            "echo 'touch a' | { cat; } >/dev/null &",
+            "echo 'touch a' | { cat; } 0<&0",
+            "echo 'touch a' | ( cat ) <&0",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["echo touch a", "cat"], "{src:?}");
+            assert_eq!(w.invocations[1].stdin, Some(Stdin::Text("touch a\n".into())), "{src:?}");
+        }
+        for src in [
+            "echo 'touch a' | { sh; } >/dev/null",
+            "echo 'touch a' | ( sh ) 2>/dev/null",
+            "echo 'touch a' | { sh; } >/dev/null &",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["echo touch a", "touch a", "sh"], "{src:?}");
+        }
+        let w = run("cat <<'EOF' > >({ sh; } 2>/dev/null)\ntouch a\nEOF\n", "/s");
+        assert_eq!(names(&w), ["cat", "touch a", "sh"]);
+        for src in [
+            "echo 'touch a' | { cat; } </s/f",
+            "echo 'touch a' | ( cat ) </s/f",
+            "echo 'touch a' | { cat; } >/dev/null </s/f",
+            "echo 'touch a' | { cat; } </s/f 2>/dev/null",
+            "echo 'touch a' | ( cat ) 0</s/f",
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["echo touch a", "cat"], "{src:?}");
+            assert_eq!(w.invocations[1].stdin, Some(Stdin::Unknown), "{src:?}");
+        }
+        let w = run("echo 'touch a' | { sh; } >/dev/null <<'EOF'\ntouch b\nEOF", "/s");
+        assert_eq!(names(&w), ["echo touch a", "touch b", "sh"]);
+        let w = run("echo 'touch a' | ( sh ) <<< 'touch b'", "/s");
+        assert_eq!(names(&w), ["echo touch a", "touch b", "sh"]);
+        let w = run("echo 'touch a' | { cat; } 3<<<'touch b' <&3", "/s");
+        assert_eq!(names(&w), ["echo touch a", "cat"]);
+        assert_eq!(w.invocations[1].stdin, Some(Stdin::Text("touch b".into())));
+    }
+
+    #[test]
     fn only_a_temporary_stdin_redirect_restores_the_callers_stdin() {
         for (setup, command) in [
             ("f() { exec <<<'updated'; }; ", "f"),
@@ -3557,6 +3836,31 @@ mod tests {
                 let after = w.invocations.last().unwrap();
                 assert_eq!(after.name(), Some("read"), "{src}");
                 assert_eq!(after.stdin, Some(Stdin::Text(expected.into())), "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_that_moves_fd_0_onto_itself_does_not_restore_stdin_after_an_inner_exec() {
+        // Bash 5.2: the self-redirection changes nothing, so the `exec`
+        // inside the group replaces stdin for the reader that follows it.
+        for redirect in ["0<&0-", "0<&$z", "<&0-", "0<&0"] {
+            for group in ["{ exec <<<after; }", "( exec <<<after )"] {
+                let src = format!("z=0; echo before | {{ {group} {redirect}; cat; }}");
+                let w = run(&src, "/s");
+                let cat = w
+                    .invocations
+                    .iter()
+                    .rev()
+                    .find(|i| i.name() == Some("cat"))
+                    .unwrap();
+                // A subshell's exec never reaches the parent; a group's does.
+                let expected = if group.starts_with('(') {
+                    "before\n"
+                } else {
+                    "after"
+                };
+                assert_eq!(cat.stdin, Some(Stdin::Text(expected.into())), "{src}");
             }
         }
     }
@@ -3966,22 +4270,68 @@ mod tests {
         assert!(input.texts().iter().any(|t| t == "caller"), "{input:?}");
     }
 
+    #[test]
+    fn a_functions_exit_status_comes_from_the_command_that_runs() {
+        for (body, expected) in [
+            ("! cd /unenterable", "entry"),
+            ("true || cd /unenterable", "entry"),
+            ("cd /unenterable", "fallback"),
+            ("false && cd /unenterable", "fallback"),
+        ] {
+            for call in ["f", "true && f"] {
+                let src = format!(
+                    "exec <<<entry; f() {{ {body}; }}; {call} || exec <<<fallback; read after"
+                );
+                let w = run(&src, "/s");
+                let read = w
+                    .invocations
+                    .iter()
+                    .find(|i| i.name() == Some("read"))
+                    .unwrap();
+                assert_eq!(read.stdin, Some(Stdin::Text(expected.into())), "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_uncertain_function_exit_preserves_both_inputs() {
+        for body in [
+            "condition || cd /unenterable",
+            "return 1; true",
+            "return 1 || true",
+        ] {
+            let src =
+                format!("exec <<<entry; f() {{ {body}; }}; f || exec <<<fallback; read after");
+            let w = run(&src, "/s");
+            let read = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("read"))
+                .unwrap();
+            assert_eq!(read.stdin.as_ref().unwrap().texts(), ["entry", "fallback"], "{src}");
+        }
+    }
+
     /// A pipeline fed by an optional function keeps the builtin's text next to
     /// the function's silence.
     #[test]
     fn an_optional_function_keeps_the_builtins_output_for_a_pipeline() {
-        let w = run(
-            "if condition; then command() { :; }; fi; command echo sample | read after",
-            "/s",
-        );
-        let read = w
-            .invocations
-            .iter()
-            .find(|i| i.name() == Some("read"))
-            .unwrap();
-        let input = read.stdin.as_ref().unwrap();
-        assert!(input.texts().iter().any(|t| t.starts_with("sample")), "{input:?}");
-        assert!(input.has_unknown(), "{input:?}");
+        for stage in ["read after", "{ read after; }", "f"] {
+            let w = run(
+                &format!("f() {{ read after; }}; if condition; then command() {{ :; }}; fi; command echo sample | {stage}"),
+                "/s",
+            );
+            let read = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("read"))
+                .unwrap();
+            let input = read.stdin.as_ref().unwrap();
+            assert!(input.texts().iter().any(|t| t.starts_with("sample")), "{input:?}");
+            assert!(input.has_unknown(), "{input:?}");
+            assert_eq!(read.piped_from.as_deref(), Some("echo"), "{stage}");
+            assert_eq!(read.piped_from_alternatives, ["command"], "{stage}");
+        }
     }
 
     #[test]

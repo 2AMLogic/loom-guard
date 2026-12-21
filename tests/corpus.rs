@@ -29,6 +29,9 @@ use loom_guard::{
     evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict,
 };
 
+#[path = "support/corpus_decode.rs"]
+mod corpus_decode;
+
 const FIX: &str = "/var/tmp/guard-corpus.fx";
 const HOME: &str = "/home/agent";
 /// Rows that must agree (decision, or `would` for a log-mode rule). Raise it
@@ -194,40 +197,74 @@ fn decode(s: &str) -> Option<String> {
 /// trips a catastrophic-tier rule this way holds the phrase literally, with
 /// no break in it.
 fn decode_with(s: &str, keep_empty: bool) -> Option<String> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("{{") {
-        out.extend_from_slice(&rest.as_bytes()[..i]);
-        rest = &rest[i + 2..];
-        while let Some(r) = rest.strip_prefix('{') {
-            out.push(b'{');
-            rest = r;
-        }
-        let j = rest.find("}}")?;
-        let tok = &rest[..j];
-        rest = &rest[j + 2..];
-        match tok {
-            "" if keep_empty => out.push(b' '),
-            "" => {}
-            "NL" => out.push(b'\n'),
-            "TAB" => out.push(b'\t'),
-            "LB" => out.extend_from_slice(b"{{"),
-            "PLAIN" => out.extend_from_slice(plain().as_bytes()),
-            "REPO" => out.extend_from_slice(repo().as_bytes()),
-            "WT" => out.extend_from_slice(wt().as_bytes()),
-            "PEER" => out.extend_from_slice(peer().as_bytes()),
-            "OUT" => out.extend_from_slice(outside().as_bytes()),
-            // A temp directory that no longer exists (outside any repo).
-            "GONE" => out.extend_from_slice(format!("{FIX}/gone").as_bytes()),
-            "HOME" => out.extend_from_slice(HOME.as_bytes()),
-            t if t.starts_with("X:") && t.len() == 4 => {
-                out.push(u8::from_str_radix(&t[2..], 16).ok()?)
-            }
-            _ => return None,
-        }
+    corpus_decode::decode(s, fixture_path, keep_empty)
+}
+
+/// Where the fixture-path tokens resolve: the simulated fixture tree. `None`
+/// on any other token.
+fn fixture_path(tok: &str) -> Option<String> {
+    match tok {
+        "PLAIN" => Some(plain()),
+        "REPO" => Some(repo()),
+        "WT" => Some(wt()),
+        "PEER" => Some(peer()),
+        "OUT" => Some(outside()),
+        // A temp directory that no longer exists (outside any repo).
+        "GONE" => Some(format!("{FIX}/gone")),
+        "HOME" => Some(HOME.to_owned()),
+        _ => None,
     }
-    out.extend_from_slice(rest.as_bytes());
-    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The token grammar, pinned on benign strings: a change to it shows here,
+/// not only in the agreement numbers.
+#[test]
+fn decode_tokens() {
+    // Ordinary text passes through, single braces included.
+    assert_eq!(decode("").as_deref(), Some(""));
+    assert_eq!(decode("ls -la {x} } {").as_deref(), Some("ls -la {x} } {"));
+    assert_eq!(decode("a}}b").as_deref(), Some("a}}b"));
+    // Newline, tab, a literal `{{` and a byte given in hex.
+    assert_eq!(decode("a{{NL}}b{{TAB}}c").as_deref(), Some("a\nb\tc"));
+    assert_eq!(decode("{{LB}}NL}}").as_deref(), Some("{{NL}}"));
+    assert_eq!(decode("{{X:41}}{{X:7e}}{{X:0a}}").as_deref(), Some("A~\n"));
+    assert_eq!(decode("{{X:ff}}").as_deref(), Some("\u{fffd}"));
+    // A `{` right after the opener is literal.
+    assert_eq!(decode("{{{NL}}").as_deref(), Some("{\n"));
+    assert_eq!(decode("{{{{X:41}}").as_deref(), Some("{{A"));
+    // The fixture paths.
+    assert_eq!(
+        decode("cd {{REPO}} && ls {{WT}} {{PEER}} {{PLAIN}} {{OUT}} {{GONE}} {{HOME}}").as_deref(),
+        Some(
+            format!(
+                "cd {} && ls {} {} {} {} {FIX}/gone {HOME}",
+                repo(),
+                wt(),
+                peer(),
+                plain(),
+                outside()
+            )
+            .as_str()
+        )
+    );
+    // The empty token: nothing, or a space in the alternate mode.
+    assert_eq!(decode("a{{}}b").as_deref(), Some("ab"));
+    assert_eq!(decode_with("a{{}}b", false).as_deref(), Some("ab"));
+    assert_eq!(decode_with("a{{}}b", true).as_deref(), Some("a b"));
+    // Malformed: an unknown token, a bad byte, an open token.
+    for bad in [
+        "{{NOPE}}",
+        "{{repo}}",
+        "{{X:zz}}",
+        "{{X:4}}",
+        "{{X:1234}}",
+        "ls {{NL}} {{NOPE}}",
+        "a{{NL",
+        "{{",
+    ] {
+        assert_eq!(decode(bad), None, "{bad:?}");
+        assert_eq!(decode_with(bad, true), None, "{bad:?}");
+    }
 }
 
 struct Row {

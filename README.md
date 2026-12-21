@@ -98,6 +98,7 @@ category names as prefixes.
 | `stash-scope:main-checkout` | standard | log | ask | stashScope |
 | `stash-scope:worktree-collision` | standard | log | ask | stashScope |
 | `stash-scope:unknown-cwd` | standard | log | ask | stashScope |
+| `stash-scope:worktree-create` | standard | log | deny | stashScope |
 | `primary-checkout-mutation:commit` | standard | log | deny | primaryCheckoutMutation |
 | `primary-checkout-mutation:switch` | standard | log | deny | primaryCheckoutMutation |
 | `primary-checkout-mutation:checkout` | standard | log | deny | primaryCheckoutMutation |

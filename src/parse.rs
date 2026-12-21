@@ -148,16 +148,18 @@ pub enum Part {
 
 #[derive(Debug, Clone)]
 pub enum RedirectOp {
-    /// `>`, `>|`, `&>`.
+    /// `>`, `>|`.
     Write,
-    /// `>>`, `&>>`.
+    /// `>>`.
     Append,
+    /// `&>` opens stdout and copies it onto stderr.
+    WriteBoth,
+    /// `&>>` does the same in append mode.
+    AppendBoth,
     /// `<>`.
     ReadWrite,
     /// `<`.
     Read,
-    /// `>&word` / `<&word` with a word that is not an fd number.
-    Dup,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +177,14 @@ pub enum Redirect {
         to: i32,
         from: Option<i32>,
         close_from: bool,
+    },
+    /// A descriptor operand that needs expansion. Output duplication may
+    /// also name a file. A move's trailing dash is syntax in the original word.
+    DupWord {
+        fd: Option<i32>,
+        output: bool,
+        target: Word,
+        move_source: bool,
     },
     /// `<<DELIM`: the body is literal when `expand` is false (quoted delim).
     HereDoc {
@@ -196,7 +206,7 @@ pub enum Redirect {
         output: bool,
     },
     /// `{var}>out`: `inner` on an fd bash allocates (10 or above) and stores
-    /// in `var` once the redirection succeeds. It is never fd 0.
+    /// in `var`. A close uses the fd already held in the variable.
     NamedFd { var: FdVar, inner: Box<Redirect> },
 }
 
@@ -628,11 +638,7 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
     }
 }
 
-fn is_fd_word(s: &str) -> bool {
-    s == "-" || s.trim_end_matches('-').chars().all(|c| c.is_ascii_digit())
-}
-
-/// The descriptor a file redirect replaces, using the operator's default when omitted.
+/// Use the explicit left-hand fd, or the default for this operator.
 fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     fd.unwrap_or(match kind {
         K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
@@ -640,14 +646,20 @@ fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     })
 }
 
-/// The descriptor a `>&word` / `<&word` copies, for a word bash reads as
-/// one: `-` closes, `N-` copies `N` and then closes it.
-fn dup_from(s: &str) -> (Option<i32>, bool) {
-    match s.strip_suffix('-') {
-        None => (s.parse().ok(), false),
-        Some("") => (None, false),
-        Some(n) => (n.parse().ok(), true),
+/// `-` closes the descriptor. A move strips the suffix written in the
+/// original operand before interpreting the expanded descriptor number.
+pub(crate) fn dup_from(s: &str, move_source: bool) -> Option<Option<i32>> {
+    let digits = if move_source {
+        s.strip_suffix('-')?
+    } else if s == "-" {
+        return Some(None);
+    } else {
+        s
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    Some(Some(digits.parse().ok()?))
 }
 
 /// `{f}>out`: the redirection `io` with the variable its fd goes to, when
@@ -780,20 +792,20 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
                     K::ReadAndWrite => RedirectOp::ReadWrite,
                     K::Read => RedirectOp::Read,
                     K::DuplicateInput | K::DuplicateOutput => {
-                        if is_fd_word(&w.value) {
-                            let (from, close_from) = dup_from(&w.value);
+                        let move_source = w.value != "-" && w.value.ends_with('-');
+                        if let Some(from) = dup_from(&w.value, move_source) {
                             return Redirect::FdDup {
                                 to: redirect_fd(*fd, kind),
                                 from,
-                                close_from,
+                                close_from: move_source,
                             };
                         }
-                        // `>&file` writes stdout and stderr to the file.
-                        if matches!(kind, K::DuplicateOutput) {
-                            RedirectOp::Write
-                        } else {
-                            RedirectOp::Dup
-                        }
+                        return Redirect::DupWord {
+                            fd: *fd,
+                            output: matches!(kind, K::DuplicateOutput),
+                            target: mk_word(&w.value),
+                            move_source,
+                        };
                     }
                 };
                 Redirect::File {
@@ -806,9 +818,9 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
         R::OutputAndError(w, append) => Redirect::File {
             fd: None,
             op: if *append {
-                RedirectOp::Append
+                RedirectOp::AppendBoth
             } else {
-                RedirectOp::Write
+                RedirectOp::WriteBoth
             },
             target: mk_word(&w.value),
         },
@@ -1024,6 +1036,7 @@ mod tests {
                 format!("{{{}{sub}}}{}", var.name, show(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
+            Redirect::DupWord { fd, target, .. } => format!("{fd:?}Dup{}", target.raw),
             Redirect::FdDup {
                 to,
                 from,
@@ -1236,9 +1249,9 @@ mod tests {
             (
                 "{f}&>/dev/null git checkout main",
                 &["{f}", "git", "checkout", "main"],
-                &["NoneWrite/dev/null"],
+                &["NoneWriteBoth/dev/null"],
             ),
-            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppend/dev/null"]),
+            ("{f}&>>/dev/null cmd", &["{f}", "cmd"], &["NoneAppendBoth/dev/null"]),
             ("{f}2>out cmd", &["{f}2", "cmd"], &["NoneWriteout"]),
             ("{f} 2>out cmd", &["{f}", "cmd"], &["Some(2)Writeout"]),
             // A word that is no `{var}` at all.
@@ -1278,6 +1291,7 @@ mod named_fd_tests {
                 format!("{{{}{sub}}}{}", var.name, redir(inner))
             }
             Redirect::File { fd, op, target } => format!("{fd:?}{op:?}{}", target.raw),
+            Redirect::DupWord { fd, target, .. } => format!("{fd:?}dup{}", target.raw),
             Redirect::FdDup { to, .. } => format!("dup({to})"),
             Redirect::HereDoc {
                 fd, expand, body, ..

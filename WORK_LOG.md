@@ -10,8 +10,30 @@ _None yet._
 
 ## Entries
 
+### 2026-12-20
+
+- **Issue #107** (closed): Share corpus token decoding between parity tests and latency benchmark
+- **PR #109**: refactor: share the corpus token decoder between test and benchmark
+
+### 2026-12-19
+
+- **Issue #102** (closed): Deny raw git stash creation inside issue-<N> linked worktrees
+- **PR #105**: feat: record a raw stash create in an issue worktree with a deny
+- **PR #104**: fix: widen the .ssh read and printenv secret rules to bash parity
+- **Issue #103** (closed): Align ask:ssh-key-read and ask:printenv-secret with bash-guard parity corpus
+- **PR #74**: fix: keep a pipeline's stdin through a redirected group or subshell
+- **PR #62**: fix: judge substitutions in a heredoc on an explicit nonzero fd
+- **Issue #69** (closed): A redirection on a pipeline's group or subshell stage drops the piped stdin, so the body is never judged
+- **Issue #60** (closed): Substitutions in an explicit-fd heredoc body (cmd 3<<EOF) are never judged
+
+### 2026-12-17
+
+- **PR #98**: Bump Repo Skills 0.27.17 -> 0.29.20
+
 ### 2026-12-16
 
+- **PR #90**: fix: check out tests/corpus/REPORT.md with LF line endings
+- **Issue #83** (closed): Nothing fails when tests/corpus/REPORT.md goes stale, so its agreement and gap counts drift silently
 - **PR #87**: fix: walk an inline program with the stdin of its command
 - **Issue #80** (closed): A shell inside an inline program (bash -c or eval) is walked without the command's stdin
 - **PR #89**: test: fail when the committed corpus REPORT.md is stale
