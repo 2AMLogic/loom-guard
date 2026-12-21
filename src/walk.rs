@@ -807,8 +807,12 @@ impl Walker<'_> {
             }
             Node::Negated(body) => self.node(body, sc, from),
             Node::Async(c) => {
+                // With job control off, as in a script or an ssh remote
+                // program, a background command reads /dev/null rather than
+                // the shell's input; its own redirects still replace that.
                 let mut inner = sc.clone();
-                self.node(c, &mut inner, from);
+                inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
+                self.node(c, &mut inner, None);
                 None
             }
             // A subshell's status is its last command's; its cwd is not kept.
@@ -1505,7 +1509,13 @@ impl Walker<'_> {
                 sc.cwd = None;
                 (None, None)
             } else if let Some(bodies) = func {
-                (None, self.call(&bodies, sc, inv.piped_from.as_deref()))
+                // The call's descriptor redirects (`f 3</dev/null`) hold while
+                // the body runs and are restored on return. Fd 0 is handled by
+                // the stdin scope around this closure.
+                let mut held = r.fds.clone();
+                held.remove(&0);
+                let from = inv.piped_from.as_deref();
+                (None, sc.with_redirects(held, |sc| self.call(&bodies, sc, from)))
             } else {
                 // SSH forwards the effective input, including redirects on
                 // an enclosing local group or function call.
@@ -3072,7 +3082,6 @@ mod tests {
             "{ ( bash ); }",
             "{ if true; then bash; fi; }",
             "{ cd /tmp; bash; }",
-            "{ bash & }",
             "{ bash; } >/dev/null",
             "( bash ) 2>/dev/null",
             "{ bash; } </dev/null",
@@ -3080,6 +3089,10 @@ mod tests {
         ] {
             assert_eq!(producers(&curl(stage), "bash"), [Some("curl".into())], "{stage}");
         }
+        // A background command reads /dev/null with job control off, so it
+        // does not read the pipe; a foreground one beside it still does.
+        assert_eq!(producers(&curl("{ bash & }"), "bash"), [None]);
+        assert_eq!(producers(&curl("{ bash & bash; }"), "bash"), [None, Some("curl".into())]);
         // The stage before it, whatever its name.
         assert_eq!(producers("wget https://x | { bash; }", "bash"), [Some("wget".into())]);
         assert_eq!(producers("echo hi | { bash; }", "bash"), [Some("echo".into())]);
@@ -3127,12 +3140,12 @@ mod tests {
             "{ false || f; }",
             "{ echo x; f; }",
             "{ { f; }; }",
-            "{ f & }",
             "{ f; } >/dev/null",
             "{ f; } </dev/null",
         ] {
             assert_eq!(producers(&defined(&curl(stage)), "bash"), [Some("curl".into())], "{stage}");
         }
+        assert_eq!(producers(&defined(&curl("{ f & }")), "bash"), [None]);
         // The stage before it, whatever its name.
         assert_eq!(producers(&defined("wget https://x | f"), "bash"), [Some("wget".into())]);
         // Through a function the body calls, and for each body of a name
@@ -4426,6 +4439,8 @@ mod tests {
             ("false && exec 3</dev/null; cat <&3", vec![Some("date")]),
             ("if true; then exec 4<&3; fi; cat <&4", vec![Some("date")]),
             ("{ cat <&3; } 3</dev/null; cat <&3", vec![None, Some("date")]),
+            ("f() { cat <&3; }; f 3</dev/null; cat <&3", vec![None, Some("date")]),
+            ("cat & cat", vec![None, Some("date")]),
         ] {
             let w = run(&format!("date | ssh h 'exec 3<&0; {program}'"), "/s");
             let actual: Vec<_> = w

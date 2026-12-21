@@ -3097,6 +3097,11 @@ fn ssh_session_and_descriptor_settings_control_the_pipe_to_shell_rule() {
         ("ssh h 'exec 3<&0; { sh <&3; } 3</dev/null'", Decision::Allow),
         ("ssh h 'exec 3<&0; if check; then exec 3</dev/null; fi; sh <&3'", Decision::Deny),
         ("ssh h 'exec 3<&0; { :; } 3</dev/null; sh <&3'", Decision::Deny),
+        ("ssh h 'exec 3<&0; f() { sh <&3; }; f 3</dev/null'", Decision::Allow),
+        ("ssh h 'exec 3<&0; f() { sh <&3; }; f'", Decision::Deny),
+        ("ssh h 'exec 3<&0; f() { :; }; f 3</dev/null; sh <&3'", Decision::Deny),
+        ("ssh -T h 'sh & wait'", Decision::Allow),
+        ("ssh -T h 'sh; wait'", Decision::Deny),
     ] {
         let req = Request {
             command: cat(&["cur", "l --version | ", stage]),

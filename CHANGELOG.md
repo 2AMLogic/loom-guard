@@ -31,7 +31,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   inherits the outer producer while it reads that pipe. SSH recognizes clustered
   `-o` settings, including quoted or commented values, and treats
   `ForkAfterAuthentication=yes` like `-f`. It skips the remote program with
-  `-G`, `-N` or `SessionType=none`. 55 corpus rows.
+  `-G`, `-N` or `SessionType=none`. A call's descriptor redirects hold
+  while the function body runs, and a background command reads `/dev/null`.
+  60 corpus rows.
 - `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
   the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
   name and spares a `*_MODE` pointer
