@@ -1592,10 +1592,10 @@ impl Walker<'_> {
                 self.node(b, &mut inner, from);
                 outcomes.push(inner);
             }
-            let fds = join_descriptors(
-                std::iter::once(std::mem::take(&mut sc.fds))
-                    .chain(outcomes.iter_mut().map(|s| std::mem::take(&mut s.fds))),
-            );
+            // One of the bodies runs; each outcome already carries the
+            // incoming descriptors it leaves alone, so the state from before
+            // the call is no exit of its own.
+            let fds = join_descriptors(outcomes.iter_mut().map(|s| std::mem::take(&mut s.fds)));
             sc.merge(outcomes, fds);
             None
         };
@@ -4442,6 +4442,14 @@ mod tests {
             ("if true; then exec 4<&3; fi; cat <&4", vec![Some("date")]),
             ("{ cat <&3; } 3</dev/null; cat <&3", vec![None, Some("date")]),
             ("f() { cat <&3; }; f 3</dev/null; cat <&3", vec![None, Some("date")]),
+            (
+                "if check; then f() { exec 3</dev/null; }; else f() { :; exec 3</dev/null; }; fi; f; cat <&3",
+                vec![None],
+            ),
+            (
+                "if check; then f() { exec 3</dev/null; }; else f() { :; }; fi; f; cat <&3",
+                vec![Some("date")],
+            ),
             ("cat & cat", vec![None, Some("date")]),
             ("cat <&3 & cat", vec![Some("date"), Some("date")]),
         ] {
