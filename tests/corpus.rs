@@ -462,9 +462,9 @@ fn evaluate<'a>(rows: &'a [Row], probe: &Fixture) -> (Vec<Outcome<'a>>, usize, u
 /// The classified corpus run and the three checks on it: no enforced block
 /// on an allow row, agreement at or above [`AGREEMENT_FLOOR_PERCENT`], and a
 /// committed `REPORT.md` that is the report this tree generates. The report
-/// is rendered once: written under `UPDATE_CORPUS_REPORT`, compared with the
-/// committed file otherwise. The guard checks come first: a stale report is
-/// one command away; they name a regression.
+/// is rendered once. Under `UPDATE_CORPUS_REPORT` it is written before the
+/// guard checks so it is available when either check fails. In the default
+/// mode, the freshness check runs after the guard checks.
 #[test]
 fn corpus_agreement() {
     let probe = Fixture::new();
@@ -473,6 +473,10 @@ fn corpus_agreement() {
     let (outcomes, agree, judged) = evaluate(&rows, &probe);
 
     let report = render(&outcomes, agree, judged);
+    let update_report = std::env::var_os("UPDATE_CORPUS_REPORT").is_some();
+    if update_report {
+        std::fs::write(REPORT, &report).expect("write REPORT.md");
+    }
     eprintln!("{}", report.lines().take(40).collect::<Vec<_>>().join("\n"));
 
     let false_blocks: Vec<String> = outcomes
@@ -495,17 +499,14 @@ fn corpus_agreement() {
     // generates. It is only ever written, under `UPDATE_CORPUS_REPORT`, so
     // without this check a corpus change that skips the regeneration leaves
     // every test green behind a stale report.
-    match std::env::var_os("UPDATE_CORPUS_REPORT") {
-        Some(_) => std::fs::write(REPORT, &report).expect("write REPORT.md"),
-        None => {
-            let committed = std::fs::read_to_string(REPORT).expect("read committed REPORT.md");
-            assert!(
-                committed == report,
-                "`tests/corpus/REPORT.md` is stale: it is not the report this tree generates. \
-                 Regenerate it with `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.\n{}",
-                first_differences(&committed, &report)
-            );
-        }
+    if !update_report {
+        let committed = std::fs::read_to_string(REPORT).expect("read committed REPORT.md");
+        assert!(
+            committed == report,
+            "`tests/corpus/REPORT.md` is stale: it is not the report this tree generates. \
+             Regenerate it with `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.\n{}",
+            first_differences(&committed, &report)
+        );
     }
 }
 

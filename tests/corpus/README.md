@@ -72,10 +72,10 @@ UPDATE_CORPUS_REPORT=1 cargo test --test corpus
 ```
 
 `corpus_agreement` (in `tests/corpus.rs`) renders the report once. Under
-`UPDATE_CORPUS_REPORT` it writes that report to `REPORT.md`; without it, the
-test fails while `REPORT.md` differs from it, naming the first differing lines
-and the regeneration command, so a corpus change that skips the regeneration
-does not pass CI.
+`UPDATE_CORPUS_REPORT` it writes that report to `REPORT.md` before running the
+guard assertions, so the regenerated report is available if an assertion
+fails. In the default mode, a stale report fails the test with the first
+differing lines and the regeneration command.
 
 The same test fails if an enforced (non-log) rule blocks a row the bash guard
 allows (excluding `status=open-bug` rows), or if agreement drops below the
