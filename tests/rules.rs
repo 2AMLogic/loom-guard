@@ -2891,6 +2891,7 @@ fn a_shell_in_an_ssh_program_is_judged() {
         );
     }
 }
+
 /// loom-guard#80: a shell inside the program of `bash -c '…'`, of `eval '…'`
 /// or of `su -c '…'` read nothing of the pipe or the redirect on that command
 /// unless the caller already tracked fd 0, so a destructive command fed into

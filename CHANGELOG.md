@@ -36,7 +36,7 @@ its GitHub Release notes, so a tag cannot be released without one.
   by default and can restore the forwarded pipe from a saved descriptor. A
   function defined on several branches leaves the descriptors its bodies leave,
   not the ones from before the call.
-  64 corpus rows.
+  The compatibility corpus covers these cases in 64 rows.
 - `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
   the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
   name and spares a `*_MODE` pointer

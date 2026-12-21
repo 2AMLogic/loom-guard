@@ -4227,6 +4227,7 @@ mod tests {
             assert!(w.unresolved.is_empty(), "{src:?}: {:?}", w.unresolved);
         }
     }
+
     /// loom-guard#80: bash runs the program of `bash -c '…'`, of `eval '…'`,
     /// of `su -c '…'` and of a script this command wrote with the stdin of
     /// that command, a pipe or a redirect on it (checked with an inert

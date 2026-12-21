@@ -8,8 +8,8 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 
 | Class | Rows |
 |---|---:|
-| agree | 1926 |
-| agree (log-mode `would`) | 2209 |
+| agree | 1927 |
+| agree (log-mode `would`) | 2208 |
 | agree, but a log-mode rule would fire | 225 |
 | by design: unresolved, allowed | 128 |
 | by design: rule not ported | 8 |
