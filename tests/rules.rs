@@ -1116,8 +1116,7 @@ fn arithmetic_shift_is_not_a_heredoc() {
 
 #[test]
 fn arithmetic_commands_preserve_later_segments() {
-    // This read-only command gives the walk an observable rule match.
-    let marker = "printenv LOOM_GUARD_FIXTURE_KEY";
+    let rf = cat(&["rm -r", "f /"]);
     for head in [
         "(( n = 1 << 2 ))",
         "for (( i = 1 << 2; i < 9; i++ )); do :; done",
@@ -1125,9 +1124,10 @@ fn arithmetic_commands_preserve_later_segments() {
         "x=$( (( n = 1 << 2 )); echo $n )",
         "((echo a) | cat)",
     ] {
-        let v = eval(&format!("{head}\ncat <<$'E\\x41'\nhello\nEA\n{marker}"));
+        let v = eval(&format!("{head}\ncat <<$'E\\x41'\nhello\nEA\n{rf}"));
+        assert_eq!(v.decision, Decision::Deny, "{head}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{head}: {v:?}");
         assert_eq!(v.parse, ParseStatus::Understood, "{head}: {v:?}");
-        assert_eq!(v.rule, Some("ask:printenv-secret"), "{head}: {v:?}");
     }
     for (head, count, separator) in [
         ("(( 1 << 2 ))", MAX_NESTING + 1, "; "),
@@ -1135,10 +1135,11 @@ fn arithmetic_commands_preserve_later_segments() {
         ("for ((i = 1 << 2; i < 9; i++)); do :; done", loom_guard::MAX_OPENERS + 1, "\n"),
     ] {
         let deep = format!("{}echo hi{}", "{ ".repeat(count), "; }".repeat(count));
-        let v = eval(&format!("{head}\n{deep}{separator}{marker}"));
-        assert_eq!(v.parse, ParseStatus::Failed, "{head}: {v:?}");
-        assert!(v.unresolved.contains(&"nesting-depth"), "{head}: {v:?}");
-        assert_eq!(v.rule, Some("ask:printenv-secret"), "{head}: {v:?}");
+        let v = eval(&format!("{head}\n{deep}{separator}{rf}"));
+        assert_eq!(v.decision, Decision::Deny, "{head}: {:?}", v.unresolved);
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{head}");
+        assert_eq!(v.parse, ParseStatus::Failed, "{head}");
+        assert!(v.unresolved.contains(&"nesting-depth"), "{head}: {:?}", v.unresolved);
     }
 }
 
