@@ -10,6 +10,15 @@ _None yet._
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #119**: fix: recognize arithmetic commands in the nesting scanner
+- **Issue #116** (closed): README rig table says 58 rules; the Rules table and src/rules.rs both have 62
+- **PR #118**: fix: correct the README rig row's rule count and test it
+- **PR #115**: docs: write the roadmap
+- **Issue #111** (closed): Evaluate the parity corpus once per test run
+- **PR #113**: test: check the corpus report freshness in corpus_agreement
+
 ### 2026-12-20
 
 - **Issue #107** (closed): Share corpus token decoding between parity tests and latency benchmark
