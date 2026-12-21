@@ -155,6 +155,8 @@ pub static RULES: &[Rule] = &[
         "git stash pop/drop/clear from a linked worktree: refs/stash is shared by every worktree."),
     rule!("stash-scope:unknown-cwd", Standard, Log, Ask, Some(F::StashScope),
         "git stash pop/drop/clear in a directory the guard cannot resolve."),
+    rule!("stash-scope:worktree-create", Standard, Log, Deny, Some(F::StashScope),
+        "git stash create in an issue-<N> linked worktree: refs/stash is shared by every worktree. Use .loom/scripts/worktree.sh stash-push <N>."),
     // --- primary checkout mutation -----------------------------------------
     rule!("primary-checkout-mutation:commit", Standard, Log, Deny, Some(F::PrimaryCheckoutMutation),
         "git commit in the primary checkout while managed worktrees exist."),
@@ -480,10 +482,15 @@ fn secret_name(n: &str) -> bool {
     ]
     .iter()
     .any(|s| u.contains(s))
-        || u.ends_with("_KEY");
-    let pointer = ["_NAME", "_ID", "_PATH", "_FILE", "_URL", "_DIR", "_LABEL"]
-        .iter()
-        .any(|s| u.ends_with(s));
+        || u.ends_with("_KEY")
+        || u == "KEY"
+        || u.contains("_KEY_")
+        || u.starts_with("KEY_");
+    let pointer = [
+        "_NAME", "_ID", "_PATH", "_FILE", "_URL", "_DIR", "_LABEL", "_MODE",
+    ]
+    .iter()
+    .any(|s| u.ends_with(s));
     secretish && !pointer
 }
 
@@ -491,9 +498,13 @@ fn is_ssh_private_key(p: &str) -> bool {
     let Some((dir, file)) = p.rsplit_once('/') else {
         return false;
     };
-    dir.ends_with("/.ssh")
+    if file.is_empty() {
+        return false;
+    }
+    (dir == ".ssh" || dir.ends_with("/.ssh"))
         && !file.ends_with(".pub")
-        && (file.starts_with("id_") || file.ends_with(".pem") || file.ends_with(".key"))
+        && !matches!(file, "config" | "authorized_keys" | "authorized_keys2" | "known_hosts")
+        && !file.starts_with("known_hosts.")
 }
 
 /// A whole-disk or partition device node.
@@ -1038,9 +1049,13 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 };
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env" => {
-                i += 2
-            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => i += 2,
+            // These queries select Git's help/version command or print
+            // information and exit before dispatching the named subcommand.
+            // `--exec-path=<path>` is a modifier; bare `--exec-path` is a query.
+            "-h" | "--help" | "-v" | "--version" | "--exec-path" | "--html-path" | "--man-path"
+            | "--info-path" => return,
+            _ if t.starts_with("--list-cmds=") => return,
             _ if t.starts_with('-') => i += 1,
             _ => break,
         }
@@ -1154,15 +1169,34 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
         "stash" if ctx.on(Family::StashScope) => {
-            let pos = positionals(rest, &[]);
-            if !matches!(pos.first(), Some(&("pop" | "drop" | "clear"))) {
+            let (subcommand, help) = stash_subcommand_and_help(rest);
+            let recover = matches!(subcommand, Some("pop" | "drop" | "clear"));
+            // Bare `git stash`, `push`, `save`, and implicit pushes with
+            // options or paths after `--` write to the shared `refs/stash`.
+            // `worktree.sh stash-push` uses the `git stash create` plumbing.
+            let create = !help && matches!(subcommand, None | Some("push" | "save"));
+            if !recover && !create {
                 return;
             }
             match (&cwd, &repo_info) {
-                (None, _) => h.add("stash-scope:unknown-cwd"),
-                (Some(_), Some(r)) if r.is_primary => h.add("stash-scope:main-checkout"),
+                // Scope unknowable: a recovery asks, a create stays allowed.
+                (None, _) => {
+                    if recover {
+                        h.add("stash-scope:unknown-cwd");
+                    }
+                }
+                (Some(_), Some(r)) if r.is_primary => {
+                    if recover {
+                        h.add("stash-scope:main-checkout");
+                    }
+                }
                 (Some(_), Some(r)) if r.managed_worktrees => {
-                    h.add("stash-scope:worktree-collision")
+                    if recover {
+                        h.add("stash-scope:worktree-collision");
+                    }
+                    if create && issue_worktree(r) {
+                        h.add("stash-scope:worktree-create");
+                    }
                 }
                 _ => {}
             }
@@ -1194,6 +1228,54 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
         Some(r) => r.is_default(b),
         None => b == "main" || b == "master",
     }
+}
+
+/// Find the first positional and any help flag before the pathspec separator,
+/// skipping option values even when they look like `--` or `--help`.
+fn stash_subcommand_and_help(rest: &[Arg]) -> (Option<&str>, bool) {
+    let mut args = rest.iter();
+    let mut subcommand = None;
+    let mut help = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            Some("--") => break,
+            // Git answers these with help or completion text and exits 0.
+            Some(
+                "--help" | "--help-all" | "--git-completion-helper" | "--git-completion-helper-all",
+            ) => help = true,
+            Some("--message" | "--pathspec-from-file") => {
+                args.next();
+            }
+            Some(option) if option.starts_with("--") => {}
+            Some(option) if arg.is_option() => {
+                // `m` takes the rest of the group, or the next word if it is last.
+                let short = &option[1..];
+                let message = short.split_once('m');
+                let flags = message.map_or(short, |(flags, _)| flags);
+                help |= flags.contains('h');
+                if matches!(message, Some((_, ""))) {
+                    args.next();
+                }
+            }
+            word if !arg.is_option() => {
+                // An unresolved positional still occupies the subcommand slot.
+                subcommand.get_or_insert(word.unwrap_or(""));
+            }
+            _ => {}
+        }
+    }
+    (subcommand, help)
+}
+
+/// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
+/// (`.loom/worktrees/issue-<N>`), the one `stash-push <N>` replaces.
+fn issue_worktree(r: &RepoInfo) -> bool {
+    !r.is_primary
+        && r.managed_worktrees
+        && r.toplevel.rsplit('/').next().is_some_and(|name| {
+            name.strip_prefix("issue-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 fn force_op(ctx: &Ctx, h: &mut Hits, branch: Option<&str>, cwd_unknown: bool) {

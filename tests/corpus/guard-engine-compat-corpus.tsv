@@ -4552,6 +4552,50 @@ deny	write-confinement	{ :; } {g}>/dev/null; cp {f}>/dev/null /tmp/a {{REPO}}/b	
 # Later redirect operands see earlier named descriptor assignments.
 allow	heredoc	f='cp /tmp/a {{REPO}}/b'; {f}<<<first {g}<<<"$f" bash <&$g		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	the here-string reads the allocated descriptor number	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	heredoc	f='cp /tmp/a {{REPO}}/b'; {h}<<<first {g}<<<"$f" bash <&$g		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#63	binding another variable preserves the here-string's command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+
+# --- loom-guard#69: a redirection on a pipeline's group or subshell stage (source = loom-guard#69) ---
+# A pipeline's feed reaches a stage through the walker's stdin argument. A compound command with
+# its own redirections (`{ …; } > f`, `( … ) > f`) walked its body with what the redirection list
+# set on fd 0 and nothing else, so any redirection that was not on stdin threw the pipe away:
+# `cat <<'EOF' | { bash; } >/dev/null` ran the body in bash and the guard judged nothing, with
+# parse=understood. A redirection list only overrides the fd it names: one that does not name
+# fd 0 leaves the pipe as the body's stdin, and one that does still replaces it. A `<&0` copies
+# the pipe onto stdin itself, so the stage keeps reading the pipe's text.
+deny	catastrophic	cat <<'EOF' | { bash; }{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a group fed by a pipe	
+deny	catastrophic	cat <<'EOF' | ( bash ){{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a subshell fed by a pipe	
+deny	catastrophic	cat <<'EOF' | bash{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	control: a plain shell fed by a pipe	
+deny	catastrophic	cat <<'EOF' | { bash; } >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a redirected group is still fed by the pipe: its body runs	
+deny	catastrophic	cat <<'EOF' | ( bash ) >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+deny	catastrophic	cat <<'EOF' | { bash; } 2>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the redirection is on stderr	
+deny	catastrophic	cat <<'EOF' | ( bash ) 2>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } >/dev/null		worktree			loom-guard#69	an echo stage feeds the redirected group	
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | ( bash ) >/dev/null		worktree			loom-guard#69	an echo stage feeds the redirected subshell	
+deny	catastrophic	cat <<'EOF' | { bash; } {f}</dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a named fd is not stdin: the pipe still feeds the group	
+deny	catastrophic	cat <<'EOF' | ( bash ) 3>/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	fd 3 is not stdin: the pipe still feeds the subshell	
+deny	catastrophic	cat <<'EOF' | { bash; } 2>&1{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup of stderr leaves the pipe on stdin	
+deny	catastrophic	cat <<'EOF' | { bash; } 0<&0{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup of stdin onto itself (`0<&0`) copies the pipe: the group still reads it	
+deny	catastrophic	cat <<'EOF' | ( bash ) <&0{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+deny	catastrophic	cat <<'EOF' | { true; bash; } >/dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	two commands in the redirected group	
+deny	catastrophic	cat <<'EOF' | { bash; } >/dev/null &{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the redirected group runs in the background	
+deny	catastrophic	cat <<'EOF' > >({ bash; } 2>/dev/null){{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a redirected group reading an output process substitution	
+allow	catastrophic	cat <<'EOF' | { bash; } </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the list names fd 0: the redirection replaces the pipe, and the body is prose	
+allow	catastrophic	cat <<'EOF' | ( bash ) </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+allow	catastrophic	cat <<'EOF' | { bash; } >/dev/null </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	the list holds both: the one on fd 0 wins	
+allow	catastrophic	cat <<'EOF' | ( bash ) 2>/dev/null </dev/null{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	same with a subshell	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } >/dev/null <<'IN'{{NL}}echo inert{{NL}}IN		worktree			loom-guard#69	a here-document on the group is its stdin, not the pipe	
+allow	catastrophic	echo 'r{{}}m -rf {{}}/' | ( bash ) >/dev/null <<< 'echo inert'		worktree			loom-guard#69	same with a here-string on a subshell	
+allow	catastrophic	cat <<'EOF' | { bash; } 3<<<'echo inert' <&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF		worktree			loom-guard#69	a dup that names fd 0 replaces the pipe with what fd 3 holds	
+allow	catastrophic	cat <<'EOF' | ( bash ) 3<<'IN' <&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF{{NL}}echo inert{{NL}}IN		worktree			loom-guard#69	same with a document on fd 3, for a subshell	
+deny	write-confinement	cat <<'EOF' | bash{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	control: a write inside a body piped into a shell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cat <<'EOF' | { bash; } >/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	another rule sees the body through a redirected group	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	cat <<'EOF' | ( bash ) 2>/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	same with a subshell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cat <<'EOF' | { bash; } <>/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	a read-write file replaces the pipe on implicit fd 0	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cat <<'EOF' | ( bash ) 0<>/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	a read-write file on explicit fd 0 replaces the pipe in a subshell	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cat <<'EOF' | { bash; } 0>/dev/null{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	an output-only file on fd 0 displaces the pipe	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cat <<'EOF' | ( bash ) 3<&0-{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	moving fd 0 leaves the shell with closed stdin	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	fd=3; cat <<'EOF' | { bash; } 3</dev/null <&"$fd"{{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	a variable-sourced dup replaces stdin with the file	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	cat <<'EOF' | ( bash ) < <(echo inert){{NL}}echo x > out.txt{{NL}}EOF		main-checkout			loom-guard#69	the shell reads the process substitution	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+
 #
 # --- loom-guard#76: the pipe-to-shell rule through a compound pipeline stage (source = loom-guard#76) ---
 # Bash runs a compound command that is a pipeline stage with the pipe on its stdin, and so does
@@ -4634,7 +4678,15 @@ deny	write-confinement	echo 'echo marker > {{REPO}}/marker.txt' | { while true; 
 deny	write-confinement	echo 'echo marker > {{REPO}}/marker.txt' | { until false; do break; exec <<<'printf x'; done; bash; }		worktree			loom-guard#73	an until loop that breaks first leaves the pipe	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	echo 'echo marker > {{REPO}}/marker.txt' | { case x in x) exec <<<'printf x' ;;& x) bash ;; esac; }		worktree			loom-guard#73	a ;;& arm sees the pipe when the redirect is skipped	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	echo 'printf x' | { case x in x) exec <<<'echo case-marker > {{REPO}}/case-marker.txt' ;& x) bash ;; esac; }		worktree			loom-guard#73	a ;& arm hands its replacement to the next arm	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	catastrophic	echo before | { { exec <<<'r{{}}m -rf {{}}/'; } 0<&0-; bash; }		worktree			loom-guard#69	a group moving fd 0 onto itself changes nothing: the exec inside it replaces stdin for the shell that follows	
+deny	catastrophic	z=0; echo before | { { exec <<<'r{{}}m -rf {{}}/'; } 0<&$z; bash; }		worktree			loom-guard#69	a dup whose source expands to fd 0 is the same no-op: the exec inside it still reaches the shell that follows	
 #
+# --- loom-guard#60: a here-document on an explicit nonzero fd (`cmd 3<<EOF`) is expanded too (source = loom-guard#60) ---
+# Bash expands an unquoted-delimiter here-document body when its redirection is
+# performed, whatever fd the body feeds, so every `$(...)` and backtick in it
+# runs. The walker skipped a here-document on any fd other than stdin before it
+# looked at the delimiter, so those substitutions were never judged.
+deny	core	cat 3<<EOF{{NL}}$(git read-tree HEAD){{NL}}EOF					loom-guard#60	an unquoted-delimiter here-document on fd 3 carrying a substitution is judged like one on stdin	{"guards":{"modes":{"git-read-tree":"deny"}}}
 # --- loom-guard#81: the pipe-to-shell rule through a shell function (source = loom-guard#81) ---
 # Bash runs a function called as a pipeline stage in the caller's shell, with the pipe on the
 # call's stdin, so a shell in its body reads what was piped in (checked with an inert stand-in
@@ -4806,3 +4858,9 @@ allow	core	cur{{}}l --version | ssh h 'exec 3<&0; { sh <&3; } 3</dev/null'		work
 deny	core	cur{{}}l --version | ssh h 'exec 3<&0; { :; } 3</dev/null; sh <&3'		worktree			loom-guard#91	the saved pipe is restored after the group	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 deny	heredoc	if true; then exec 3<<<'cp /tmp/a {{REPO}}/b'; fi; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#91	the selected branch binds the saved descriptor	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	heredoc	true && exec 3<<<'cp /tmp/a {{REPO}}/b'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#91	the executed chain binds the saved descriptor	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	stash-scope	git stash -u -m wip		worktree			loom-guard#102	an implicit push with split short options writes to the shared stash
+deny	stash-scope	git stash -um wip		worktree			loom-guard#102	an implicit push with grouped short options writes to the shared stash
+allow	stash-scope	git --help stash		worktree			loom-guard#102	global help dispatches to Git help
+allow	stash-scope	git --version stash		worktree			loom-guard#102	global version dispatches to Git version
+allow	stash-scope	git --exec-path stash		worktree			loom-guard#102	global exec-path query prints a path and exits
+allow	stash-scope	git --list-cmds=main stash		worktree			loom-guard#102	global command listing exits before stash dispatch

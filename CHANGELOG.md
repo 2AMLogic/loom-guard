@@ -32,6 +32,28 @@ its GitHub Release notes, so a tag cannot be released without one.
   `-o` settings, including quoted or commented values, and treats
   `ForkAfterAuthentication=yes` like `-f`. It skips the remote program with
   `-G`, `-N` or `SessionType=none`. 55 corpus rows.
+- `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
+  the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
+  name and spares a `*_MODE` pointer
+  ([#103](https://github.com/2AMLogic/loom-guard/issues/103)). The bash guard
+  asks for `cat` of anything under `.ssh/` except `config`, `known_hosts`,
+  `known_hosts.old` and `authorized_keys`, which hold no key material
+  ([loom#5824](https://github.com/2AMLogic/loom/issues/5824)). The rule asked
+  for three name patterns only (`id_*`, `*.pem`, `*.key`), so a key with a
+  custom name (`cat ~/.ssh/deploy_prod`) and any unrecognised file
+  (`cat ~/.ssh/notes.txt`) were allowed. It now asks for every file directly
+  under `.ssh/` except a public key (`*.pub`), `config`, `authorized_keys`,
+  `authorized_keys2`, `known_hosts` and `known_hosts.*`. The bash guard also
+  asks for a `printenv` of any variable with `KEY` in its name
+  ([loom#6245](https://github.com/2AMLogic/loom/issues/6245)); the rule
+  matched `API_KEY`, `PRIVATE_KEY`, `ACCESS_KEY` and a trailing `_KEY` only,
+  so `printenv ACCOUNT_KEY_PROD` was allowed. A `KEY` between underscores, a
+  leading `KEY_` and a bare `KEY` now match. `_MODE` joins the pointer
+  suffixes (`_NAME`, `_ID`, `_PATH`, …) that spare a name, so
+  `printenv LOOM_TOKEN_MODE` and `printenv KEY_NAME` are quiet where the
+  first was logged `would = ask`, and `printenv LOOM_TOKEN_NAME_BACKUP` still
+  asks. No rule id, mode or tier change; both rules stay in log mode.
+  3 corpus rows.
 - A shell inside the program of `bash -c '…'`, of `eval '…'`, of `su -c '…'`
   or of a script the command wrote is walked with the stdin of that command
   ([#80](https://github.com/2AMLogic/loom-guard/issues/80)). Bash runs such a
@@ -131,6 +153,23 @@ its GitHub Release notes, so a tag cannot be released without one.
   0 drops the old text. Later redirect operands see the descriptor assignment,
   so a here-string cannot run the variable's former value as a command.
   Ordinary command arguments still expand before the redirects. 35 corpus rows.
+- A redirection on a pipeline's group or subshell stage no longer hides the
+  body of a shell in it
+  ([#69](https://github.com/2AMLogic/loom-guard/issues/69)). A compound
+  command with its own redirections (`{ …; } > f`, `( … ) > f`) was walked
+  with what its redirection list set on fd 0 and nothing else, so any
+  redirection that was not on stdin threw the pipe away: `echo '…' | { bash; }
+  >/dev/null` and `echo '…' | ( sh ) 2>/dev/null` ran the body in the shell
+  and the guard judged nothing, the catastrophic tier included, with
+  `parse=understood`. The walker now applies redirections in order. Redirecting
+  only stdout or stderr leaves the pipe on stdin. Opening a file on fd 0
+  (including `<> f`), closing it, or replacing it with a document, a
+  descriptor copy, or a process substitution changes what the body reads.
+  A saved copy of the pipe can be restored by a later redirection. The same
+  handling applies inside output process substitutions. A group that copies or
+  moves fd 0 onto itself (`0<&0-`, or `0<&$z` with `z=0`) changes nothing in
+  Bash, so an `exec` inside it still replaces stdin for the reader that
+  follows; the walk no longer restores the stale pipe. 36 corpus rows.
 - A here-document on a numbered fd, copied onto stdin (`3<<'EOF' bash <&3`),
   or bound by `exec` for a later command (`exec 3<<'EOF' … ; bash <&3`), no
   longer leaves its body unjudged
@@ -298,6 +337,37 @@ its GitHub Release notes, so a tag cannot be released without one.
   (`.gitattributes`), so the byte-for-byte comparison in
   `committed_report_matches_corpus` does not fail on a checkout that converts
   line endings ([#83](https://github.com/2AMLogic/loom-guard/issues/83)).
+
+### Added
+
+- Rule `stash-scope:worktree-create` (standard tier, `log` mode, would deny,
+  `stashScope` toggle): a raw stash created from the linked worktree of a
+  numbered issue is logged with a deny
+  ([#102](https://github.com/2AMLogic/loom-guard/issues/102)). `refs/stash`
+  is one stack shared by every linked worktree, so an entry created there is
+  one another worktree's `pop` or `drop` can take; the bash guard denies the
+  create ([loom#5754](https://github.com/2AMLogic/loom/issues/5754)) and
+  names `worktree.sh stash-push <N>`, which never touches `refs/stash`. The
+  Rust guard judged only that recovery half, so `git stash`,
+  `git stash push …`, `git stash save …` and a create spelled with options
+  only (`git stash -u`, `git stash -m wip`) went unrecorded. The rule fires
+  where that replacement can be named: a linked worktree whose directory is
+  `issue-<N>`, in a repository with managed worktrees. It does not fire in
+  the primary checkout, in a linked worktree with no issue number in its
+  name, for `apply`, `list`, `show`, `create`, `branch`, `store` or
+  `-h`/`--help`, or from a cwd the guard cannot resolve. The family opt-out
+  (`guards.stashScope: false`, `LOOM_GUARD_STASH_SCOPE=0`) switches it off
+  with the other `stash-scope` rules.
+  `git stash` now reads `-m`, `--message` and `--pathspec-from-file` as
+  taking a value, so `git stash -m wip` is not read as the subcommand `wip`.
+  A command that creates and then recovers (`git stash && <check>;
+  git stash pop`) records the create's deny, where it recorded the pop's ask.
+  `--help-all`, `--git-completion-helper` and `--git-completion-helper-all`
+  are read-only queries, so they are not creates either. Git's global help,
+  version, path and command-listing queries also exit before a stash can run.
+  No existing rule id, mode or tier changes. 10 corpus rows: `stash-scope`
+  agrees on 96 of the 99 original rows, against 86 (102 of 105 with the six
+  grouped-option and global-query rows added later).
 
 ## [0.1.1] - 2026-12-07
 
