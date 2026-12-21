@@ -812,7 +812,7 @@ impl Walker<'_> {
                 // the shell's input; its own redirects still replace that.
                 let mut inner = sc.clone();
                 inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
-                self.node(c, &mut inner, None);
+                self.node(c, &mut inner, from);
                 None
             }
             // A subshell's status is its last command's; its cwd is not kept.
@@ -3082,6 +3082,7 @@ mod tests {
             "{ ( bash ); }",
             "{ if true; then bash; fi; }",
             "{ cd /tmp; bash; }",
+            "{ bash & }",
             "{ bash; } >/dev/null",
             "( bash ) 2>/dev/null",
             "{ bash; } </dev/null",
@@ -3089,10 +3090,11 @@ mod tests {
         ] {
             assert_eq!(producers(&curl(stage), "bash"), [Some("curl".into())], "{stage}");
         }
-        // A background command reads /dev/null with job control off, so it
-        // does not read the pipe; a foreground one beside it still does.
-        assert_eq!(producers(&curl("{ bash & }"), "bash"), [None]);
-        assert_eq!(producers(&curl("{ bash & bash; }"), "bash"), [None, Some("curl".into())]);
+        // Both commands belong to the same local pipeline stage (#76).
+        assert_eq!(
+            producers(&curl("{ bash & bash; }"), "bash"),
+            [Some("curl".into()), Some("curl".into())]
+        );
         // The stage before it, whatever its name.
         assert_eq!(producers("wget https://x | { bash; }", "bash"), [Some("wget".into())]);
         assert_eq!(producers("echo hi | { bash; }", "bash"), [Some("echo".into())]);
@@ -3140,12 +3142,12 @@ mod tests {
             "{ false || f; }",
             "{ echo x; f; }",
             "{ { f; }; }",
+            "{ f & }",
             "{ f; } >/dev/null",
             "{ f; } </dev/null",
         ] {
             assert_eq!(producers(&defined(&curl(stage)), "bash"), [Some("curl".into())], "{stage}");
         }
-        assert_eq!(producers(&defined(&curl("{ f & }")), "bash"), [None]);
         // The stage before it, whatever its name.
         assert_eq!(producers(&defined("wget https://x | f"), "bash"), [Some("wget".into())]);
         // Through a function the body calls, and for each body of a name
@@ -4441,6 +4443,7 @@ mod tests {
             ("{ cat <&3; } 3</dev/null; cat <&3", vec![None, Some("date")]),
             ("f() { cat <&3; }; f 3</dev/null; cat <&3", vec![None, Some("date")]),
             ("cat & cat", vec![None, Some("date")]),
+            ("cat <&3 & cat", vec![Some("date"), Some("date")]),
         ] {
             let w = run(&format!("date | ssh h 'exec 3<&0; {program}'"), "/s");
             let actual: Vec<_> = w
