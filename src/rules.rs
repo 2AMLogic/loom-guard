@@ -1729,12 +1729,12 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 1, "want one loom-guard row in the rig table, found {rows:?}");
         let row = rows[0];
-        // The count is the run of digits directly before " rules".
+        // The count is the whole word before " rules": "1,062 rules" is not 62.
         let (before, _) = row
             .split_once(" rules")
             .unwrap_or_else(|| panic!("no \"<count> rules\" in the rig row: {row}"));
-        let digits = before.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap();
-        let stated: usize = digits
+        let word = before.rsplit(' ').next().unwrap();
+        let stated: usize = word
             .parse()
             .unwrap_or_else(|_| panic!("no count before \" rules\" in the rig row: {row}"));
         assert_eq!(stated, RULES.len(), "the README rig row's rule count against RULES.len()");
