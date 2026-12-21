@@ -1713,6 +1713,33 @@ mod tests {
         }
     }
 
+    /// The README's one-line description of this tool, the `loom-guard` row
+    /// of "The 2AM Logic Rig" table, states how many rules there are.
+    #[test]
+    fn readme_rig_row_states_the_rule_count() {
+        let readme = include_str!("../README.md");
+        let (_, rig) = readme
+            .split_once("### The 2AM Logic Rig")
+            .expect("README.md has no \"The 2AM Logic Rig\" section");
+        // The section runs to the next heading.
+        let rig = rig.split("\n#").next().unwrap();
+        let rows: Vec<&str> = rig
+            .lines()
+            .filter(|l| l.starts_with("| **[`loom-guard`]"))
+            .collect();
+        assert_eq!(rows.len(), 1, "want one loom-guard row in the rig table, found {rows:?}");
+        let row = rows[0];
+        // The count is the run of digits directly before " rules".
+        let (before, _) = row
+            .split_once(" rules")
+            .unwrap_or_else(|| panic!("no \"<count> rules\" in the rig row: {row}"));
+        let digits = before.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap();
+        let stated: usize = digits
+            .parse()
+            .unwrap_or_else(|_| panic!("no count before \" rules\" in the rig row: {row}"));
+        assert_eq!(stated, RULES.len(), "the README rig row's rule count against RULES.len()");
+    }
+
     #[test]
     fn catastrophic_cannot_be_weakened() {
         let mut cfg = Config::default();
