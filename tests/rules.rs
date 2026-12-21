@@ -1115,6 +1115,34 @@ fn arithmetic_shift_is_not_a_heredoc() {
 }
 
 #[test]
+fn arithmetic_commands_preserve_later_segments() {
+    // This read-only command gives the walk an observable rule match.
+    let marker = "printenv LOOM_GUARD_FIXTURE_KEY";
+    for head in [
+        "(( n = 1 << 2 ))",
+        "for (( i = 1 << 2; i < 9; i++ )); do :; done",
+        "if (( 1 << 2 )); then :; fi",
+        "x=$( (( n = 1 << 2 )); echo $n )",
+        "((echo a) | cat)",
+    ] {
+        let v = eval(&format!("{head}\ncat <<$'E\\x41'\nhello\nEA\n{marker}"));
+        assert_eq!(v.parse, ParseStatus::Understood, "{head}: {v:?}");
+        assert_eq!(v.rule, Some("ask:printenv-secret"), "{head}: {v:?}");
+    }
+    for (head, count, separator) in [
+        ("(( 1 << 2 ))", MAX_NESTING + 1, "; "),
+        ("(( 1 << 2 ))", loom_guard::MAX_OPENERS + 1, "\n"),
+        ("for ((i = 1 << 2; i < 9; i++)); do :; done", loom_guard::MAX_OPENERS + 1, "\n"),
+    ] {
+        let deep = format!("{}echo hi{}", "{ ".repeat(count), "; }".repeat(count));
+        let v = eval(&format!("{head}\n{deep}{separator}{marker}"));
+        assert_eq!(v.parse, ParseStatus::Failed, "{head}: {v:?}");
+        assert!(v.unresolved.contains(&"nesting-depth"), "{head}: {v:?}");
+        assert_eq!(v.rule, Some("ask:printenv-secret"), "{head}: {v:?}");
+    }
+}
+
+#[test]
 fn disk_tools_that_only_read_are_quiet() {
     for cmd in [
         "sfdisk -l /dev/sda",

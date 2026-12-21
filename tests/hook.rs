@@ -43,6 +43,20 @@ fn run_as(cwd: &str, env: &[(&str, &str)], command: &str, args: &[&str]) -> (i32
 }
 
 #[test]
+fn arithmetic_commands_preserve_later_segments() {
+    let count = loom_guard::MAX_OPENERS + 1;
+    let deep = format!("{}:{}", "{ ".repeat(count), "; }".repeat(count));
+    for head in ["((1 << 2))", "for ((i = 1 << 2; i < 9; i++)); do :; done"] {
+        let cmd = format!("{head}\n{deep}\nprintenv LOOM_GUARD_FIXTURE_KEY");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["parse"], "failed", "{stdout}");
+        assert_eq!(v["rule"], "ask:printenv-secret", "{stdout}");
+    }
+}
+
+#[test]
 fn deep_nesting_exits_zero_with_no_output() {
     for (open, close) in [
         ("{ ", "; }"),

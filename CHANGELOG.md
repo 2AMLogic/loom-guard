@@ -9,6 +9,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- The nesting scanner recognizes left shifts in Bash arithmetic commands and
+  arithmetic `for` headers. It preserves the boundaries of later commands and
+  here-documents, including when a later command exceeds the nesting limit.
+  ([#117](https://github.com/2AMLogic/loom-guard/issues/117))
+
 - `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
   the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
   name and spares a `*_MODE` pointer

@@ -4798,3 +4798,7 @@ allow	stash-scope	git --help stash		worktree			loom-guard#102	global help dispat
 allow	stash-scope	git --version stash		worktree			loom-guard#102	global version dispatches to Git version
 allow	stash-scope	git --exec-path stash		worktree			loom-guard#102	global exec-path query prints a path and exits
 allow	stash-scope	git --list-cmds=main stash		worktree			loom-guard#102	global command listing exits before stash dispatch
+ask	heredoc-subst	(( n = 1 << 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic shift before a quoted delimiter and a read-only rule marker
+ask	heredoc-subst	(( n = 1 + 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic command control
+ask	heredoc-subst	for (( i = 1 << 2; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic for header before a quoted delimiter and a read-only rule marker
+ask	heredoc-subst	for (( i = 1; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic for header control
