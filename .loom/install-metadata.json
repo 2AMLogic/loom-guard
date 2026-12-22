@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.164",
-  "loom_commit": "bab1bf0451e0021cffe71a4c0ba13731e1e86303",
+  "loom_version": "0.20.165",
+  "loom_commit": "c69784f4429dde66b1d65e44baf66565c73b1e34",
   "requires_daemon": "0.20.152",
   "install_date": "2026-12-07",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
