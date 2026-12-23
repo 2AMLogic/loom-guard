@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T18:06:35Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T18:49:32Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -45,7 +45,6 @@ Issues currently being built (`loom:building`).
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule
-- **#114**: Drop the unused musl-tools install from native release builds
 
 ## PRs Awaiting Review
 
@@ -57,7 +56,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#121**: chore: drop musl-tools from native Linux release builds — closes #114
+_None._
 
 ## Proposed
 
@@ -83,10 +82,10 @@ _None._
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 4 |
+| In Progress (`loom:building`) | 3 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 3 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
