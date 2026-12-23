@@ -21,10 +21,9 @@
 # static binary. Native runners also let each leg run the binary it built
 # (the smoke step below), which a cross build cannot do without an emulator.
 # `cross` would add a Docker image pull per leg; cargo-zigbuild would add a
-# Zig toolchain. If a dependency ever needs a C compiler, musl-tools'
-# `musl-gcc` is installed and wired as CC for the target, and cargo-zigbuild
-# is the fallback to reach for. The arm64 runner is free because this repo is
-# public.
+# Zig toolchain. If a future dependency needs to compile C for musl, install
+# musl-tools and set the target-specific CC to musl-gcc at that point.
+# The arm64 runner is free because this repo is public.
 #
 # A pull request that changes this file runs the build legs (no release), so
 # the pipeline is proven before anyone tags.
@@ -78,14 +77,6 @@ jobs:
           rustup toolchain install
           rustup target add "$TARGET"
           rustc --version
-
-      - name: Install musl-tools
-        if: contains(matrix.target, 'linux-musl')
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools
-          # Only a C dependency would use this; the crate is pure Rust today.
-          echo "CC_${TARGET//-/_}=musl-gcc" >>"$GITHUB_ENV"
 
       - name: Build
         run: cargo build --release --locked --target "$TARGET"
