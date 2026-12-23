@@ -10,6 +10,11 @@ _None yet._
 
 ## Entries
 
+### 2026-12-23
+
+- **Issue #114** (closed): Drop the unused musl-tools install from native release builds
+- **PR #121**: chore: drop musl-tools from native Linux release builds
+
 ### 2026-12-21
 
 - **Issue #117** (closed): Nesting scanner: << in a standalone arithmetic command (( … )) is read as a here-document and hides the lines after it
