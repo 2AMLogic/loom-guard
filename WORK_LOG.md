@@ -10,6 +10,10 @@ _None yet._
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #124**: chore: release 0.2.0
+
 ### 2026-12-23
 
 - **Issue #114** (closed): Drop the unused musl-tools install from native release builds
