@@ -5,7 +5,7 @@ All notable changes to loom-guard are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The section for a version becomes
 its GitHub Release notes, so a tag cannot be released without one.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
 ### Fixed
 
