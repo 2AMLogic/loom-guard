@@ -4825,3 +4825,25 @@ allow	catastrophic	git push --for{{}}ce --tags		worktree			loom-guard#128	contro
 allow	catastrophic	git push --for{{}}ce origin 'refs/heads/feature/*:refs/heads/feature/*'		worktree			loom-guard#128	control: a wildcard whose destination pattern does not match the default branch	{"guards":{"forceScope":"protected"}}
 allow	catastrophic	git push --for{{}}ce origin 'refs/tags/*:refs/tags/*'		worktree			loom-guard#128	control: a forced `refs/tags/*` refspec	{"guards":{"forceScope":"protected"}}
 allow	catastrophic	git push --for{{}}ce origin feature/issue-1		worktree			loom-guard#128	control: a force push naming only a feature branch	{"guards":{"forceScope":"protected"}}
+# --- loom-guard#129: an @value on a gh --body or -f body= fires only when it names a file or stdin, never a mention (source = loom-guard#129) ---
+allow	core	gh issue comment 7 --body "@octocat the fix looks right; the new test covers it"					loom-guard#129	a mention and then prose on gh issue comment: not a file reference
+allow	core	gh pr comment 7 --body @octocat					loom-guard#129	a bare handle passed directly: not a file reference
+allow	core	gh pr comment 7 --body @notes.d/review					loom-guard#129	a dot in a directory name and none on the file
+allow	core	gh pr comment 7 --body @review.md/notes					loom-guard#129	a text-file extension on a directory name and none on the file: the extension must be on the last component
+allow	core	gh pr comment 7 --body "@/tmp/my review.md"					loom-guard#129	a quoted path with a space is more than one word, so it is not a file reference; the bash guard denies it
+deny	core	gh pr comment 7 --body @review.md					loom-guard#129	a bare name with a text-file extension passed directly; the bash guard sees this shape only through a variable
+deny	core	gh pr comment 7 --body @/tmp/pr-7-comment					loom-guard#129	a leading / and no text-file extension
+deny	core	gh pr comment 7 --body @../drafts/review					loom-guard#129	a leading ../ and no text-file extension
+allow	core	gh pr edit 7 --body "@octocat the body is rewritten as asked"					loom-guard#129	a mention and then prose on gh pr edit: not a file reference
+allow	core	gh issue edit 7 --body "@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh issue edit; the bash guard denies it
+deny	core	gh issue edit 7 --body @~/drafts/pr-body					loom-guard#129	a leading ~/ and no text-file extension
+deny	core	gh issue edit 7 --body @./team/notes.md					loom-guard#129	a leading ./: a file in the team directory, where @org/team is a mention
+allow	core	gh api repos/o/r/issues/7/comments -f body="@octocat/team the notes are inline"					loom-guard#129	an organization and team mention, then prose
+allow	core	gh api repos/o/r/issues/7/comments -f body="@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh api; the bash guard denies it
+deny	core	gh api repos/o/r/issues/7/comments --raw-field body=@./notes					loom-guard#129	a leading ./ and no text-file extension, through --raw-field
+deny	core	gh api repos/o/r/issues/7/comments -f body=@notes.md					loom-guard#129	a bare name with a text-file extension on gh api
+allow	catastrophic	git push origin : +HEAD:refs/tags/latest		worktree			loom-guard#128	control: a `+` on one refspec does not force the matching refspec
+allow	catastrophic	git push origin 'refs/heads/*:refs/heads/*' +HEAD:refs/tags/latest		worktree			loom-guard#128	control: a `+` on one refspec does not force a wildcard refspec
+allow	catastrophic	git push --for{{}}ce-if-includes --all		worktree			loom-guard#128	control: the lease modifier forces nothing without a lease
+allow	catastrophic	git push --push-option --mir{{}}ror origin HEAD:refs/heads/main		worktree			loom-guard#128	control: the value of `--push-option` is not an option
+allow	catastrophic	git push -o --for{{}}ce origin main		worktree			loom-guard#128	control: the value of `-o` is not a force flag

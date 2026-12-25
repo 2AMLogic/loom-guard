@@ -216,6 +216,29 @@ fn force_push_of_every_branch() {
         cat(&["git push --for", "ce origin 'refs/tags/*:refs/tags/*'"]),
         cat(&["git push --for", "ce origin feature/x"]),
         cat(&["git push origin +feature/x"]),
+        // A `+` forces its own refspec only.
+        cat(&["git push origin : +", "HEAD:refs/tags/latest"]),
+        cat(&[
+            "git push origin 'refs/heads/*:refs/heads/*' +",
+            "HEAD:refs/tags/latest",
+        ]),
+        // The lease modifier forces nothing without a lease.
+        cat(&["git push --for", "ce-if-includes --all"]),
+        cat(&["git push --for", "ce-if-includes origin :"]),
+        // An option's value is not an option.
+        cat(&[
+            "git push --push-option --mir",
+            "ror origin HEAD:refs/heads/main",
+        ]),
+        cat(&[
+            "git push --push-option=--mir",
+            "ror origin HEAD:refs/heads/main",
+        ]),
+        cat(&["git push -o --mir", "ror origin HEAD:refs/heads/main"]),
+        cat(&["git push -uo --for", "ce origin main"]),
+        "git push -ofoo origin main".to_owned(),
+        cat(&["git push --for", "ce -o --all origin feature/x"]),
+        cat(&["git push --for", "ce --receive-pack --all origin feature/x"]),
     ] {
         let v = eval(&cmd);
         assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
@@ -526,6 +549,54 @@ fn log_mode_families() {
         "git switch main",
     ] {
         let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn gh_at_fires_on_a_file_reference_and_stays_quiet_on_a_mention() {
+    for (rule, frame) in [
+        ("gh-comment-body-literal-at", "gh pr comment 1 --body "),
+        ("gh-edit-body-literal-at", "gh issue edit 1 --body "),
+        ("gh-api-rawfield-body-literal-at", "gh api repos/o/r/issues/1/comments -f body="),
+    ] {
+        let fires = |value: &str| logged_as(&format!("{frame}{value}"), WT, rule, Decision::Deny);
+        let quiet = |value: &str| {
+            let cmd = format!("{frame}{value}");
+            let v = eval(&cmd);
+            assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+        };
+        for file in [
+            "@-",
+            "@/tmp/pr-7-comment",
+            "\"@/tmp/review.md\"",
+            "@~/drafts/pr-body",
+            "@./notes",
+            "@../drafts/review",
+            "@review.md",
+            "@scratch/review.md",
+            "@./team/notes.md",
+        ] {
+            fires(file);
+        }
+        for mention in [
+            "\"@reviewer this looks good because the tests cover it\"",
+            "\"@-dash-handle thanks for the fix\"",
+            "@octocat",
+            "@org/team",
+        ] {
+            quiet(mention);
+        }
+        for not_a_file in [
+            "@notes.d/review",
+            "@review.md/notes",
+            "\"@/tmp/my review.md\"",
+        ] {
+            quiet(not_a_file);
+        }
+        logged_as(&format!("V=@/tmp/review.md; {frame}\"$V\""), WT, rule, Decision::Deny);
+        let cmd = format!("M=@org/team; {frame}\"$M\"");
+        let v = eval(&cmd);
         assert!(v.matches.is_empty(), "{cmd}: {v:?}");
     }
 }
@@ -3321,5 +3392,50 @@ fn printenv_secret_asks_for_a_key_named_variable_and_spares_its_pointers() {
             assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
             assert!(v.matches.is_empty(), "{cmd}: {v:?}");
         }
+    }
+}
+
+#[test]
+fn help_requests_are_not_primary_checkout_mutations() {
+    for cmd in [
+        "git commit -h",
+        "git commit --dry-run --help",
+        "git commit -S -h",
+        "git commit -m message -vh",
+        "git switch --help",
+        "git switch -c topic -h",
+        "git checkout -b topic --help",
+        "git checkout feature/y -h",
+        "gh pr checkout --help",
+        "gh -h pr checkout 7",
+        "gh pr checkout 7 -fh",
+        "gh pr checkout 7 --help=false --help=true",
+    ] {
+        let v = eval_in(cmd, REPO);
+        logged(cmd, &v, None);
+    }
+}
+
+#[test]
+fn help_shaped_operands_are_still_primary_checkout_mutations() {
+    let commit = "primary-checkout-mutation:commit";
+    let switch = "primary-checkout-mutation:switch";
+    let checkout = "primary-checkout-mutation:checkout";
+    let gh = "primary-checkout-mutation:gh-pr-checkout";
+    for (cmd, rule) in [
+        ("git commit -m --help", commit),
+        ("git commit --mess -h", commit),
+        ("git commit -m $UNKNOWN --help", commit),
+        ("git commit -Sabch -m x", commit),
+        ("git commit -m x -- -h", commit),
+        ("git switch -c -h", switch),
+        ("git switch --conflict --help topic", switch),
+        ("git checkout -b -h", checkout),
+        ("git checkout --orphan --help", checkout),
+        ("gh pr checkout 7 --branch --help", gh),
+        ("gh pr checkout 7 -bh", gh),
+        ("gh pr checkout 7 --help --help=false", gh),
+    ] {
+        logged_as(cmd, REPO, rule, Decision::Deny);
     }
 }

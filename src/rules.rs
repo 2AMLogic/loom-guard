@@ -360,7 +360,7 @@ impl Hits {
 
 fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     for w in &inv.writes {
-        write_target(inv, w.path.as_deref(), ctx, h);
+        write_target(inv, w.as_deref(), ctx, h);
     }
     let Some(name) = inv.name() else { return };
     let args = inv.args();
@@ -1095,19 +1095,20 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         };
     match sub {
         "push" => {
+            let (options, operands) = push_args(rest);
+            let given = |f: &str| options.contains(&f);
             // `--mirror` force-updates every ref, force flag or not.
-            let mirror = has("--mirror");
-            let force_flag = mirror
-                || rest.iter().filter_map(Arg::as_str).any(|t| {
-                    t == "--force"
+            let mirror = given("--mirror");
+            // Whether the options alone let a push replace a remote branch.
+            let forces = mirror
+                || options.iter().any(|t| {
+                    *t == "--force"
                         || t.starts_with("--force-with-lease")
-                        || t == "--force-if-includes"
-                        || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+                        || (!t.starts_with("--") && t[1..].contains('f'))
                 });
-            let operands = positional_args(
-                rest,
-                &["-o", "--push-option", "--repo", "--receive-pack", "--exec"],
-            );
+            // `--force-if-includes` forces nothing by itself, so it does not
+            // count for the refspecs that name no branch, below.
+            let force_flag = forces || given("--force-if-includes");
             let refspecs = operands.get(1..).unwrap_or(&[]);
             let words: Vec<&str> = refspecs.iter().map(|a| a.as_str().unwrap_or("")).collect();
             let force = force_flag || words.iter().any(|r| r.starts_with('+'));
@@ -1143,13 +1144,13 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             // A push of every branch updates the default branch without
             // naming it, whatever is checked out. That is known only inside
             // a repository; elsewhere git itself fails.
+            // A `+` forces its own refspec only.
             let every_branch = repo_info.as_ref().is_some_and(|r| {
                 mirror
-                    || has("--all")
-                    || has("--branches")
-                    || words
-                        .iter()
-                        .any(|refspec| reaches_default_branch(refspec, r))
+                    || (forces && (given("--all") || given("--branches")))
+                    || words.iter().any(|refspec| {
+                        (forces || refspec.starts_with('+')) && reaches_default_branch(refspec, r)
+                    })
             });
             if dests.iter().any(is_default)
                 || every_branch
@@ -1183,11 +1184,11 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("ask:git-checkout-dot");
                 return;
             }
-            if pcm {
+            if pcm && !help_requested(rest, &CHECKOUT_OPTS) {
                 pcm_checkout(rest, creates, cwd.as_deref(), ctx, h);
             }
         }
-        "switch" if pcm => {
+        "switch" if pcm && !help_requested(rest, &SWITCH_OPTS) => {
             let creates = has("-c") || has("-C") || has("--create") || has("--orphan");
             let pos = positionals(rest, &[]);
             let target_default = pos
@@ -1197,7 +1198,9 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("primary-checkout-mutation:switch");
             }
         }
-        "commit" if pcm => h.add("primary-checkout-mutation:commit"),
+        "commit" if pcm && !help_requested(rest, &COMMIT_OPTS) => {
+            h.add("primary-checkout-mutation:commit")
+        }
         "restore" => {
             let staged_only = has("--staged") && !(has("--worktree") || has("-W"));
             if !staged_only && pathspec_all(rest) {
@@ -1266,6 +1269,45 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
     }
 }
 
+/// The options and operands of `git push`. An option's value is neither,
+/// however it is spelled: `-o --mirror` sends the push option `--mirror`.
+fn push_args(rest: &[Arg]) -> (Vec<&str>, Vec<&Arg>) {
+    let mut options = Vec::new();
+    let mut operands = Vec::new();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            Some("--") => operands.extend(args.by_ref()),
+            Some(long) if long.starts_with("--") => {
+                options.push(long);
+                if matches!(
+                    long,
+                    "--push-option"
+                        | "--repo"
+                        | "--receive-pack"
+                        | "--exec"
+                        | "--recurse-submodules"
+                ) {
+                    args.next();
+                }
+            }
+            // `o` takes the rest of its group, or the next word if it is last.
+            Some(short) if arg.is_option() => match short.split_once('o') {
+                Some((flags, value)) => {
+                    options.push(flags);
+                    if value.is_empty() {
+                        args.next();
+                    }
+                }
+                None => options.push(short),
+            },
+            _ if !arg.is_option() => operands.push(arg),
+            _ => {}
+        }
+    }
+    (options, operands)
+}
+
 /// Whether a forced refspec updates the default branch without naming it:
 /// the matching refspec `:`, or a pattern whose destination covers
 /// `refs/heads/<default>`. Git's `*` matches anything, `/` included.
@@ -1324,6 +1366,128 @@ fn stash_subcommand_and_help(rest: &[Arg]) -> (Option<&str>, bool) {
         }
     }
     (subcommand, help)
+}
+
+/// The options of one command that take a value, as far as finding a help
+/// flag among them needs.
+struct ValueOpts {
+    /// Short flags whose value is the rest of the group, or the next word.
+    short: &'static str,
+    /// Short flags whose value is optional, and so only ever the rest of the
+    /// group.
+    short_optional: &'static str,
+    /// Long flags that take the next word when written without `=`.
+    long: &'static [&'static str],
+}
+
+const COMMIT_OPTS: ValueOpts = ValueOpts {
+    short: "mFCctU",
+    short_optional: "Su",
+    long: &[
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--template",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
+    ],
+};
+
+const SWITCH_OPTS: ValueOpts = ValueOpts {
+    short: "cC",
+    short_optional: "t",
+    long: &["--create", "--force-create", "--orphan", "--conflict"],
+};
+
+const CHECKOUT_OPTS: ValueOpts = ValueOpts {
+    short: "bBU",
+    short_optional: "t",
+    long: &[
+        "--orphan",
+        "--conflict",
+        "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
+    ],
+};
+
+const GH_CHECKOUT_OPTS: ValueOpts = ValueOpts {
+    short: "bR",
+    short_optional: "",
+    long: &["--branch", "--repo"],
+};
+
+/// Whether `args` ask for help: `-h` (alone or in a group of short flags),
+/// `--help` or `--help=<bool>`, outside an option's value and before `--`.
+/// The last one wins. A value the walk cannot resolve is not a request.
+fn help_requested(args: &[Arg], opts: &ValueOpts) -> bool {
+    // Consume an option's value. An unquoted expansion may leave no word, and
+    // then the option takes the one after it.
+    fn skip_value(it: &mut std::slice::Iter<Arg>) {
+        while it
+            .next()
+            .is_some_and(|v| v.text.is_none() && !v.raw.starts_with('"'))
+        {}
+    }
+    let truthy = |v: &str| matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True");
+    let mut it = args.iter();
+    let mut help = false;
+    while let Some(arg) = it.next() {
+        // Of an unresolved word, only what precedes the expansion is known.
+        let (word, known) = match arg.as_str() {
+            Some(t) => (t, true),
+            None => {
+                let raw = arg.raw.trim_start_matches(['"', '\'']);
+                let end = raw.find(['$', '`', '"', '\'', '\\']);
+                (&raw[..end.unwrap_or(raw.len())], false)
+            }
+        };
+        if word == "--" && known {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("help=") {
+                help = known && truthy(value);
+            } else if !known {
+            } else if matches!(
+                long,
+                "help" | "help-all" | "git-completion-helper" | "git-completion-helper-all"
+            ) {
+                help = true;
+            } else if opts.long.iter().any(|l| l.starts_with(word)) {
+                // Git accepts an abbreviated long option.
+                skip_value(&mut it);
+            }
+        } else if let Some(flags) = word.strip_prefix('-') {
+            for (i, c) in flags.char_indices() {
+                let rest = &flags[i + c.len_utf8()..];
+                if c == 'h' {
+                    if let Some(value) = rest.strip_prefix('=') {
+                        help = known && truthy(value);
+                        break;
+                    }
+                    help = true;
+                } else if opts.short.contains(c) {
+                    // Nothing attached, or only an expansion that may be empty.
+                    if rest.is_empty() {
+                        skip_value(&mut it);
+                    }
+                    break;
+                } else if opts.short_optional.contains(c) {
+                    break;
+                }
+            }
+        }
+    }
+    help
 }
 
 /// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
@@ -1443,6 +1607,30 @@ fn pcm_checkout(rest: &[Arg], creates: bool, cwd: Option<&str>, ctx: &Ctx, h: &m
 
 // --- gh -----------------------------------------------------------------
 
+/// The extensions the bash guard's `GH_AT_PATHISH` reads as a text file.
+const TEXT_FILE_EXTS: &[&str] = &[
+    "md", "markdown", "txt", "text", "log", "json", "yaml", "yml", "diff", "patch", "out",
+];
+
+/// Whether the value after `@` names a file, or stdin as `-`, and so is not
+/// a mention: the bash guard's `GH_AT_PATHISH` line. A file reference is one
+/// word, so a value with whitespace in it is prose.
+fn at_file_ref(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let last = value.rsplit_once('/').map_or(value, |(_, last)| last);
+    ["/", "~/", "./", "../"]
+        .iter()
+        .any(|p| value.starts_with(p))
+        || last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| TEXT_FILE_EXTS.contains(&ext))
+}
+
 fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
     let args = inv.args();
     if args.iter().any(|a| a.text.is_none()) {
@@ -1512,6 +1700,8 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
                 if _ctx.on(Family::PrimaryCheckoutMutation)
                     && _ctx.agent_step()
                     && _ctx.repo_of(c).is_some_and(|r| r.is_primary)
+                    // `--help` is one flag on `gh` and on the subcommand.
+                    && !help_requested(args, &GH_CHECKOUT_OPTS)
                 {
                     h.add("primary-checkout-mutation:gh-pr-checkout");
                 }
@@ -1528,7 +1718,7 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
         ["pr" | "issue", verb @ ("comment" | "edit"), ..] => {
             if flag_value(&["--body", "-b"])
                 .iter()
-                .any(|b| b.starts_with('@'))
+                .any(|b| b.strip_prefix('@').is_some_and(at_file_ref))
             {
                 h.add(if *verb == "comment" {
                     "gh-comment-body-literal-at"
@@ -1540,7 +1730,7 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
         ["api", endpoint, ..] => {
             if flag_value(&["-f", "--raw-field"])
                 .iter()
-                .any(|f| f.starts_with("body=@"))
+                .any(|f| f.strip_prefix("body=@").is_some_and(at_file_ref))
             {
                 h.add("gh-api-rawfield-body-literal-at");
             }
