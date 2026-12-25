@@ -61,6 +61,15 @@ Five composable tools for agent-driven software and hardware engineering — **[
   mode can be set with `guards.modes.<rule-id>` or
   `LOOM_GUARD_MODE_<RULE_ID>` (non-alphanumerics become `_`). The catastrophic
   tier is never weakened by configuration.
+- `guards.forceScope` (`LOOM_FORCE_SCOPE`, `REPO_FORCE_SCOPE`) scopes the
+  force-op rules: `all`, the shipped default, records every force operation
+  as `force-op:all`; `off` records none; `protected` records one only when it
+  targets a protected branch (`force-op:protected`) or a target that names no
+  single branch (`force-op:detached`). A push with refspecs is judged by the
+  branches they name, `git push --force` with no refspec and `git reset
+  --hard` by the checked-out branch. Protected branches are `main`, `master`,
+  the branch `origin/HEAD` names and the one `LOOM_DEFAULT_BRANCH` names. The
+  scope does not reach the catastrophic tier.
 
 ## Rules
 
