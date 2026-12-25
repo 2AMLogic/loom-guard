@@ -1120,7 +1120,8 @@ fn mentions_locale_assignment(src: &str) -> bool {
         .any(|v| src.contains(v))
 }
 
-pub(crate) fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
+#[cfg(test)]
+fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
     if !src.contains('<') || !src.contains('$') {
         return Cow::Borrowed(src);
     }

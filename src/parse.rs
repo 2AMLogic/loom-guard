@@ -7,7 +7,7 @@
 //! The model is the shell's own two levels: a program parses into commands
 //! whose words are raw text, and a word splits into [`Part`]s. A command or
 //! process substitution is kept as raw program text, which the walker parses
-//! again with [`parse_program`].
+//! again with `parse_program_raw`.
 
 use std::ops::Range;
 
@@ -224,12 +224,16 @@ fn options() -> ParserOptions {
     ParserOptions::default()
 }
 
-/// Parse a whole program. `Err` carries the parser's message.
-pub fn parse_program(src: &str) -> Result<Node, String> {
+/// Parse a whole program under the UTF-8 reading of its here-document
+/// delimiters only; evaluation judges every reading, so this is for tests.
+#[cfg(test)]
+pub(crate) fn parse_program(src: &str) -> Result<Node, String> {
     let src = crate::normalize_heredoc_delimiters(src);
     parse_program_raw(&src)
 }
 
+/// Parse a whole program whose here-document delimiters are already
+/// normalized. `Err` carries the parser's message.
 pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
     let (prog, blanked) = parse_ast(src)?;
     let mut items = Vec::new();

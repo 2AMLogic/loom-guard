@@ -26,6 +26,14 @@ its GitHub Release notes, so a tag cannot be released without one.
   agreement figure stays at 4305 of 4606 judged rows (93%). The
   literal-spelling check reads the new file too, reasons included.
 
+### Removed
+
+- `parse::parse_program` is no longer part of the public API; it is compiled
+  for tests only. It read here-document delimiters under the UTF-8 locale
+  alone, while evaluation judges every reading
+  ([#136](https://github.com/2AMLogic/loom-guard/issues/136)). No verdict,
+  rule id or config key changes.
+
 ### Fixed
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
