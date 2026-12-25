@@ -5,6 +5,31 @@ All notable changes to loom-guard are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The section for a version becomes
 its GitHub Release notes, so a tag cannot be released without one.
 
+## [Unreleased]
+
+### Fixed
+
+- A force push that updates every branch asks, from any checkout
+  ([#128](https://github.com/2AMLogic/loom-guard/issues/128)). The
+  catastrophic tier holds a force push to the default branch, but the guard
+  found one only from the refspecs on the command line, or from the
+  checked-out branch when there were none. A mirror push (`--mirror`)
+  force-updates every ref and needs no force flag; it matched no rule. From a
+  feature branch, an all-branches push with a force flag (`--all`,
+  `--branches`), a forced `refs/heads/*:refs/heads/*` or `refs/*:refs/*`
+  refspec and the matching refspec `:` (or `+:`) fell through to the log-mode
+  `force-op` check. Inside a repository, each now asks by
+  `catastrophic:force-push-default-implicit`, whatever branch is checked out
+  and with `--dry-run` too. **This widens what an enforced rule matches:** the
+  rule asked before only for a bare force push from the default branch, and it
+  still asks there. A push that names the default branch still denies by
+  `catastrophic:force-push-default`. `--all` without a force flag is not a
+  force push, and a forced `--tags`, a `refs/tags/*` or `refs/heads/feature/*`
+  refspec and a force push naming only a feature branch still reach the
+  log-mode `force-op` check alone, as does a mirror push outside any
+  repository. The rule's description now says what it matches. No rule id,
+  mode or tier change. 19 corpus rows.
+
 ## [0.2.0] - 2026-12-24
 
 ### Fixed

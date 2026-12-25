@@ -180,6 +180,110 @@ fn force_push_to_default() {
     );
 }
 
+/// loom-guard#128: a force push of every branch updates the default branch
+/// without naming it.
+#[test]
+fn force_push_of_every_branch() {
+    // From a feature branch, each form asks, whatever is checked out.
+    for cmd in [
+        cat(&["git push --mir", "ror"]),
+        cat(&["git push --for", "ce --mir", "ror"]),
+        cat(&["git push --mir", "ror --dry-run"]),
+        cat(&["git push --all --for", "ce"]),
+        cat(&["git push --for", "ce --branches"]),
+        cat(&["git push -", "f --all"]),
+        cat(&["git push --for", "ce origin 'refs/heads/*:refs/heads/*'"]),
+        cat(&["git push origin '+", "refs/heads/*:refs/heads/*'"]),
+        cat(&["git push --for", "ce origin 'refs/*:refs/*'"]),
+        cat(&["git push origin '+", "refs/*:refs/*'"]),
+        cat(&["git push --for", "ce origin :"]),
+        cat(&["git push origin +", ":"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Ask, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"), "{cmd:?}");
+    }
+    // Not a force push, or one that cannot reach the default branch.
+    for cmd in [
+        "git push --all".to_owned(),
+        "git push --branches".to_owned(),
+        "git push origin :".to_owned(),
+        cat(&["git push --for", "ce --tags"]),
+        cat(&[
+            "git push --for",
+            "ce origin 'refs/heads/feature/*:refs/heads/feature/*'",
+        ]),
+        cat(&["git push --for", "ce origin 'refs/tags/*:refs/tags/*'"]),
+        cat(&["git push --for", "ce origin feature/x"]),
+        cat(&["git push origin +feature/x"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{cmd:?}: {v:?}");
+    }
+    // From the main checkout, `:` names its branch: the explicit deny stays.
+    let v = eval_in(&cat(&["git push --for", "ce origin :"]), REPO);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:force-push-default"));
+
+    // A detached worktree whose default branch comes from `origin/HEAD`: a
+    // pattern covers the default branch by that name.
+    struct Detached;
+    impl RepoProbe for Detached {
+        fn repo_of(&self, path: &str) -> Option<RepoInfo> {
+            (path == WT).then(|| RepoInfo {
+                toplevel: WT.into(),
+                primary: REPO.into(),
+                is_primary: false,
+                managed_worktrees: true,
+                branch: None,
+                default_branch: Some("trunk".into()),
+            })
+        }
+    }
+    for cmd in [
+        cat(&["git push --all --for", "ce"]),
+        cat(&[
+            "git push --for",
+            "ce origin 'refs/heads/tr",
+            "unk*:refs/heads/trunk*'",
+        ]),
+    ] {
+        let req = Request {
+            command: cmd.clone(),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::new(),
+        };
+        let v = evaluate_with(&req, &Config::default(), &Detached);
+        assert_eq!(v.decision, Decision::Ask, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"), "{cmd:?}");
+    }
+    let req = Request {
+        command: cat(&[
+            "git push --for",
+            "ce origin 'refs/heads/ma",
+            "in*:refs/heads/main*'",
+        ]),
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::new(),
+    };
+    let v = evaluate_with(&req, &Config::default(), &Detached);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{v:?}");
+    // The same push outside a repository: nothing to update.
+    let req = Request {
+        command: cat(&["git push --all --for", "ce"]),
+        cwd: Some("/w".to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::new(),
+    };
+    let v = evaluate_with(&req, &Config::default(), &Detached);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{v:?}");
+}
+
 #[test]
 fn remote_repo_delete() {
     denied_by(&cat(&["gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete");

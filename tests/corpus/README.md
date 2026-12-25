@@ -56,6 +56,20 @@ has a left-shift case and a control. Four rows end in the encoded catastrophic
 command and expect its deny. The other four end in a read of a fixture
 variable, which records in log mode whether the walker reached the last line.
 
+The 19 `loom-guard#128` rows
+([loom-guard#128](https://github.com/2AMLogic/loom-guard/issues/128)) are
+`git push` forms that update the default branch without naming it. From a
+feature worktree, each asks: `--mirror` alone, with a force flag and with
+`--dry-run`; `--all` or `--branches` with a force flag; the wildcard refspecs
+`refs/heads/*:refs/heads/*` and `refs/*:refs/*`; and the matching refspec `:`,
+in both spellings of force. The controls stay allowed: `--all` or `:` with no
+force flag, and a forced `--tags`, a `refs/heads/feature/*` or `refs/tags/*`
+refspec, or a feature branch. One row from the main checkout expects the
+implicit ask that `--all` with a force flag already gave, and one the explicit
+deny of `:`. A bare `--mirror` trips the guard too, so it is split like a
+force flag; the two `+` rows break inside the quotes, where a space leaves a
+destination no ref matches.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):

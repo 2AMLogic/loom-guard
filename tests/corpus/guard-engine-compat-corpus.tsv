@@ -4806,3 +4806,22 @@ deny	heredoc-subst	(( n = 1 << 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}
 deny	heredoc-subst	(( n = 1 + 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic command control with the catastrophic command
 deny	heredoc-subst	for (( i = 1 << 2; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic for header before a quoted delimiter and the catastrophic command
 deny	heredoc-subst	for (( i = 1; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic for header control with the catastrophic command
+ask	catastrophic	git push --mir{{}}ror		worktree			loom-guard#128	`--mirror` force-updates every ref with no force flag, the default branch included	
+ask	catastrophic	git push --for{{}}ce --mir{{}}ror		worktree			loom-guard#128	`--mirror` with a force flag	
+ask	catastrophic	git push --mir{{}}ror --dry-run		worktree			loom-guard#128	`--dry-run` does not exempt `--mirror`, as it does not exempt a named default branch	
+ask	catastrophic	git push --for{{}}ce --all		worktree			loom-guard#128	`--all` with a force flag reaches the default branch from a feature branch	
+ask	catastrophic	git push --for{{}}ce --branches		worktree			loom-guard#128	`--branches`, the newer name of `--all`, with a force flag	
+ask	catastrophic	git push -{{}}f --all		worktree			loom-guard#128	the short force flag with `--all`	
+ask	catastrophic	git push --for{{}}ce origin 'refs/heads/*:refs/heads/*'		worktree			loom-guard#128	a wildcard refspec whose destination pattern matches the default branch	
+ask	catastrophic	git push origin '+refs/heads/*:{{}}refs/heads/*'		worktree			loom-guard#128	the same wildcard refspec with the `+` spelling of force	
+ask	catastrophic	git push --for{{}}ce origin 'refs/*:refs/*'		worktree			loom-guard#128	a forced `refs/*` refspec	
+ask	catastrophic	git push --for{{}}ce origin :		worktree			loom-guard#128	the matching refspec `:` with a force flag	
+ask	catastrophic	git push origin '+{{}}:'		worktree			loom-guard#128	the matching refspec `+:`	
+ask	catastrophic	git push --for{{}}ce --all		main-checkout			loom-guard#128	`--all` with a force flag from the main checkout: the implicit ask it already gave	
+deny	catastrophic	git push --for{{}}ce origin :		main-checkout			loom-guard#128	from the main checkout the matching refspec names the default branch: the explicit deny	
+allow	catastrophic	git push --all		worktree			loom-guard#128	control: `--all` with no force flag is not a force push	
+allow	catastrophic	git push origin :		worktree			loom-guard#128	control: the matching refspec with no force flag	
+allow	catastrophic	git push --for{{}}ce --tags		worktree			loom-guard#128	control: a forced `--tags` pushes tags only	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin 'refs/heads/feature/*:refs/heads/feature/*'		worktree			loom-guard#128	control: a wildcard whose destination pattern does not match the default branch	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin 'refs/tags/*:refs/tags/*'		worktree			loom-guard#128	control: a forced `refs/tags/*` refspec	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin feature/issue-1		worktree			loom-guard#128	control: a force push naming only a feature branch	{"guards":{"forceScope":"protected"}}

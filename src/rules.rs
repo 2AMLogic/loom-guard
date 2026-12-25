@@ -108,7 +108,7 @@ pub static RULES: &[Rule] = &[
     rule!("catastrophic:force-push-default", Catastrophic, Deny, Deny, None,
         "Force push to the default branch (main/master)."),
     rule!("catastrophic:force-push-default-implicit", Catastrophic, Ask, Ask, None,
-        "Force push with no explicit refspec while the current branch is main/master."),
+        "Force push that updates the default branch (main/master) without naming it: no refspec while it is checked out, or every branch at once (--mirror, --all, --branches, the refspec `:` or a `*` pattern)."),
     rule!("catastrophic:gh-repo-delete", Catastrophic, Deny, Deny, None,
         "Deletes a GitHub repository."),
     // --- bash catastrophic-pattern lineage, now log ------------------------
@@ -1085,12 +1085,15 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         };
     match sub {
         "push" => {
-            let force_flag = rest.iter().filter_map(Arg::as_str).any(|t| {
-                t == "--force"
-                    || t.starts_with("--force-with-lease")
-                    || t == "--force-if-includes"
-                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
-            });
+            // `--mirror` force-updates every ref, force flag or not.
+            let mirror = has("--mirror");
+            let force_flag = mirror
+                || rest.iter().filter_map(Arg::as_str).any(|t| {
+                    t == "--force"
+                        || t.starts_with("--force-with-lease")
+                        || t == "--force-if-includes"
+                        || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
+                });
             let pos =
                 positionals(rest, &["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
             let refspecs = pos.get(1..).unwrap_or(&[]);
@@ -1124,7 +1127,21 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("catastrophic:force-push-default");
                 return;
             }
-            if dests.iter().any(is_default) || (refspecs.is_empty() && is_default(&current)) {
+            // A push of every branch updates the default branch without
+            // naming it, whatever is checked out. That is known only inside
+            // a repository; elsewhere git itself fails.
+            let every_branch = repo_info.as_ref().is_some_and(|r| {
+                mirror
+                    || has("--all")
+                    || has("--branches")
+                    || refspecs
+                        .iter()
+                        .any(|refspec| reaches_default_branch(refspec, r))
+            });
+            if dests.iter().any(is_default)
+                || every_branch
+                || (refspecs.is_empty() && is_default(&current))
+            {
                 h.add("catastrophic:force-push-default-implicit");
                 return;
             }
@@ -1227,6 +1244,29 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
     match info {
         Some(r) => r.is_default(b),
         None => b == "main" || b == "master",
+    }
+}
+
+/// Whether a forced refspec updates the default branch without naming it:
+/// the matching refspec `:`, or a pattern whose destination covers
+/// `refs/heads/<default>`. Git's `*` matches anything, `/` included.
+fn reaches_default_branch(refspec: &str, info: &RepoInfo) -> bool {
+    let refspec = refspec.trim_start_matches('+');
+    if refspec == ":" {
+        return true;
+    }
+    let dst = refspec.rsplit_once(':').map_or(refspec, |(_, d)| d);
+    let Some((before, after)) = dst.split_once('*') else {
+        return false;
+    };
+    let covers = |default: &str| {
+        format!("refs/heads/{default}")
+            .strip_prefix(before)
+            .is_some_and(|rest| rest.ends_with(after))
+    };
+    match &info.default_branch {
+        Some(d) => covers(d),
+        None => covers("main") || covers("master"),
     }
 }
 
