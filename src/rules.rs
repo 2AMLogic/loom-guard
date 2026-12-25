@@ -1403,6 +1403,30 @@ fn pcm_checkout(rest: &[Arg], creates: bool, cwd: Option<&str>, ctx: &Ctx, h: &m
 
 // --- gh -----------------------------------------------------------------
 
+/// The extensions the bash guard's `GH_AT_PATHISH` reads as a text file.
+const TEXT_FILE_EXTS: &[&str] = &[
+    "md", "markdown", "txt", "text", "log", "json", "yaml", "yml", "diff", "patch", "out",
+];
+
+/// Whether the value after `@` names a file, or stdin as `-`, and so is not
+/// a mention: the bash guard's `GH_AT_PATHISH` line. A file reference is one
+/// word, so a value with whitespace in it is prose.
+fn at_file_ref(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let last = value.rsplit_once('/').map_or(value, |(_, last)| last);
+    ["/", "~/", "./", "../"]
+        .iter()
+        .any(|p| value.starts_with(p))
+        || last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| TEXT_FILE_EXTS.contains(&ext))
+}
+
 fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
     let args = inv.args();
     if args.iter().any(|a| a.text.is_none()) {
@@ -1488,7 +1512,7 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
         ["pr" | "issue", verb @ ("comment" | "edit"), ..] => {
             if flag_value(&["--body", "-b"])
                 .iter()
-                .any(|b| b.starts_with('@'))
+                .any(|b| b.strip_prefix('@').is_some_and(at_file_ref))
             {
                 h.add(if *verb == "comment" {
                     "gh-comment-body-literal-at"
@@ -1500,7 +1524,7 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
         ["api", endpoint, ..] => {
             if flag_value(&["-f", "--raw-field"])
                 .iter()
-                .any(|f| f.starts_with("body=@"))
+                .any(|f| f.strip_prefix("body=@").is_some_and(at_file_ref))
             {
                 h.add("gh-api-rawfield-body-literal-at");
             }

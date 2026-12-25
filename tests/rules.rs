@@ -411,6 +411,54 @@ fn log_mode_families() {
     }
 }
 
+#[test]
+fn gh_at_fires_on_a_file_reference_and_stays_quiet_on_a_mention() {
+    for (rule, frame) in [
+        ("gh-comment-body-literal-at", "gh pr comment 1 --body "),
+        ("gh-edit-body-literal-at", "gh issue edit 1 --body "),
+        ("gh-api-rawfield-body-literal-at", "gh api repos/o/r/issues/1/comments -f body="),
+    ] {
+        let fires = |value: &str| logged_as(&format!("{frame}{value}"), WT, rule, Decision::Deny);
+        let quiet = |value: &str| {
+            let cmd = format!("{frame}{value}");
+            let v = eval(&cmd);
+            assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+        };
+        for file in [
+            "@-",
+            "@/tmp/pr-7-comment",
+            "\"@/tmp/review.md\"",
+            "@~/drafts/pr-body",
+            "@./notes",
+            "@../drafts/review",
+            "@review.md",
+            "@scratch/review.md",
+            "@./team/notes.md",
+        ] {
+            fires(file);
+        }
+        for mention in [
+            "\"@reviewer this looks good because the tests cover it\"",
+            "\"@-dash-handle thanks for the fix\"",
+            "@octocat",
+            "@org/team",
+        ] {
+            quiet(mention);
+        }
+        for not_a_file in [
+            "@notes.d/review",
+            "@review.md/notes",
+            "\"@/tmp/my review.md\"",
+        ] {
+            quiet(not_a_file);
+        }
+        logged_as(&format!("V=@/tmp/review.md; {frame}\"$V\""), WT, rule, Decision::Deny);
+        let cmd = format!("M=@org/team; {frame}\"$M\"");
+        let v = eval(&cmd);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
 /// loom-guard#102: `refs/stash` is one stack shared by every linked worktree,
 /// so a stash created from an `issue-<N>` worktree lands where another
 /// worktree's `pop` or `drop` can take it. Only that recovery half was judged;
