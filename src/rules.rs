@@ -360,7 +360,7 @@ impl Hits {
 
 fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     for w in &inv.writes {
-        write_target(inv, w.path.as_deref(), ctx, h);
+        write_target(inv, w.as_deref(), ctx, h);
     }
     let Some(name) = inv.name() else { return };
     let args = inv.args();

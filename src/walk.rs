@@ -86,14 +86,6 @@ impl Arg {
     }
 }
 
-/// A file the command writes, from a redirect or a writing command's operand.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    /// Absolute normalized path, or `None` when unresolved.
-    pub path: Option<String>,
-    pub raw: String,
-}
-
 /// Text fed to a command's stdin that the guard can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stdin {
@@ -194,8 +186,9 @@ pub struct Invocation {
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
     pub cwd: Option<String>,
-    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`).
-    pub writes: Vec<Target>,
+    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`): each one's
+    /// absolute normalized path, or `None` when unresolved.
+    pub writes: Vec<Option<String>>,
     pub stdin: Option<Stdin>,
     /// The previous pipeline stage's command name, if this command runs in a
     /// later stage: as that stage itself, or inside a compound stage or a
@@ -1251,10 +1244,7 @@ impl Walker<'_> {
                 r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
             }
         }
-        r.writes.push(Target {
-            path,
-            raw: target.raw.clone(),
-        });
+        r.writes.push(path);
     }
 
     /// Walk one simple command. Returns what it feeds a following pipeline
@@ -1420,10 +1410,8 @@ impl Walker<'_> {
         };
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
-            for w in &inv.writes {
-                if let Some(p) = &w.path {
-                    sc.files.insert(p.clone(), t.clone());
-                }
+            for p in inv.writes.iter().flatten() {
+                sc.files.insert(p.clone(), t.clone());
             }
         }
         if name.as_deref() == Some("tee") {
@@ -2323,7 +2311,7 @@ impl Walker<'_> {
 
 #[derive(Default)]
 struct Redirs {
-    writes: Vec<Target>,
+    writes: Vec<Option<String>>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
@@ -2704,7 +2692,7 @@ mod tests {
         let w = run("cd ~/x && rm -rf $HOME/y", "/s");
         assert_eq!(cwd_of(&w, "rm -rf /home/u/y").as_deref(), Some("/home/u/x"));
         let w = run("HOME=/r; echo hi > ~/f", "/s");
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/r/f"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/r/f"));
     }
 
     #[test]
@@ -2977,7 +2965,7 @@ mod tests {
         assert!(rm.assign("X").is_some_and(|a| a.is("1")));
         // The write target is still the command's.
         let w = run("{fd}>/s/o cmd", "/s");
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/s/o"));
     }
 
     #[test]
@@ -3286,7 +3274,7 @@ mod tests {
         // Inside the group, `$f` is already the fd number.
         let w = run("f=/tmp/a; { rm -rf \"$f\"; } {f}>/s/o", "/s");
         assert_eq!(names(&w), ["rm -rf ?"]);
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/s/o"));
         // After it.
         let w = run("f=/tmp/a; { :; } {f}>/s/o; rm -rf \"$f\"", "/s");
         assert_eq!(names(&w), [":", "rm -rf ?"]);
@@ -3329,7 +3317,7 @@ mod tests {
             let w = run(src, "/s");
             let writes = &w.invocations[0].writes;
             assert_eq!(writes.len(), 1, "{src}");
-            assert_eq!(writes[0].path.as_deref(), Some("/s/2-"), "{src}");
+            assert_eq!(writes[0].as_deref(), Some("/s/2-"), "{src}");
         }
     }
 
