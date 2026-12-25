@@ -7,6 +7,14 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+### Fixed
+
+- The `primary-checkout-mutation:*` rules no longer fire on help requests:
+  `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
+  outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
+  wins) given to `gh pr checkout`
+  ([#126](https://github.com/2AMLogic/loom-guard/issues/126)).
+
 ### Added
 
 - `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in

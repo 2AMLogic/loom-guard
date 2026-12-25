@@ -1166,11 +1166,11 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("ask:git-checkout-dot");
                 return;
             }
-            if pcm {
+            if pcm && !help_requested(rest, &CHECKOUT_OPTS) {
                 pcm_checkout(rest, creates, cwd.as_deref(), ctx, h);
             }
         }
-        "switch" if pcm => {
+        "switch" if pcm && !help_requested(rest, &SWITCH_OPTS) => {
             let creates = has("-c") || has("-C") || has("--create") || has("--orphan");
             let pos = positionals(rest, &[]);
             let target_default = pos
@@ -1180,7 +1180,9 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("primary-checkout-mutation:switch");
             }
         }
-        "commit" if pcm => h.add("primary-checkout-mutation:commit"),
+        "commit" if pcm && !help_requested(rest, &COMMIT_OPTS) => {
+            h.add("primary-checkout-mutation:commit")
+        }
         "restore" => {
             let staged_only = has("--staged") && !(has("--worktree") || has("-W"));
             if !staged_only && pathspec_all(rest) {
@@ -1284,6 +1286,128 @@ fn stash_subcommand_and_help(rest: &[Arg]) -> (Option<&str>, bool) {
         }
     }
     (subcommand, help)
+}
+
+/// The options of one command that take a value, as far as finding a help
+/// flag among them needs.
+struct ValueOpts {
+    /// Short flags whose value is the rest of the group, or the next word.
+    short: &'static str,
+    /// Short flags whose value is optional, and so only ever the rest of the
+    /// group.
+    short_optional: &'static str,
+    /// Long flags that take the next word when written without `=`.
+    long: &'static [&'static str],
+}
+
+const COMMIT_OPTS: ValueOpts = ValueOpts {
+    short: "mFCctU",
+    short_optional: "Su",
+    long: &[
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--template",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
+    ],
+};
+
+const SWITCH_OPTS: ValueOpts = ValueOpts {
+    short: "cC",
+    short_optional: "t",
+    long: &["--create", "--force-create", "--orphan", "--conflict"],
+};
+
+const CHECKOUT_OPTS: ValueOpts = ValueOpts {
+    short: "bBU",
+    short_optional: "t",
+    long: &[
+        "--orphan",
+        "--conflict",
+        "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
+    ],
+};
+
+const GH_CHECKOUT_OPTS: ValueOpts = ValueOpts {
+    short: "bR",
+    short_optional: "",
+    long: &["--branch", "--repo"],
+};
+
+/// Whether `args` ask for help: `-h` (alone or in a group of short flags),
+/// `--help` or `--help=<bool>`, outside an option's value and before `--`.
+/// The last one wins. A value the walk cannot resolve is not a request.
+fn help_requested(args: &[Arg], opts: &ValueOpts) -> bool {
+    // Consume an option's value. An unquoted expansion may leave no word, and
+    // then the option takes the one after it.
+    fn skip_value(it: &mut std::slice::Iter<Arg>) {
+        while it
+            .next()
+            .is_some_and(|v| v.text.is_none() && !v.raw.starts_with('"'))
+        {}
+    }
+    let truthy = |v: &str| matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True");
+    let mut it = args.iter();
+    let mut help = false;
+    while let Some(arg) = it.next() {
+        // Of an unresolved word, only what precedes the expansion is known.
+        let (word, known) = match arg.as_str() {
+            Some(t) => (t, true),
+            None => {
+                let raw = arg.raw.trim_start_matches(['"', '\'']);
+                let end = raw.find(['$', '`', '"', '\'', '\\']);
+                (&raw[..end.unwrap_or(raw.len())], false)
+            }
+        };
+        if word == "--" && known {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("help=") {
+                help = known && truthy(value);
+            } else if !known {
+            } else if matches!(
+                long,
+                "help" | "help-all" | "git-completion-helper" | "git-completion-helper-all"
+            ) {
+                help = true;
+            } else if opts.long.iter().any(|l| l.starts_with(word)) {
+                // Git accepts an abbreviated long option.
+                skip_value(&mut it);
+            }
+        } else if let Some(flags) = word.strip_prefix('-') {
+            for (i, c) in flags.char_indices() {
+                let rest = &flags[i + c.len_utf8()..];
+                if c == 'h' {
+                    if let Some(value) = rest.strip_prefix('=') {
+                        help = known && truthy(value);
+                        break;
+                    }
+                    help = true;
+                } else if opts.short.contains(c) {
+                    // Nothing attached, or only an expansion that may be empty.
+                    if rest.is_empty() {
+                        skip_value(&mut it);
+                    }
+                    break;
+                } else if opts.short_optional.contains(c) {
+                    break;
+                }
+            }
+        }
+    }
+    help
 }
 
 /// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
@@ -1496,6 +1620,8 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
                 if _ctx.on(Family::PrimaryCheckoutMutation)
                     && _ctx.agent_step()
                     && _ctx.repo_of(c).is_some_and(|r| r.is_primary)
+                    // `--help` is one flag on `gh` and on the subcommand.
+                    && !help_requested(args, &GH_CHECKOUT_OPTS)
                 {
                     h.add("primary-checkout-mutation:gh-pr-checkout");
                 }
