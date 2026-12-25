@@ -84,15 +84,70 @@ fails. In the default mode, a stale report fails the test with the first
 differing lines and the regeneration command.
 
 The same test fails if an enforced (non-log) rule blocks a row the bash guard
-allows (excluding `status=open-bug` rows), or if agreement drops below the
-floor in `tests/corpus.rs`. It does not require 100%: the bash guard is wrong
-on some rows, and some differences are by design (see `REPORT.md`).
+allows (excluding `status=open-bug` rows), if agreement drops below the floor
+in `tests/corpus.rs`, or if `gap-dispositions.tsv` is not in step with the
+gaps (next section). It does not require 100%: the bash guard is wrong on
+some rows, and some differences are by design (see `REPORT.md`).
+
+## Gap dispositions
+
+`gap-dispositions.tsv` says what each row under "Real gaps" in `REPORT.md` is.
+A row is there when the Rust guard allows a row that expects ask or deny with
+everything understood and no rule firing (`gap: missed`), when it enforces on
+an allow row, or when it enforces at another strength (`classify` in
+`tests/corpus.rs`). The report counts the gaps under each disposition and
+lists them with their reason, so a reader can tell how much protection is
+actually missing; a new miss is a line with a reason, not one more row in a
+long list.
+
+A data line is a disposition, the six columns that identify the corpus row
+(`source`, `command`, `mounts`, `cwd`, `env`, `config`) and a short reason.
+Lines that start with `#` are comments. The other columns are copied from the
+corpus row byte for byte, so a row with one of the harness's mark bytes keeps
+it. A `config` longer than 120 characters is written as `fnv1a:` and the 16
+hex digits of its FNV-1a digest (the longest runs to 1,897). No line number is
+in the key, so rows can be added to the corpus; rows that differ only in
+`cwd`, `env` or `config` have different keys, and one entry covers identical
+rows. `expect` values are not edited, and the agreement figure is computed as
+before.
+
+A reason says what bash does and what the walker does, in one line: for a
+`real-miss`, the shape that defeats the walker.
+
+When to use each disposition:
+
+- `inert-data`: the words the bash guard flagged are data, and the parse
+  shows that no shell or interpreter is handed them: a quoted (or
+  expansion-free) here-document body or here-string that `cat`, `tee` or `gh`
+  reads; a quoted `echo`, `printf` or `grep` argument; the arguments of a
+  command that does not exist. Text that a shell or a program may read as code
+  is not `inert-data`, even when a quote inside makes it harmless: `eval`,
+  `bash -c`, `bash` on a pipe, `psql`, a repository script.
+- `real-miss`: the Rust guard should fire here and does not. The rule exists
+  and a shape defeats it: a command substitution inside an array subscript,
+  `lastpipe`, the operand of `mapfile -t`, an empty word before a `cd`
+  target, a loop variable rebound inside its own loop. Each one is input for
+  its own issue; changing a rule to close it is out of this file's scope.
+- `undecided`: anything that needs a decision. In practice: bash fails closed
+  where the guard resolves the target and allows (two assignments to one name,
+  a loop variable, a `cd` it cannot resolve); a policy the guard does not have
+  (judging a function body that is never called, a here-document for an
+  unknown command); a wrong-strength row; a row that depends on the bash
+  harness or fixture. Use it whenever in doubt.
+
+Classify conservatively. `corpus_agreement` fails on a gap row without an
+entry, naming the row and the line to add, and on an entry that matches no gap
+row, naming the entry. **A change that closes a gap removes its entry**: the
+second check exists so that a stale line cannot keep reporting a gap that is
+gone. After editing the file, regenerate `REPORT.md` with the command above.
 
 `committed_corpus_holds_no_literal_catastrophic_spelling` (in
 `tests/corpus.rs`) keeps this directory clean. It fails if a line of the
-corpus, `REPORT.md` or this file holds a catastrophic spelling, or if a
-corpus row trips a catastrophic-tier rule when each `{{}}` is read as a space
-instead of nothing. The spellings are Loom's list with both gaps above
+corpus, `REPORT.md`, `gap-dispositions.tsv` or this file holds a catastrophic
+spelling, or if a corpus row trips a catastrophic-tier rule when each `{{}}`
+is read as a space instead of nothing. That includes a reason: describe a
+command in words (a forced remove, a bucket removal), never by its spelling.
+The spellings are Loom's list with both gaps above
 closed: `{{NL}}` and `{{TAB}}` are read as a newline and a tab, `{` and `}`
 count as word boundaries, and any `git … push` with `--force` (with or
 without `-with-lease`) or `-f` counts when it names `main`, `master` or

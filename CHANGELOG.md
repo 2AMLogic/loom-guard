@@ -7,6 +7,25 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+### Added
+
+- `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
+  `tests/corpus/REPORT.md` a disposition and a reason
+  ([#130](https://github.com/2AMLogic/loom-guard/issues/130)). Of the 165
+  rows, 58 are `inert-data` (text the bash guard flagged that no shell or
+  interpreter is handed), 12 are `real-miss` (a command substitution inside an
+  array subscript, `lastpipe`, the operand of `mapfile -t`, an empty word
+  before a `cd` target, a loop variable rebound inside its own loop) and 95
+  are `undecided`. The report counts and lists the gaps under each
+  disposition.
+  `corpus_agreement` fails on a gap row without an entry, naming the row and
+  the line to add, and on an entry that matches no gap row, so a change that
+  closes a gap removes its entry. An entry identifies its row by the source,
+  command, mounts, cwd, env and config columns (a long config as an FNV-1a
+  digest), never by its line. No `expect` value and no class changes, and the
+  agreement figure stays at 4305 of 4606 judged rows (93%). The
+  literal-spelling check reads the new file too, reasons included.
+
 ### Fixed
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
