@@ -12,6 +12,10 @@ _None yet._
 
 ### 2026-12-25
 
+- **PR #144**: Do not fire primary-checkout rules on help requests
+- **PR #142**: Replace walk::Target with its path
+- **Issue #138** (closed): Replace walk::Target with its path: the raw field is never read
+- **Issue #126** (closed): Primary-checkout rules fire on help requests such as gh pr checkout --help and git commit -h
 - **PR #141**: Make the single-reading parse_program entry point test-only
 - **PR #139**: fix: fire the gh @path rules on a file reference, not on a mention
 - **PR #137**: test: give each corpus gap a disposition and a reason
