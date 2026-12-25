@@ -4918,3 +4918,12 @@ allow	core	ssh host 'find / -name x'					loom-guard#146	a remote shell walks ano
 allow	core	ssh host 'cd / && find . -name x'					loom-guard#146	a remote shell: a relative start after a cd, as Loom's rule leaves it	
 allow	core	ssh host 'x=/; find "$x"'					loom-guard#146	a remote shell: a tracked variable, as Loom's rule leaves it	
 allow	core	ssh host <<'EOF'{{NL}}find / -name x{{NL}}EOF					loom-guard#146	a program on ssh's stdin runs remotely, as Loom's rule leaves it	
+deny	core	find / -name --help -print					loom-guard#146	--help as the operand of -name is a filename, not a request for help	
+deny	core	find / -exec echo --help \;					loom-guard#146	an argument of an -exec command is not an option of find	
+deny	core	find / -exec echo -maxdepth 1 \;					loom-guard#146	an argument of an -exec command does not bound the walk	
+deny	core	find / -name -prune					loom-guard#146	-prune as the operand of -name does not bound the walk	
+allow	core	cd / && find -help					loom-guard#146	-help prints and exits: there is no walk	
+allow	core	cd / && find -version					loom-guard#146	-version prints and exits: there is no walk	
+allow	core	cd / && find -files0-from /dev/null -print					loom-guard#146	the start paths are read from a file, so the cwd is not one	
+allow	core	cd / && find tmp -execdir find . -name x \;					loom-guard#146	-execdir runs in the matched entry's directory, which is unknown	
+allow	core	cd / && find tmp -okdir find . -name x \;					loom-guard#146	-okdir runs in the matched entry's directory, which is unknown	

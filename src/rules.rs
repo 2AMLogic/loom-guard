@@ -1899,16 +1899,13 @@ fn disk_wide_find(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         return;
     }
     let args = inv.args();
-    // `--help` and `--version`, wherever they come, print and exit: there is
-    // no walk.
-    if args.iter().any(|a| a.is("--help") || a.is("--version")) {
-        return;
-    }
     // Global options come before the start paths.
     let mut i = 0;
     loop {
         match args.get(i).map(Arg::as_str) {
             Some(Some("-H" | "-L" | "-P")) => i += 1,
+            // `-D help` prints and exits.
+            Some(Some("-D")) if args.get(i + 1).is_some_and(|a| a.is("help")) => return,
             Some(Some("-D")) => i += 2,
             Some(Some(t)) if t.starts_with("-O") => i += 1,
             Some(Some("--")) => {
@@ -1931,21 +1928,65 @@ fn disk_wide_find(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     if !starts.iter().any(|a| whole_tree(inv, a, ctx)) {
         return;
     }
-    let bounded = expr.iter().enumerate().any(|(k, a)| match a.as_str() {
-        Some("-prune") => true,
-        // A depth that is not a number cannot be judged, so it bounds.
-        Some("-maxdepth") => expr.get(k + 1).is_none_or(|n| !deeper_than_bound(n)),
-        _ => false,
-    });
+    // Read the expression as `find` does, so that a predicate's operand or a
+    // child command's argument is never taken for a part of the expression.
+    let mut bounded = false;
+    let mut k = 0;
+    while let Some(a) = expr.get(k) {
+        k += 1;
+        match a.as_str() {
+            // These print and exit: there is no walk.
+            Some("-help" | "--help" | "-version" | "--version") => return,
+            // The start paths are read from a file, which is not read here.
+            Some("-files0-from") => return,
+            Some("-prune") => bounded = true,
+            Some("-maxdepth") => {
+                // A depth that is not a number cannot be judged, so it bounds.
+                bounded |= expr.get(k).is_none_or(|n| !deeper_than_bound(n));
+                k += 1;
+            }
+            Some("-exec" | "-execdir" | "-ok" | "-okdir") => {
+                k += child_words(expr.get(k..).unwrap_or(&[]));
+            }
+            Some(p) => k += operand_count(p),
+            None => {}
+        }
+    }
     if !bounded {
         h.add("loom:disk-wide-find");
     }
 }
 
+/// The words an `-exec` command takes, with its terminator: a `;`, or a `+`
+/// that follows `{}`.
+fn child_words(rest: &[Arg]) -> usize {
+    (0..rest.len())
+        .find(|&i| rest[i].is(";") || (rest[i].is("+") && i > 0 && rest[i - 1].is("{}")))
+        .map_or(rest.len(), |i| i + 1)
+}
+
+/// How many operands follow a GNU `find` test, action or option.
+fn operand_count(p: &str) -> usize {
+    match p {
+        "-fprintf" => 2,
+        "-amin" | "-anewer" | "-atime" | "-cmin" | "-cnewer" | "-context" | "-ctime" | "-fls"
+        | "-fprint" | "-fprint0" | "-fstype" | "-gid" | "-group" | "-ilname" | "-iname"
+        | "-inum" | "-ipath" | "-iregex" | "-iwholename" | "-links" | "-lname" | "-mindepth"
+        | "-mmin" | "-mtime" | "-name" | "-newer" | "-path" | "-perm" | "-printf" | "-regex"
+        | "-regextype" | "-samefile" | "-size" | "-type" | "-uid" | "-used" | "-user"
+        | "-wholename" | "-xtype" => 1,
+        // `-newerXY reference`.
+        _ => usize::from(p.len() == "-newerXY".len() && p.starts_with("-newer")),
+    }
+}
+
 /// Whether the start path `a` is `/` or the home directory itself. An empty
-/// word names no directory: `find` stops on it.
+/// word names no directory: `find` stops on it. `-execdir` and `-okdir` run
+/// in each matched entry's directory, which is not known, so a relative start
+/// path there is not judged.
 fn whole_tree(inv: &Invocation, a: &Arg, ctx: &Ctx) -> bool {
-    matches!(a.as_str(), Some(t) if !t.is_empty())
+    let in_entry_dir = inv.via.contains(&"execdir");
+    matches!(a.as_str(), Some(t) if !t.is_empty() && (t.starts_with('/') || !in_entry_dir))
         && inv
             .path(a)
             .is_some_and(|p| p == "/" || ctx.home.is_some_and(|home| p == repo::normalize(home)))

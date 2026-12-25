@@ -183,8 +183,9 @@ pub struct Invocation {
     /// `NAME=value` prefixes in effect for this command (including `env`'s).
     pub assigns: Vec<(String, Arg)>,
     /// Launchers that were peeled (`sudo`, `env`, `xargs`, …), outermost
-    /// first; `find` for the command of a `-exec`, and `ssh` first for what
-    /// runs in a remote shell.
+    /// first; `find` for the command of a `-exec`, followed by `execdir` when
+    /// it runs in the matched entry's directory (`-execdir`, `-okdir`), and
+    /// `ssh` first for what runs in a remote shell.
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
     pub cwd: Option<String>,
@@ -2311,6 +2312,10 @@ impl Walker<'_> {
                 let mut e = Invocation::new(argv, inv.cwd.clone());
                 e.assigns = inv.assigns.clone();
                 e.via = vec!["find"];
+                // `cwd` stays the caller's for the rules that need a base.
+                if args[i].is("-execdir") || args[i].is("-okdir") {
+                    e.via.push("execdir");
+                }
                 e.runtime_args = true;
                 extra.push(e);
             }

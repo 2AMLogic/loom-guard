@@ -67,14 +67,18 @@ or `.txt` and so cannot tell a prefix from an extension. Three allow rows
 hold a quoted path with a space in it (`--body "@/tmp/my review.md"`), which
 the bash guard denies: here it is more than one word, so it is prose.
 
-The ninety-three `loom-guard#146` rows carry Loom's disk-wide `find` rule
+The 102 `loom-guard#146` rows carry Loom's disk-wide `find` rule
 ([loom#17847](https://github.com/2AMLogic/loom/issues/17847), on Loom's
 `main` as `44239a897`) for the consumers that do not run Loom's workflow
 hook. A `find` that starts at `/` or the home directory with no `-maxdepth`
 of 6 or less and no `-prune` records `loom:disk-wide-find`, which ships in
-`log` mode, so its 52 deny rows agree by `would`. Loom's own matching and
-non-matching cases are all here. `--help` stays quiet, as `--version` does:
-`find` prints and exits, so there is no walk. Loom's rule judges the start path as
+`log` mode, so its 56 deny rows agree by `would`. Loom's own matching and
+non-matching cases are all here. The expression is read as `find` reads it: a
+predicate's operand or an `-exec` command's argument is neither a request for
+help nor a bound. `-help` and `-version` stay quiet (`find` prints and exits,
+so there is no walk), as does `-files0-from` (the start paths are in a file),
+and a relative start path under `-execdir` or `-okdir` (the matched entry's
+directory is unknown). Loom's rule judges the start path as
 written; the walk resolves what it tracks, so seven deny rows record where
 the two differ: a tracked variable naming `/` or the home directory, a
 `-maxdepth` held in one, and a relative or missing start path after a `cd`

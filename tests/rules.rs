@@ -3386,6 +3386,19 @@ fn disk_wide_find_stays_quiet_when_bounded_narrow_or_mentioned() {
         "find / --help",
         "cd ~ && find --help",
         "cd ~ && find --version",
+        "cd / && find -help",
+        "cd / && find -version",
+        "cd / && find -D help",
+        "find / -name x -version",
+        // The start paths come from a file, so no `.` is implied.
+        "cd / && find -files0-from /dev/null -print",
+        // The child runs in the matched entry's directory, which is unknown.
+        "cd / && find tmp -execdir find . -name x \\;",
+        "cd / && find tmp -okdir find -name x \\;",
+        "cd ~ && find a -execdir find .. {} +",
+        // A real bound after a child command still counts.
+        "find / -exec ls {} + -maxdepth 1",
+        "find / -exec ls \\; -prune",
     ] {
         let v = eval(cmd);
         logged(cmd, &v, None);
@@ -3406,6 +3419,23 @@ fn disk_wide_find_judges_the_start_path_the_walk_resolved() {
         "cd ~ && find -name x",
         "DEPTH=99; find / -maxdepth \"$DEPTH\" -name x",
         "find . -exec find / {} \\;",
+        // `-exec` keeps the caller's cwd; `-execdir` still sees an absolute path.
+        "cd / && find tmp -exec find . \\;",
+        "find . -execdir find / -name x \\;",
+        "find . -okdir find ~ -name x \\;",
+        // A predicate's operand or a child's argument is not part of the
+        // expression, whatever it looks like.
+        "find / -name --help -print",
+        "find / -name -version",
+        "find / -name -prune",
+        "find / -name -files0-from",
+        "find / -newer -maxdepth",
+        "find / -newermt -prune",
+        "find / -fprintf -prune -maxdepth",
+        "find / -exec echo --help \\;",
+        "find / -exec echo -maxdepth 1 \\;",
+        "find / -exec echo -prune {} +",
+        "find / -exec echo + -maxdepth 1 \\;",
     ] {
         logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
     }
