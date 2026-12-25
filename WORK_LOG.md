@@ -12,8 +12,12 @@ _None yet._
 
 ### 2026-12-25
 
+- **PR #141**: Make the single-reading parse_program entry point test-only
+- **PR #139**: fix: fire the gh @path rules on a file reference, not on a mention
 - **PR #137**: test: give each corpus gap a disposition and a reason
 - **PR #132**: fix: judge a protected force push by the branch it names
+- **Issue #136** (closed): Make the single-reading parse_program entry point test-only
+- **Issue #129** (closed): The --body @path rules fire on a comment that starts with an @mention
 - **Issue #130** (closed): Classify the 166 corpus gaps so real misses are separate from inert-text differences
 - **Issue #127** (closed): force-op:protected judges the checked-out branch, not the branch a force push names
 
