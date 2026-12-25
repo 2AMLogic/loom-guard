@@ -7,7 +7,43 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+### Added
+
+- `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
+  `tests/corpus/REPORT.md` a disposition and a reason
+  ([#130](https://github.com/2AMLogic/loom-guard/issues/130)). Of the 165
+  rows, 58 are `inert-data` (text the bash guard flagged that no shell or
+  interpreter is handed), 12 are `real-miss` (a command substitution inside an
+  array subscript, `lastpipe`, the operand of `mapfile -t`, an empty word
+  before a `cd` target, a loop variable rebound inside its own loop) and 95
+  are `undecided`. The report counts and lists the gaps under each
+  disposition.
+  `corpus_agreement` fails on a gap row without an entry, naming the row and
+  the line to add, and on an entry that matches no gap row, so a change that
+  closes a gap removes its entry. An entry identifies its row by the source,
+  command, mounts, cwd, env and config columns (a long config as an FNV-1a
+  digest), never by its line. No `expect` value and no class changes, and the
+  agreement figure stays at 4305 of 4606 judged rows (93%). The
+  literal-spelling check reads the new file too, reasons included.
+
 ### Fixed
+
+- `force-op:protected` judges a force push by the branches its refspecs name,
+  not by the branch checked out
+  ([#127](https://github.com/2AMLogic/loom-guard/issues/127)). Under
+  `forceScope: protected`, a push naming working branches recorded
+  `force-op:protected` from `main`, and a push naming the default branch
+  recorded nothing from a worktree. The check now takes each refspec's
+  destination: a protected branch records `force-op:protected`; a destination
+  that names no single branch records `force-op:detached` (a word the walk
+  cannot resolve, a pattern, or the matching refspec `:`); anything else
+  records nothing. `heads/main` reads as `main`. A push with no refspec and
+  `git reset --hard` still take the checked-out branch. `LOOM_DEFAULT_BRANCH`
+  joins `REQUEST_ENV` and names one more protected branch for this check, and
+  the branch `origin/HEAD` names is protected too. The catastrophic tier reads
+  the same destinations as before, so no row that reached it changes its
+  decision, and `forceScope: all` and `off` are unchanged. The rule stays in
+  log mode. 8 corpus rows leave "would fire" and 1 leaves "Real gaps".
 
 - `gh-comment-body-literal-at`, `gh-edit-body-literal-at` and
   `gh-api-rawfield-body-literal-at` fire only when the value after `@` names

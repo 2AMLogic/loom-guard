@@ -84,6 +84,7 @@ pub struct Request {
 /// Environment variables [`Request::env`] carries, for callers filling it.
 /// `LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH` and `LOOM_WORKSPACE` mark an agent
 /// step: the primary-checkout rules apply only inside one.
+/// `LOOM_DEFAULT_BRANCH` names a branch `force-op:protected` protects.
 pub const REQUEST_ENV: &[&str] = &[
     "TMPDIR",
     "LOOM_WORKTREE_PATH",
@@ -91,6 +92,7 @@ pub const REQUEST_ENV: &[&str] = &[
     "LOOM_WORKSPACE",
     "CARGO_TARGET_DIR",
     "GIT_INDEX_FILE",
+    "LOOM_DEFAULT_BRANCH",
 ];
 
 /// One rule that fired.
