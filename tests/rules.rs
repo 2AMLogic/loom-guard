@@ -2561,6 +2561,110 @@ fn a_named_fd_heredoc_duped_onto_stdin_runs_its_body() {
     }
 }
 
+#[test]
+fn a_numbered_fd_does_not_feed_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    for cmd in [
+        format!("10<<<'{cp}' bash"),
+        format!("bash 1<<<'{cp}'"),
+        format!("bash 3<<<'{cp}'"),
+        format!("3<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("{{ bash; }} 3<<'EOF'\n{cp}\nEOF\n"),
+        format!("cat 3<<'EOF'\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        format!("<<<'{cp}' bash"),
+        format!("0<<<'{cp}' bash"),
+        format!("0<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("10<<<\"$({cp})\" bash"),
+        format!("{{ bash; }} 3<<EOF\n$({cp})\nEOF\n"),
+        format!("cat 3<<EOF\n$({cp})\nEOF\n"),
+        format!("cat 0<<EOF\n$({cp})\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+}
+
+#[test]
+fn a_numbered_fd_copied_to_stdin_feeds_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let v = eval(&format!("bash 3<<<'{cp}'"));
+    assert!(v.matches.is_empty(), "{v:?}");
+    for cmd in [
+        format!("bash 3<<<'{cp}' 0<&3"),
+        format!("bash 3<<<'{cp}' <&3"),
+        format!("bash 3<<'EOF' 0<&3\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    let root = cat(&["rm -r", "f /"]);
+    denied_by(&format!("bash 3<<<'{root}' 0<&3"), "catastrophic:rm-root");
+}
+
+#[test]
+fn a_numbered_fd_does_not_feed_stdin_the_root_remove() {
+    let root = cat(&["rm -r", "f /"]);
+    for cmd in [
+        format!("{{ bash; }} 10<<<'{root}'"),
+        format!("{{ bash; }} 1<<<'{root}'"),
+        format!("bash 3<<<'{root}'"),
+        format!("{{ bash; }} 3<<'EOF'\n{root}\nEOF\n"),
+        format!("cat 3<<'EOF'\n$({root})\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        format!("{{ bash; }} <<<'{root}'"),
+        format!("{{ bash; }} 0<<<'{root}'"),
+        format!("{{ bash; }} 3<<<\"$({root})\""),
+        format!("{{ :; }} 3<<EOF\n$({root})\nEOF\n"),
+        format!("cat 3<<EOF\n$({root})\nEOF\n"),
+        format!("bash <<EOF\n{root}\nEOF\n"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+}
+
+#[test]
+fn compound_commands_pass_stdin_to_their_bodies() {
+    let root = cat(&["rm -r", "f /"]);
+    for cmd in [
+        format!("for i in 1; do bash; done <<<'{root}'"),
+        format!("while [ -z \"$d\" ]; do d=1; bash; done <<<'{root}'"),
+        format!("until false; do bash; break; done <<<'{root}'"),
+        format!("case x in x) bash;; esac <<<'{root}'"),
+        format!("if :; then bash; fi 0<<<'{root}'"),
+        format!("echo '{root}' | {{ bash; }} 2>/dev/null"),
+        format!("echo '{root}' | for i in 1; do bash; done 2>/dev/null"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+
+    let v = eval(&format!("if :; then bash; fi 3<<<'{root}'"));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}
+
+#[test]
+fn process_substitution_on_shell_stdin_is_unresolved() {
+    let v = eval("bash < <(echo 'printf marker')");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert_eq!(v.unresolved, ["shell-stdin"], "{v:?}");
+}
+
 /// loom-guard#65: a here-document on a numbered descriptor, copied onto
 /// stdin (`3<<'EOF' bash <&3`) or bound by `exec` for a later command, is the
 /// shell's program. It must be judged, not left behind a confident allow; a

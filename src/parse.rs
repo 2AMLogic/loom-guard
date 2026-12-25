@@ -1162,6 +1162,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_here_string_keeps_its_fd() {
+        for (src, want) in [
+            ("bash 10<<<word", &["Some(10)<<<word"][..]),
+            ("bash 0<<<word", &["Some(0)<<<word"][..]),
+            ("bash <<<word", &["None<<<word"][..]),
+            ("10<<<'a b' cmd arg", &["Some(10)<<<'a b'"][..]),
+            ("cmd 1<<<word 2<<<other", &["Some(1)<<<word", "Some(2)<<<other"][..]),
+        ] {
+            let (_, _, r) = shape(src);
+            assert_eq!(r, *want, "{src:?}");
+        }
+    }
+
     /// loom-guard#65: a dup names the descriptor it copies and the one it
     /// copies onto, and a here-string may feed a descriptor other than stdin.
     #[test]
