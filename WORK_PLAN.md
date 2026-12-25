@@ -7,18 +7,18 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T00:58:48Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T11:30:42Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#133**: fix: ask for a force push of every branch (--mirror, --all, refspecs) *(held: champion merge-risk hold)*
 
 ## Very Important
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#128**: A force push of all branches (--all, --mirror) reaches the default branch without a catastrophic-tier match
 
 ## Important
 
@@ -45,6 +45,7 @@ Issues currently being built (`loom:building`).
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule
+- **#128**: A force push of all branches (--all, --mirror) reaches the default branch without a catastrophic-tier match
 
 ## PRs Awaiting Review
 
@@ -56,7 +57,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#133**: fix: ask for a force push of every branch (--mirror, --all, refspecs) — closes #128 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -65,10 +66,12 @@ Issues carrying `loom:curated`.
 - **#67**: A numbered here-string loses its fd, and a here-document on one skips its body *(curated)*
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed *(curated)*
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule *(curated)*
+- **#128**: A force push of all branches (--all, --mirror) reaches the default branch without a catastrophic-tier match *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#134**: Remove the unread Rule.family column from the rule table *(hermit)* *(held)*
+- **#135**: Remove the write-only Invocation.runtime_args field *(hermit)* *(held)*
 
 ## Epics
 
@@ -78,15 +81,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
-| Very important | 0 |
+| Operator merge-risk holds | 1 |
+| Very important | 1 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
-| Held, no other bucket | 1 |
+| In Progress (`loom:building`) | 4 |
+| Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 3 |
-| Architect / Hermit proposals | 0 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 4 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

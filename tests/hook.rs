@@ -11,24 +11,33 @@ fn run_hook(command: &str) -> (i32, String) {
 }
 
 fn run_mode(command: &str, args: &[&str]) -> (i32, String) {
-    run_as("/", &[], command, args)
+    run_as("/", &[], &[], command, args)
 }
 
-/// The binary as Claude Code runs it: from `cwd`, with `env` added.
-fn run_as(cwd: &str, env: &[(&str, &str)], command: &str, args: &[&str]) -> (i32, String) {
+/// The binary as Claude Code runs it: from `cwd`, with `env` added and the
+/// variables in `unset` removed from its environment.
+fn run_as(
+    cwd: &str,
+    env: &[(&str, &str)],
+    unset: &[&str],
+    command: &str,
+    args: &[&str],
+) -> (i32, String) {
     let input = serde_json::json!({
         "tool_input": {"command": command},
         "cwd": cwd,
     })
     .to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_loom-guard"))
-        .args(args)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom-guard"));
+    cmd.args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn loom-guard");
+        .stderr(Stdio::piped());
+    for k in unset {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd.spawn().expect("spawn loom-guard");
     child
         .stdin
         .take()
@@ -40,6 +49,25 @@ fn run_as(cwd: &str, env: &[(&str, &str)], command: &str, args: &[&str]) -> (i32
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     )
+}
+
+#[test]
+fn arithmetic_commands_preserve_later_segments() {
+    let rf = ["rm -r", "f /"].concat();
+    let count = loom_guard::MAX_OPENERS + 1;
+    let deep = format!("{}:{}", "{ ".repeat(count), "; }".repeat(count));
+    for head in ["((1 << 2))", "for ((i = 1 << 2; i < 9; i++)); do :; done"] {
+        let cmd = format!("{head}\n{deep}\n{rf}");
+        let (code, stdout) = run_hook(&cmd);
+        assert_eq!(code, 0, "{head}");
+        assert!(stdout.contains("\"deny\""), "{head}: {stdout}");
+        let (code, stdout) = run_mode(&cmd, &["--verdict"]);
+        assert_eq!(code, 0, "{head}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).expect("verdict json");
+        assert_eq!(v["decision"], "deny", "{head}: {stdout}");
+        assert_eq!(v["rule"], "catastrophic:rm-root", "{head}: {stdout}");
+        assert_eq!(v["parse"], "failed", "{head}: {stdout}");
+    }
 }
 
 #[test]
@@ -311,7 +339,7 @@ fn cd_to_a_path_that_cannot_be_entered_keeps_the_cwd() {
         ("LOOM_GUARD_MODE_WORKTREE_WRITE_CONFINEMENT", "deny"),
     ];
     let verdict = |command: &str| {
-        let (code, stdout) = run_as(&cwd, &env, command, &["--verdict"]);
+        let (code, stdout) = run_as(&cwd, &env, &[], command, &["--verdict"]);
         assert_eq!(code, 0, "{command}");
         serde_json::from_str::<serde_json::Value>(&stdout).expect("verdict json")
     };
@@ -337,7 +365,7 @@ fn cd_to_a_path_that_cannot_be_entered_keeps_the_cwd() {
         assert_eq!(v["decision"], "deny", "{command}: {v}");
         assert_eq!(v["rule"], "worktree-write-confinement", "{command}: {v}");
         assert_eq!(v["parse"], "understood", "{command}: {v}");
-        let (code, stdout) = run_as(&cwd, &env, command, &[]);
+        let (code, stdout) = run_as(&cwd, &env, &[], command, &[]);
         assert_eq!(code, 0, "{command}");
         assert!(stdout.contains("\"deny\""), "{command}: {stdout}");
     }
@@ -359,6 +387,47 @@ fn cd_to_a_path_that_cannot_be_entered_keeps_the_cwd() {
     let v = verdict("cd /nonexistent-xyz; echo hi > out.log");
     assert_eq!(v["decision"], "allow", "{v}");
     assert_eq!(v["parse"], "unresolved", "{v}");
+    std::fs::remove_dir_all(&fx).unwrap();
+}
+
+/// loom-guard#127: the binary carries `LOOM_DEFAULT_BRANCH` to the `protected`
+/// force scope, which judges a force push by the branch it names. From a
+/// worktree, a push naming that branch is recorded; the same push without the
+/// variable, and one naming another branch, are not.
+#[test]
+fn a_force_push_naming_the_configured_default_branch_is_recorded() {
+    let fx = std::env::temp_dir().join(format!("loom-guard-default-branch-{}", std::process::id()));
+    let repo = fx.join("repo");
+    std::fs::create_dir_all(repo.join(".git/refs")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+    let cwd = repo.to_string_lossy().into_owned();
+    let env = [
+        ("LOOM_FORCE_SCOPE", "protected"),
+        ("LOOM_DEFAULT_BRANCH", "develop"),
+    ];
+    let verdict = |env: &[(&str, &str)], unset: &[&str], command: &str| {
+        let (code, stdout) = run_as(&cwd, env, unset, command, &["--verdict"]);
+        assert_eq!(code, 0, "{command}");
+        serde_json::from_str::<serde_json::Value>(&stdout).expect("verdict json")
+    };
+    let push = ["git push --for", "ce origin develop"].concat();
+    let v = verdict(&env, &["REPO_FORCE_SCOPE"], &push);
+    assert_eq!(v["decision"], "allow", "{v}");
+    assert_eq!(v["rule"], "force-op:protected", "{v}");
+    assert_eq!(v["would"], "ask", "{v}");
+    assert_eq!(v["parse"], "understood", "{v}");
+    // Without the variable the same push is a working-branch push.
+    let v = verdict(&env[..1], &["REPO_FORCE_SCOPE", "LOOM_DEFAULT_BRANCH"], &push);
+    assert_eq!(v["decision"], "allow", "{v}");
+    assert!(v["matches"].as_array().is_none_or(Vec::is_empty), "{v}");
+    // The variable protects its branch, not the worktree's own.
+    let other = ["git push --for", "ce origin feature/x"].concat();
+    let v = verdict(&env, &["REPO_FORCE_SCOPE"], &other);
+    assert!(v["matches"].as_array().is_none_or(Vec::is_empty), "{v}");
+    // Hook mode: a log-mode rule decides nothing, so exit 0 with no output.
+    let (code, stdout) = run_as(&cwd, &env, &["REPO_FORCE_SCOPE"], &push, &[]);
+    assert_eq!(code, 0);
+    assert!(stdout.is_empty(), "{stdout}");
     std::fs::remove_dir_all(&fx).unwrap();
 }
 

@@ -180,6 +180,191 @@ fn force_push_to_default() {
     );
 }
 
+/// `Probe`'s tree with `origin/HEAD` naming `develop`: the primary checkout
+/// is on `develop`, the worktree on a detached `HEAD`.
+struct OriginHead;
+
+impl RepoProbe for OriginHead {
+    fn repo_of(&self, path: &str) -> Option<RepoInfo> {
+        Probe.repo_of(path).map(|r| RepoInfo {
+            branch: r.is_primary.then(|| "develop".to_owned()),
+            default_branch: Some("develop".into()),
+            ..r
+        })
+    }
+}
+
+/// `cmd` from `cwd`, with force scope `scope` and `LOOM_DEFAULT_BRANCH` set
+/// to `default_branch` when it is `Some`.
+fn eval_scoped(cmd: &str, cwd: &str, scope: &str, default_branch: Option<&str>) -> Verdict {
+    scoped(cmd, cwd, scope, default_branch, &Probe)
+}
+
+fn scoped(
+    cmd: &str,
+    cwd: &str,
+    scope: &str,
+    default_branch: Option<&str>,
+    probe: &dyn RepoProbe,
+) -> Verdict {
+    let env: BTreeMap<String, String> = default_branch
+        .map(|b| ("LOOM_DEFAULT_BRANCH".to_owned(), b.to_owned()))
+        .into_iter()
+        .collect();
+    let cfg = Config::resolve(|k| (k == "LOOM_FORCE_SCOPE").then(|| scope.to_owned()), None);
+    let req = Request {
+        command: cmd.to_owned(),
+        cwd: Some(cwd.to_owned()),
+        home: Some(HOME.to_owned()),
+        env,
+    };
+    evaluate_with(&req, &cfg, probe)
+}
+
+/// The verdict allows, and records `rule` with `would = ask`, or records
+/// nothing when `rule` is `None`.
+fn logged(cmd: &str, v: &Verdict, rule: Option<&str>) {
+    assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    match rule {
+        Some(rule) => {
+            assert_eq!(v.rule, Some(rule), "{cmd:?}: {v:?}");
+            assert_eq!(v.would, Some(Decision::Ask), "{cmd:?}: {v:?}");
+        }
+        None => assert!(v.matches.is_empty(), "{cmd:?}: {v:?}"),
+    }
+}
+
+/// loom-guard#127: under `protected`, a force push with refspecs is judged by
+/// the branches they name. It was judged by the branch checked out, so a push
+/// to working branches recorded `force-op:protected` from `main`, and a push
+/// to the default branch recorded nothing from a worktree.
+#[test]
+fn protected_force_push_judges_the_named_destinations() {
+    let protected = "protected";
+    // From `main`: the branches named are working branches.
+    for cmd in [
+        cat(&["git push --for", "ce origin feature/x"]),
+        cat(&["git push -", "f origin +feature/x"]),
+        cat(&["git push --for", "ce origin HEAD:feature/x"]),
+        cat(&["git push --for", "ce origin feature/x feature/y"]),
+        cat(&["git push -", "f origin +feature/x HEAD:feature/y"]),
+        cat(&["git push --for", "ce origin feature/x:refs/heads/feature/y"]),
+    ] {
+        let v = eval_scoped(&cmd, REPO, protected, None);
+        logged(&cmd, &v, None);
+    }
+    // From a worktree, with `develop` the configured default branch.
+    let develop = Some("develop");
+    for cmd in [
+        cat(&["git push --for", "ce origin develop"]),
+        cat(&["git push --for", "ce origin refs/heads/develop"]),
+        cat(&["git push --for", "ce origin feature/x develop"]),
+        cat(&["git push -", "f origin +develop"]),
+        cat(&["git push --for", "ce origin HEAD:develop"]),
+        cat(&["git push --for", "ce origin heads/main"]),
+        cat(&["git push --for", "ce origin feature/x:heads/master"]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, develop);
+        logged(&cmd, &v, Some("force-op:protected"));
+    }
+    // Negative control: without the variable, `develop` is a working branch.
+    for cmd in [
+        cat(&["git push --for", "ce origin develop"]),
+        cat(&["git push --for", "ce origin refs/heads/develop"]),
+        cat(&["git push --for", "ce origin feature/x develop"]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, None);
+        logged(&cmd, &v, None);
+    }
+    // `origin/HEAD` protects its branch too, on the checked-out branch.
+    for (cmd, rule) in [
+        ("git reset --hard", Some("force-op:protected")),
+        (&cat(&["git push --for", "ce origin feature/x"]), None),
+    ] {
+        let v = scoped(cmd, REPO, protected, None, &OriginHead);
+        logged(cmd, &v, rule);
+    }
+    // The other scopes do not look at the names.
+    for (scope, rule) in [("all", Some("force-op:all")), ("off", None)] {
+        let cmd = cat(&["git push --for", "ce origin feature/y"]);
+        let v = eval_scoped(&cmd, WT, scope, None);
+        logged(&cmd, &v, rule);
+    }
+}
+
+/// loom-guard#127: a destination that names no single branch is `detached`
+/// under `protected`, whatever branch is checked out. The catastrophic tier
+/// reads the same pushes as before.
+#[test]
+fn protected_force_push_marks_an_unresolved_destination_detached() {
+    let protected = "protected";
+    for cmd in [
+        cat(&["git push --for", "ce origin $B"]),
+        cat(&["git push --for", "ce origin HEAD:$B"]),
+        cat(&["git push --for", "ce origin feature/$B"]),
+        cat(&["git push --for", "ce origin feature/x $B"]),
+        cat(&["git push --for", "ce origin refs/heads/*:refs/heads/*"]),
+        cat(&["git push --for", "ce origin :"]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, None);
+        logged(&cmd, &v, Some("force-op:detached"));
+    }
+    // From `main`, an unknown destination and `:` reach the catastrophic
+    // tier; a pattern does not.
+    for cmd in [
+        cat(&["git push --for", "ce origin $B"]),
+        cat(&["git push --for", "ce origin HEAD:$B"]),
+        cat(&["git push --for", "ce origin feature/$B"]),
+        cat(&["git push --for", "ce origin :"]),
+    ] {
+        let v = eval_scoped(&cmd, REPO, protected, None);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{cmd:?}: {v:?}");
+    }
+    let cmd = cat(&["git push --for", "ce origin refs/heads/*:refs/heads/*"]);
+    let v = eval_scoped(&cmd, REPO, protected, None);
+    logged(&cmd, &v, Some("force-op:detached"));
+}
+
+/// loom-guard#127: a push with no refspec and `git reset --hard` still take
+/// the checked-out branch, which `LOOM_DEFAULT_BRANCH` protects too.
+#[test]
+fn protected_force_ops_still_take_the_checked_out_branch() {
+    let protected = "protected";
+    let push = cat(&["git push --for", "ce"]);
+    let head = cat(&["git push --for", "ce origin HEAD"]);
+    let feature = cat(&["git push --for", "ce origin feature/x"]);
+    let main = cat(&["git push --for", "ce origin main"]);
+    for (cmd, cwd, default_branch, rule) in [
+        ("git reset --hard", REPO, None, Some("force-op:protected")),
+        ("git reset --hard", WT, None, None),
+        ("git reset --hard", WT, Some("feature/x"), Some("force-op:protected")),
+        ("git reset --hard origin/feature/issue-1", WT, None, None),
+        (push.as_str(), WT, None, None),
+    ] {
+        let v = eval_scoped(cmd, cwd, protected, default_branch);
+        logged(cmd, &v, rule);
+    }
+    // On a detached `HEAD`, a refspec that leaves the branch to git is
+    // `detached`; one that names a branch is judged by it. With `origin/HEAD`
+    // on `develop`, `main` is no longer the catastrophic tier's and stays
+    // protected here.
+    for (cmd, rule) in [
+        ("git reset --hard", Some("force-op:detached")),
+        (push.as_str(), Some("force-op:detached")),
+        (head.as_str(), Some("force-op:detached")),
+        (feature.as_str(), None),
+        (main.as_str(), Some("force-op:protected")),
+    ] {
+        let v = scoped(cmd, WT, protected, None, &OriginHead);
+        logged(cmd, &v, rule);
+    }
+    // An explicit refspec to `main` is the catastrophic tier's.
+    let v = eval_scoped(&main, WT, protected, None);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{v:?}");
+}
+
 #[test]
 fn remote_repo_delete() {
     denied_by(&cat(&["gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete");
@@ -222,6 +407,54 @@ fn log_mode_families() {
         "git switch main",
     ] {
         let v = eval_in(cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn gh_at_fires_on_a_file_reference_and_stays_quiet_on_a_mention() {
+    for (rule, frame) in [
+        ("gh-comment-body-literal-at", "gh pr comment 1 --body "),
+        ("gh-edit-body-literal-at", "gh issue edit 1 --body "),
+        ("gh-api-rawfield-body-literal-at", "gh api repos/o/r/issues/1/comments -f body="),
+    ] {
+        let fires = |value: &str| logged_as(&format!("{frame}{value}"), WT, rule, Decision::Deny);
+        let quiet = |value: &str| {
+            let cmd = format!("{frame}{value}");
+            let v = eval(&cmd);
+            assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+        };
+        for file in [
+            "@-",
+            "@/tmp/pr-7-comment",
+            "\"@/tmp/review.md\"",
+            "@~/drafts/pr-body",
+            "@./notes",
+            "@../drafts/review",
+            "@review.md",
+            "@scratch/review.md",
+            "@./team/notes.md",
+        ] {
+            fires(file);
+        }
+        for mention in [
+            "\"@reviewer this looks good because the tests cover it\"",
+            "\"@-dash-handle thanks for the fix\"",
+            "@octocat",
+            "@org/team",
+        ] {
+            quiet(mention);
+        }
+        for not_a_file in [
+            "@notes.d/review",
+            "@review.md/notes",
+            "\"@/tmp/my review.md\"",
+        ] {
+            quiet(not_a_file);
+        }
+        logged_as(&format!("V=@/tmp/review.md; {frame}\"$V\""), WT, rule, Decision::Deny);
+        let cmd = format!("M=@org/team; {frame}\"$M\"");
+        let v = eval(&cmd);
         assert!(v.matches.is_empty(), "{cmd}: {v:?}");
     }
 }
@@ -1111,6 +1344,35 @@ fn arithmetic_shift_is_not_a_heredoc() {
         let v = eval(&cat(&["echo ", &arith, "; ", &rf]));
         assert_eq!(v.decision, Decision::Deny, "{v:?}");
         assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+}
+
+#[test]
+fn arithmetic_commands_preserve_later_segments() {
+    let rf = cat(&["rm -r", "f /"]);
+    for head in [
+        "(( n = 1 << 2 ))",
+        "for (( i = 1 << 2; i < 9; i++ )); do :; done",
+        "if (( 1 << 2 )); then :; fi",
+        "x=$( (( n = 1 << 2 )); echo $n )",
+        "((echo a) | cat)",
+    ] {
+        let v = eval(&format!("{head}\ncat <<$'E\\x41'\nhello\nEA\n{rf}"));
+        assert_eq!(v.decision, Decision::Deny, "{head}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{head}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{head}: {v:?}");
+    }
+    for (head, count, separator) in [
+        ("(( 1 << 2 ))", MAX_NESTING + 1, "; "),
+        ("(( 1 << 2 ))", loom_guard::MAX_OPENERS + 1, "\n"),
+        ("for ((i = 1 << 2; i < 9; i++)); do :; done", loom_guard::MAX_OPENERS + 1, "\n"),
+    ] {
+        let deep = format!("{}echo hi{}", "{ ".repeat(count), "; }".repeat(count));
+        let v = eval(&format!("{head}\n{deep}{separator}{rf}"));
+        assert_eq!(v.decision, Decision::Deny, "{head}: {:?}", v.unresolved);
+        assert_eq!(v.rule, Some("catastrophic:rm-root"), "{head}");
+        assert_eq!(v.parse, ParseStatus::Failed, "{head}");
+        assert!(v.unresolved.contains(&"nesting-depth"), "{head}: {:?}", v.unresolved);
     }
 }
 
@@ -3092,5 +3354,50 @@ fn printenv_secret_asks_for_a_key_named_variable_and_spares_its_pointers() {
             assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
             assert!(v.matches.is_empty(), "{cmd}: {v:?}");
         }
+    }
+}
+
+#[test]
+fn help_requests_are_not_primary_checkout_mutations() {
+    for cmd in [
+        "git commit -h",
+        "git commit --dry-run --help",
+        "git commit -S -h",
+        "git commit -m message -vh",
+        "git switch --help",
+        "git switch -c topic -h",
+        "git checkout -b topic --help",
+        "git checkout feature/y -h",
+        "gh pr checkout --help",
+        "gh -h pr checkout 7",
+        "gh pr checkout 7 -fh",
+        "gh pr checkout 7 --help=false --help=true",
+    ] {
+        let v = eval_in(cmd, REPO);
+        logged(cmd, &v, None);
+    }
+}
+
+#[test]
+fn help_shaped_operands_are_still_primary_checkout_mutations() {
+    let commit = "primary-checkout-mutation:commit";
+    let switch = "primary-checkout-mutation:switch";
+    let checkout = "primary-checkout-mutation:checkout";
+    let gh = "primary-checkout-mutation:gh-pr-checkout";
+    for (cmd, rule) in [
+        ("git commit -m --help", commit),
+        ("git commit --mess -h", commit),
+        ("git commit -m $UNKNOWN --help", commit),
+        ("git commit -Sabch -m x", commit),
+        ("git commit -m x -- -h", commit),
+        ("git switch -c -h", switch),
+        ("git switch --conflict --help topic", switch),
+        ("git checkout -b -h", checkout),
+        ("git checkout --orphan --help", checkout),
+        ("gh pr checkout 7 --branch --help", gh),
+        ("gh pr checkout 7 -bh", gh),
+        ("gh pr checkout 7 --help --help=false", gh),
+    ] {
+        logged_as(cmd, REPO, rule, Decision::Deny);
     }
 }

@@ -86,14 +86,6 @@ impl Arg {
     }
 }
 
-/// A file the command writes, from a redirect or a writing command's operand.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    /// Absolute normalized path, or `None` when unresolved.
-    pub path: Option<String>,
-    pub raw: String,
-}
-
 /// Text fed to a command's stdin that the guard can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stdin {
@@ -194,8 +186,9 @@ pub struct Invocation {
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
     pub cwd: Option<String>,
-    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`).
-    pub writes: Vec<Target>,
+    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`): each one's
+    /// absolute normalized path, or `None` when unresolved.
+    pub writes: Vec<Option<String>>,
     pub stdin: Option<Stdin>,
     /// The previous pipeline stage's command name, if this command runs in a
     /// later stage: as that stage itself, or inside a compound stage or a
@@ -868,8 +861,9 @@ impl Walker<'_> {
                 // are restored when the compound command returns.
                 r.apply_moves(sc, true);
                 let last = sc.with_fds(r.fds, |sc| self.node(body, sc, from));
-                for p in r.out_procsubs {
+                for (fds, p) in r.out_procsubs {
                     let mut inner = sc.clone();
+                    inner.fds.extend(fds);
                     inner.fds.insert(0, Stdin::Unknown);
                     self.node(&p, &mut inner, None);
                 }
@@ -1137,7 +1131,7 @@ impl Walker<'_> {
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
-                        self.word_subs(sub, sc);
+                        sc.with_fds(r.bound(), |sc| self.word_subs(sub, sc));
                     }
                     (Some(var), inner.as_ref())
                 }
@@ -1146,7 +1140,7 @@ impl Walker<'_> {
             let mut dup = None;
             let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
-                    self.word_subs(target, sc);
+                    sc.with_fds(r.bound(), |sc| self.word_subs(target, sc));
                     let target = self.resolve(target, sc);
                     let to = fd.unwrap_or(match op {
                         RedirectOp::Read | RedirectOp::ReadWrite => 0,
@@ -1172,7 +1166,7 @@ impl Walker<'_> {
                     target,
                     move_source,
                 } => {
-                    self.word_subs(target, sc);
+                    sc.with_fds(r.bound(), |sc| self.word_subs(target, sc));
                     let to = fd.unwrap_or(if *output { 1 } else { 0 });
                     let source = match (move_source, target.parts.as_deref()) {
                         (false, Some([Part::Var(name, _)])) => Some(name.as_str()),
@@ -1240,7 +1234,7 @@ impl Walker<'_> {
                     let text = if *expand {
                         match body_parts {
                             Some(parts) => {
-                                self.parts_subs(parts, sc);
+                                sc.with_fds(r.bound(), |sc| self.parts_subs(parts, sc));
                                 Stdin::Text(body.clone())
                             }
                             None => {
@@ -1254,7 +1248,7 @@ impl Walker<'_> {
                     (fd.unwrap_or(0), text)
                 }
                 Redirect::HereString { fd, word } => {
-                    self.word_subs(word, sc);
+                    sc.with_fds(r.bound(), |sc| self.word_subs(word, sc));
                     if var.is_some_and(|v| {
                         writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
                     }) {
@@ -1268,9 +1262,10 @@ impl Walker<'_> {
                 }
                 Redirect::ProcSub { fd, node, output } => {
                     if *output {
-                        r.out_procsubs.push((**node).clone());
+                        r.out_procsubs.push((r.bound(), (**node).clone()));
                     } else {
                         let mut inner = sc.clone();
+                        inner.fds.extend(r.bound());
                         self.node(node, &mut inner, None);
                     }
                     (*fd, Stdin::Unknown)
@@ -1345,10 +1340,7 @@ impl Walker<'_> {
                 r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
             }
         }
-        r.writes.push(Target {
-            path,
-            raw: target.raw.clone(),
-        });
+        r.writes.push(path);
     }
 
     /// Walk one simple command. Returns what it feeds a following pipeline
@@ -1526,10 +1518,8 @@ impl Walker<'_> {
             });
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
-            for w in &inv.writes {
-                if let Some(p) = &w.path {
-                    sc.files.insert(p.clone(), t.clone());
-                }
+            for p in inv.writes.iter().flatten() {
+                sc.files.insert(p.clone(), t.clone());
             }
         }
         if name.as_deref() == Some("tee") {
@@ -1544,8 +1534,9 @@ impl Walker<'_> {
         let piped_out = feed.clone().unwrap_or(Stdin::Unknown);
         self.out.invocations.push(inv);
         self.out.invocations.extend(extra);
-        for p in r.out_procsubs {
+        for (fds, p) in r.out_procsubs {
             let mut inner = sc.clone();
+            inner.fds.extend(fds);
             inner.fds.insert(0, piped_out.clone());
             self.node(&p, &mut inner, None);
         }
@@ -2429,11 +2420,12 @@ impl Walker<'_> {
 
 #[derive(Default)]
 struct Redirs {
-    writes: Vec<Target>,
+    writes: Vec<Option<String>>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
-    /// `> >(cmd)`: walked after the command, fed its output.
-    out_procsubs: Vec<Node>,
+    /// `> >(cmd)`: walked after the command, fed its output, with the
+    /// descriptors bound to its left.
+    out_procsubs: Vec<(HashMap<i32, Stdin>, Node)>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. An absent entry leaves the fd inherited.
     /// A later `<&N` on the same command copies
@@ -2448,6 +2440,13 @@ struct Redirs {
 }
 
 impl Redirs {
+    /// The bindings set so far: what the next redirection's expansion sees.
+    fn bound(&self) -> HashMap<i32, Stdin> {
+        let moved = self.moved_from_scope.iter().map(|fd| (*fd, Stdin::Unknown));
+        let set = self.fds.iter().map(|(fd, input)| (*fd, input.clone()));
+        moved.chain(set).collect()
+    }
+
     /// A copy reads the latest binding, falling back to the incoming pipe
     /// for fd 0 or a descriptor kept open by exec.
     fn held(&self, fd: i32, sc: &Scope, stdin: Option<&Stdin>) -> Stdin {
@@ -2832,7 +2831,7 @@ mod tests {
         let w = run("cd ~/x && rm -rf $HOME/y", "/s");
         assert_eq!(cwd_of(&w, "rm -rf /home/u/y").as_deref(), Some("/home/u/x"));
         let w = run("HOME=/r; echo hi > ~/f", "/s");
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/r/f"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/r/f"));
     }
 
     #[test]
@@ -3105,7 +3104,7 @@ mod tests {
         assert!(rm.assign("X").is_some_and(|a| a.is("1")));
         // The write target is still the command's.
         let w = run("{fd}>/s/o cmd", "/s");
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/s/o"));
     }
 
     #[test]
@@ -3458,6 +3457,41 @@ mod tests {
     }
 
     #[test]
+    fn redirection_expansions_see_the_bindings_to_their_left() {
+        let cats = |src: &str| -> Vec<Option<Stdin>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("cat"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |s: &str| Some(Stdin::Text(s.to_owned()));
+        // The substitution reads the replacement; the next command reads the
+        // group's binding again.
+        for redirect in [
+            "<<<\"$(cat <&3)\"",
+            "<<END\n$(cat <&3)\nEND\n",
+            ">\"$(cat <&3)\"",
+            ">&\"$(cat <&3)\"",
+            "< <(cat <&3)",
+            "> >(cat <&3)",
+        ] {
+            let src = format!("{{ : 3<<<inner {redirect}\ncat <&3; }} 3<<<outer");
+            assert_eq!(cats(&src), [text("inner"), text("outer")], "{src:?}");
+            let src = format!("{{ {{ cat <&3; }} 3<<<inner {redirect}\ncat <&3; }} 3<<<outer");
+            let mut got = cats(&src);
+            assert_eq!(got.pop(), Some(text("outer")), "{src:?}");
+            assert_eq!(got, [text("inner"), text("inner")], "{src:?}");
+        }
+        // A binding to the right is not set yet, and a moved source is closed.
+        let src = "{ : <<<\"$(cat <&3)\" 3<<<inner; } 3<<<outer";
+        assert_eq!(cats(src), [text("outer")]);
+        let src = "{ : 4<&3- <<<\"$(cat <&3)\"; } 3<<<outer";
+        assert_eq!(cats(src), [Some(Stdin::Unknown)]);
+    }
+
+    #[test]
     fn a_group_scopes_its_redirected_descriptors() {
         let w = run("{ cat; } 3<<<marker", "/s");
         assert_eq!(w.invocations[0].stdin, None);
@@ -3594,7 +3628,7 @@ mod tests {
         // Inside the group, `$f` is already the fd number.
         let w = run("f=/tmp/a; { rm -rf \"$f\"; } {f}>/s/o", "/s");
         assert_eq!(names(&w), ["rm -rf ?"]);
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/s/o"));
         // After it.
         let w = run("f=/tmp/a; { :; } {f}>/s/o; rm -rf \"$f\"", "/s");
         assert_eq!(names(&w), [":", "rm -rf ?"]);
@@ -3637,7 +3671,7 @@ mod tests {
             let w = run(src, "/s");
             let writes = &w.invocations[0].writes;
             assert_eq!(writes.len(), 1, "{src}");
-            assert_eq!(writes[0].path.as_deref(), Some("/s/2-"), "{src}");
+            assert_eq!(writes[0].as_deref(), Some("/s/2-"), "{src}");
         }
     }
 

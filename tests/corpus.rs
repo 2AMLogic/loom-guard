@@ -18,8 +18,14 @@
 //! - agreement falling below the floor below.
 //!
 //! `UPDATE_CORPUS_REPORT=1 cargo test --test corpus` rewrites
-//! `tests/corpus/REPORT.md`. Without it, `committed_report_matches_corpus`
-//! fails while the committed report is not the one this tree generates.
+//! `tests/corpus/REPORT.md`. Without it, `corpus_agreement` fails while the
+//! committed report is not the one this tree generates.
+//!
+//! Every "Real gaps" row of the report also has a line in
+//! `tests/corpus/gap-dispositions.tsv`: a disposition (`inert-data`,
+//! `real-miss` or `undecided`) and a reason ([`Disposition`]). The report
+//! lists the gaps under their disposition, and `corpus_agreement` fails on a
+//! gap row without an entry and on an entry that matches no gap row.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -38,9 +44,12 @@ const HOME: &str = "/home/agent";
 /// as the guard improves; never lower it without saying why in the PR.
 const AGREEMENT_FLOOR_PERCENT: usize = 60;
 /// The committed report: what `corpus_agreement` rewrites under
-/// `UPDATE_CORPUS_REPORT`, and what `committed_report_matches_corpus` compares
-/// the rendered report against.
+/// `UPDATE_CORPUS_REPORT`, and what it compares the rendered report against
+/// otherwise.
 const REPORT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/REPORT.md");
+/// The committed dispositions: what each gap row is.
+const DISPOSITIONS_FILE: &str = "tests/corpus/gap-dispositions.tsv";
+const DISPOSITIONS: &str = include_str!("corpus/gap-dispositions.tsv");
 
 fn plain() -> String {
     format!("{FIX}/plain")
@@ -386,6 +395,217 @@ fn classify(row: &Row, got: Decision, would: Option<Decision>, parse: ParseStatu
     }
 }
 
+/// The classes the report lists under "Real gaps": a missed command, an
+/// enforced block on an allow row, or the wrong strength.
+fn is_gap(c: Class) -> bool {
+    matches!(c, Class::GapMissed | Class::GapFalseBlock | Class::GapWrongStrength)
+}
+
+/// What a gap row is, as committed in [`DISPOSITIONS_FILE`]: a line that
+/// names the gap and says why the Rust guard does not produce `expect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Disposition {
+    /// No shell or interpreter receives the text the bash guard flagged.
+    InertData,
+    /// The Rust guard should fire here and does not: input for its own issue.
+    RealMiss,
+    /// Needs a decision.
+    Undecided,
+}
+
+impl Disposition {
+    const ALL: [Disposition; 3] = [
+        Disposition::InertData,
+        Disposition::RealMiss,
+        Disposition::Undecided,
+    ];
+
+    fn parse(s: &str) -> Option<Disposition> {
+        match s {
+            "inert-data" => Some(Disposition::InertData),
+            "real-miss" => Some(Disposition::RealMiss),
+            "undecided" => Some(Disposition::Undecided),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Disposition::InertData => "inert-data",
+            Disposition::RealMiss => "real-miss",
+            Disposition::Undecided => "undecided",
+        }
+    }
+}
+
+/// One data line of [`DISPOSITIONS_FILE`].
+struct Entry {
+    /// The corpus row it is for.
+    key: RowKey,
+    disposition: Disposition,
+    reason: String,
+    /// Its line in the dispositions file.
+    line: usize,
+}
+
+/// The columns of a corpus row that decide its verdict. Two rows with the
+/// same key get the same verdict, so one entry may cover both; two rows that
+/// differ in `cwd`, `env` or `config` never share a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowKey {
+    source: String,
+    cmd_raw: String,
+    mounts: String,
+    cwd: String,
+    env: String,
+    /// The `config` column as [`config_key`] renders it.
+    config: String,
+}
+
+impl RowKey {
+    fn of(row: &Row) -> Self {
+        RowKey {
+            source: row.source.clone(),
+            cmd_raw: row.cmd_raw.clone(),
+            mounts: row.mounts.clone(),
+            cwd: row.cwd.clone(),
+            env: row.env.clone(),
+            config: config_key(&row.config),
+        }
+    }
+
+    /// The key as the file spells it: the six columns after the disposition.
+    fn text(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.source, self.cmd_raw, self.mounts, self.cwd, self.env, self.config
+        )
+    }
+}
+
+/// A `config` no longer than this is a key as written; a longer one is a
+/// digest (a `.loom/config.json` runs to some 1,900 characters).
+const CONFIG_VERBATIM_CHARS: usize = 120;
+
+/// The `config` column as a key holds it: as written when it is short, else
+/// `fnv1a:` and the digest's 16 hex digits.
+fn config_key(config: &str) -> String {
+    if config.chars().count() <= CONFIG_VERBATIM_CHARS {
+        config.to_owned()
+    } else {
+        format!("fnv1a:{:016x}", fnv1a(config))
+    }
+}
+
+/// FNV-1a, 64 bits. Written out rather than taken from std, whose hasher may
+/// change between Rust versions; a committed digest has to keep its meaning.
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The data lines of a dispositions file: `disposition`, the six key columns
+/// and a reason. A malformed line is an error naming it.
+fn parse_dispositions(text: &str) -> Result<Vec<Entry>, String> {
+    let bad = |n: usize, what: &str| format!("{DISPOSITIONS_FILE}:{n}: {what}");
+    let mut entries: Vec<Entry> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let n = n + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 8 {
+            return Err(bad(n, &format!("8 fields expected, {} found", f.len())));
+        }
+        let Some(disposition) = Disposition::parse(f[0]) else {
+            return Err(bad(
+                n,
+                &format!("{:?} is not a disposition (inert-data, real-miss or undecided)", f[0]),
+            ));
+        };
+        if f[7].trim().is_empty() {
+            return Err(bad(n, "the reason is empty"));
+        }
+        let key = RowKey {
+            source: f[1].to_owned(),
+            cmd_raw: f[2].to_owned(),
+            mounts: f[3].to_owned(),
+            cwd: f[4].to_owned(),
+            env: f[5].to_owned(),
+            config: f[6].to_owned(),
+        };
+        if entries.iter().any(|e| e.key == key) {
+            return Err(bad(
+                n,
+                &format!("a second entry for `{}`: one entry covers every row with its key", f[2]),
+            ));
+        }
+        entries.push(Entry {
+            key,
+            disposition,
+            reason: f[7].to_owned(),
+            line: n,
+        });
+    }
+    Ok(entries)
+}
+
+/// [`parse_dispositions`] over the committed file.
+fn dispositions() -> Result<Vec<Entry>, String> {
+    parse_dispositions(DISPOSITIONS)
+}
+
+/// The entry for `row`, if it has one.
+fn entry_of<'a>(row: &Row, entries: &'a [Entry]) -> Option<&'a Entry> {
+    entries.iter().find(|e| e.key == RowKey::of(row))
+}
+
+/// Gap rows without an entry, and entries that match no gap row: empty when
+/// the dispositions file is complete and current. Each problem names its row.
+fn disposition_problems(outcomes: &[Outcome], entries: &[Entry]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for o in outcomes.iter().filter(|o| is_gap(o.class)) {
+        let row = o.row;
+        if entry_of(row, entries).is_none() {
+            let key = RowKey::of(row);
+            problems.push(format!(
+                "corpus line {} ({}): no entry for `{}`. Add this line to {DISPOSITIONS_FILE}:\n    \
+                 <disposition>\t{}\t<reason>",
+                row.line,
+                row.area,
+                row.cmd_raw,
+                key.text()
+            ));
+        }
+    }
+    for e in entries {
+        let same = || outcomes.iter().filter(|o| RowKey::of(o.row) == e.key);
+        if same().any(|o| is_gap(o.class)) {
+            continue;
+        }
+        let gone = match same().next() {
+            // Still in the corpus, but no longer a gap.
+            Some(o) => format!("corpus line {} is now {}", o.row.line, o.class.label()),
+            None => {
+                let source = if e.key.source.is_empty() {
+                    "-"
+                } else {
+                    e.key.source.as_str()
+                };
+                format!("no corpus row has this key (source {source})")
+            }
+        };
+        problems.push(format!(
+            "{DISPOSITIONS_FILE}:{}: the entry for `{}` matches no gap row: {gone}. \
+             A change that closes a gap removes its entry.",
+            e.line, e.key.cmd_raw
+        ));
+    }
+    problems
+}
+
 struct Outcome<'a> {
     row: &'a Row,
     class: Class,
@@ -459,15 +679,23 @@ fn evaluate<'a>(rows: &'a [Row], probe: &Fixture) -> (Vec<Outcome<'a>>, usize, u
     (outcomes, agree, judged)
 }
 
+/// The classified corpus run and the three checks on it: no enforced block
+/// on an allow row, agreement at or above [`AGREEMENT_FLOOR_PERCENT`], and a
+/// committed `REPORT.md` that is the report this tree generates. The report
+/// is rendered once. Under `UPDATE_CORPUS_REPORT` it is written before the
+/// guard checks so it is available when either check fails. In the default
+/// mode, the freshness check runs after the guard checks.
 #[test]
 fn corpus_agreement() {
     let probe = Fixture::new();
     let rows = rows();
     assert!(!rows.is_empty(), "corpus is empty");
     let (outcomes, agree, judged) = evaluate(&rows, &probe);
+    let entries = dispositions().unwrap_or_else(|e| panic!("{e}"));
 
-    let report = render(&outcomes, agree, judged);
-    if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
+    let report = render(&outcomes, agree, judged, &entries);
+    let update_report = std::env::var_os("UPDATE_CORPUS_REPORT").is_some();
+    if update_report {
         std::fs::write(REPORT, &report).expect("write REPORT.md");
     }
     eprintln!("{}", report.lines().take(40).collect::<Vec<_>>().join("\n"));
@@ -486,9 +714,36 @@ fn corpus_agreement() {
         agree * 100 >= judged * AGREEMENT_FLOOR_PERCENT,
         "agreement {agree}/{judged} fell below {AGREEMENT_FLOOR_PERCENT}%"
     );
+
+    // loom-guard#130: every gap row says what it is, and no entry outlives
+    // its gap. Without this a new real miss is one more line in a long list,
+    // and a closed gap leaves a stale entry that misreports what is missing.
+    let problems = disposition_problems(&outcomes, &entries);
+    assert!(
+        problems.is_empty(),
+        "{DISPOSITIONS_FILE} is not in step with the corpus:\n{}\n\
+         After editing it, regenerate the report with \
+         `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.",
+        problems.join("\n")
+    );
+
+    // loom-guard#84: `REPORT.md` is what a reviewer reads for "no class
+    // change for any existing row", so it has to be the report this tree
+    // generates. It is only ever written, under `UPDATE_CORPUS_REPORT`, so
+    // without this check a corpus change that skips the regeneration leaves
+    // every test green behind a stale report.
+    if !update_report {
+        let committed = std::fs::read_to_string(REPORT).expect("read committed REPORT.md");
+        assert!(
+            committed == report,
+            "`tests/corpus/REPORT.md` is stale: it is not the report this tree generates. \
+             Regenerate it with `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.\n{}",
+            first_differences(&committed, &report)
+        );
+    }
 }
 
-fn render(outcomes: &[Outcome], agree: usize, judged: usize) -> String {
+fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# Corpus agreement report\n");
     let _ = writeln!(
@@ -555,53 +810,50 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize) -> String {
         );
     }
 
-    let detail = |s: &mut String, title: &str, want: &dyn Fn(Class) -> bool, limit: usize| {
-        let rows: Vec<&Outcome> = outcomes.iter().filter(|o| want(o.class)).collect();
-        if rows.is_empty() {
-            return;
+    // The real gaps, each under its disposition, then the by-design classes.
+    let reason = |o: &Outcome| entry_of(o.row, entries).map(|e| escape(&e.reason));
+    let gaps: Vec<&Outcome> = outcomes.iter().filter(|o| is_gap(o.class)).collect();
+    if !gaps.is_empty() {
+        let _ = writeln!(s, "\n## Real gaps ({})\n", gaps.len());
+        let _ = writeln!(
+            s,
+            "Each row's disposition and reason are in `{DISPOSITIONS_FILE}` \
+             (`tests/corpus/README.md`). A `real-miss` is input for its own issue.\n"
+        );
+        let under = |want: Option<Disposition>| -> Vec<&Outcome> {
+            gaps.iter()
+                .filter(|o| entry_of(o.row, entries).map(|e| e.disposition) == want)
+                .copied()
+                .collect()
+        };
+        let _ = writeln!(s, "| Disposition | Rows |\n|---|---:|");
+        for d in Disposition::ALL {
+            let _ = writeln!(s, "| {} | {} |", d.label(), under(Some(d)).len());
         }
-        let _ = writeln!(s, "\n## {title} ({})\n", rows.len());
-        let _ = writeln!(s, "| Line | Area | Source | Cwd | Expect | Got | Would | Rule | Parse | Unresolved | Command |\n|---:|---|---|---|---|---|---|---|---|---|---|");
-        for o in rows.iter().take(limit) {
-            let _ = writeln!(
-                s,
-                "| {} | {} | {} | {}{} | {} | {} | {} | {} | {:?} | {} | `{}` |",
-                o.row.line,
-                o.row.area,
-                if o.row.source.is_empty() {
-                    "-"
-                } else {
-                    o.row.source.as_str()
-                },
-                if o.row.cwd.is_empty() {
-                    "plain"
-                } else {
-                    o.row.cwd.as_str()
-                },
-                if o.row.mounts.is_empty() {
-                    String::new()
-                } else {
-                    format!("/{}", o.row.mounts)
-                },
-                o.row.expect,
-                o.got.as_str(),
-                o.would.map_or("-", Decision::as_str),
-                o.rule.unwrap_or("-"),
-                o.parse,
-                o.unresolved.join(" "),
-                cell(&o.row.cmd_raw),
+        let none = under(None);
+        if !none.is_empty() {
+            let _ = writeln!(s, "| (no entry) | {} |", none.len());
+        }
+        for d in Disposition::ALL {
+            table(
+                &mut s,
+                "###",
+                &format!("Real gaps: {}", d.label()),
+                under(Some(d)),
+                400,
+                Some("Reason"),
+                &reason,
             );
         }
-        if rows.len() > limit {
-            let _ = writeln!(s, "\n… and {} more.", rows.len() - limit);
+        if !none.is_empty() {
+            table(&mut s, "###", "Real gaps: no entry", none, 400, Some("Reason"), &reason);
         }
+    }
+
+    let detail = |s: &mut String, title: &str, want: &dyn Fn(Class) -> bool, limit: usize| {
+        let rows = outcomes.iter().filter(|o| want(o.class)).collect();
+        table(s, "##", title, rows, limit, None, &|_| None);
     };
-    detail(
-        &mut s,
-        "Real gaps",
-        &|c| matches!(c, Class::GapMissed | Class::GapFalseBlock | Class::GapWrongStrength),
-        400,
-    );
     detail(
         &mut s,
         "By design: unresolved, allowed",
@@ -625,37 +877,81 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize) -> String {
 }
 
 /// A table cell: keep the corpus encoding (never a decoded catastrophic
-/// phrase), escape pipes, and cap the length.
+/// phrase), escape pipes and backticks, and cap the length.
 fn cell(raw: &str) -> String {
-    let mut c: String = raw.replace('|', "\\|").replace('`', "'");
+    let mut c = escape(raw);
     if c.chars().count() > 110 {
         c = c.chars().take(107).collect::<String>() + "...";
     }
     c
 }
 
-/// loom-guard#84: `REPORT.md` is what a reviewer reads for "no class change
-/// for any existing row", so it has to be the report this tree generates. It
-/// is only ever written, under `UPDATE_CORPUS_REPORT`, so without this check
-/// a corpus change that skips the regeneration leaves every test green behind
-/// a stale report.
-#[test]
-fn committed_report_matches_corpus() {
-    if std::env::var_os("UPDATE_CORPUS_REPORT").is_some() {
-        eprintln!("UPDATE_CORPUS_REPORT is set: rewriting the report, not comparing it");
+/// A table cell of any length: pipes would end the cell, and a backtick
+/// would open or close the code span around the command.
+fn escape(raw: &str) -> String {
+    raw.replace('|', "\\|").replace('`', "'")
+}
+
+/// One row of a detail table. `extra` is a cell before the command.
+fn report_row(o: &Outcome, extra: Option<String>) -> String {
+    format!(
+        "| {} | {} | {} | {}{} | {} | {} | {} | {} | {:?} | {} |{} `{}` |",
+        o.row.line,
+        o.row.area,
+        if o.row.source.is_empty() {
+            "-"
+        } else {
+            o.row.source.as_str()
+        },
+        if o.row.cwd.is_empty() {
+            "plain"
+        } else {
+            o.row.cwd.as_str()
+        },
+        if o.row.mounts.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", o.row.mounts)
+        },
+        o.row.expect,
+        o.got.as_str(),
+        o.would.map_or("-", Decision::as_str),
+        o.rule.unwrap_or("-"),
+        o.parse,
+        o.unresolved.join(" "),
+        extra.map_or(String::new(), |e| format!(" {e} |")),
+        cell(&o.row.cmd_raw),
+    )
+}
+
+/// A detail table: `title`, then at most `limit` of `rows`. A named `extra`
+/// column goes before the command, with `cell`'s value for each row.
+fn table(
+    s: &mut String,
+    heading: &str,
+    title: &str,
+    rows: Vec<&Outcome>,
+    limit: usize,
+    extra: Option<&str>,
+    cell_of: &dyn Fn(&Outcome) -> Option<String>,
+) {
+    if rows.is_empty() {
         return;
     }
-    let probe = Fixture::new();
-    let rows = rows();
-    let (outcomes, agree, judged) = evaluate(&rows, &probe);
-    let generated = render(&outcomes, agree, judged);
-    let committed = std::fs::read_to_string(REPORT).expect("read committed REPORT.md");
-    assert!(
-        committed == generated,
-        "`tests/corpus/REPORT.md` is stale: it is not the report this tree generates. \
-         Regenerate it with `UPDATE_CORPUS_REPORT=1 cargo test --test corpus`.\n{}",
-        first_differences(&committed, &generated)
+    let _ = writeln!(s, "\n{heading} {title} ({})\n", rows.len());
+    let (name, bar) =
+        extra.map_or((String::new(), String::new()), |n| (format!("{n} | "), String::from("---|")));
+    let _ = writeln!(
+        s,
+        "| Line | Area | Source | Cwd | Expect | Got | Would | Rule | Parse | Unresolved | {name}Command |\n\
+         |---:|---|---|---|---|---|---|---|---|---|---|{bar}"
     );
+    for o in rows.iter().take(limit) {
+        let _ = writeln!(s, "{}", report_row(o, cell_of(o)));
+    }
+    if rows.len() > limit {
+        let _ = writeln!(s, "\n… and {} more.", rows.len() - limit);
+    }
 }
 
 /// The first lines at which the committed and the generated report differ,
@@ -686,10 +982,11 @@ fn first_differences(committed: &str, generated: &str) -> String {
 
 /// The committed corpus files, read at run time so the check covers exactly
 /// what is in the tree.
-const COMMITTED: [&str; 3] = [
+const COMMITTED: [&str; 4] = [
     "tests/corpus/guard-engine-compat-corpus.tsv",
     "tests/corpus/REPORT.md",
     "tests/corpus/README.md",
+    DISPOSITIONS_FILE,
 ];
 
 /// Loom's `GC_FORBIDDEN_RAW` and `GC_FORBIDDEN_RE`
@@ -828,20 +1125,28 @@ fn literal_catastrophic(line: &str) -> Option<&'static str> {
     None
 }
 
-/// loom-guard#4: no committed corpus or report line holds a catastrophic
-/// spelling literally, by Loom's own list, and no row still trips a
-/// catastrophic-tier rule with each `{{}}` read as a break ([`decode_with`]).
+/// Each line of `text` that holds a catastrophic spelling literally, with its
+/// file and line: what the committed-file check reports.
+fn literal_spellings(file: &str, text: &str) -> Vec<String> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(n, line)| {
+            literal_catastrophic(line).map(|what| format!("{file}:{}: {what}", n + 1))
+        })
+        .collect()
+}
+
+/// loom-guard#4: no committed corpus, report or dispositions line holds a
+/// catastrophic spelling literally, by Loom's own list, and no row still
+/// trips a catastrophic-tier rule with each `{{}}` read as a break
+/// ([`decode_with`]).
 #[test]
 fn committed_corpus_holds_no_literal_catastrophic_spelling() {
     let mut found = Vec::new();
     for file in COMMITTED {
         let path = format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).expect("read committed corpus file");
-        for (n, line) in text.lines().enumerate() {
-            if let Some(what) = literal_catastrophic(line) {
-                found.push(format!("{file}:{}: {what}", n + 1));
-            }
-        }
+        found.extend(literal_spellings(file, &text));
     }
     let probe = Fixture::new();
     for row in rows() {
@@ -909,4 +1214,221 @@ fn literal_catastrophic_check_catches_a_raw_row() {
     assert!(trips(&rf));
     assert!(!trips("r{{}}m -rf /"));
     assert!(!trips("git push --for{{}}ce origin main"));
+    // loom-guard#130: the dispositions file is one of the committed files,
+    // and its reason column is read like any other.
+    assert!(COMMITTED.contains(&DISPOSITIONS_FILE));
+    let line = format!("real-miss\tloom-guard#130\tcat <<'EOF'{{NL}}ls{{NL}}EOF\t\t\t\t\t\t{rf}");
+    assert_eq!(
+        literal_spellings(DISPOSITIONS_FILE, &format!("# a comment\n{line}\n")),
+        [format!("{DISPOSITIONS_FILE}:2: recursive or forced remove")]
+    );
+    assert!(literal_spellings(
+        DISPOSITIONS_FILE,
+        "real-miss\tsrc\tr{{}}m -rf /\t\t\t\t\t\ta reason"
+    )
+    .is_empty());
+}
+
+/// A corpus row for a test: the fields that tell rows apart are given, the
+/// rest are empty.
+fn test_row(line: usize, cmd: &str, cwd: &str, env: &str, config: &str) -> Row {
+    Row {
+        line,
+        expect: "deny".into(),
+        area: "test".into(),
+        cmd_raw: cmd.into(),
+        mounts: String::new(),
+        cwd: cwd.into(),
+        env: env.into(),
+        status: String::new(),
+        source: String::new(),
+        config: config.into(),
+    }
+}
+
+/// A data line of the dispositions file for `row`.
+fn test_line(disposition: &str, row: &Row, reason: &str) -> String {
+    format!(
+        "{disposition}\t{}\t{}\t{}\t{}\t{}\t{}\t{reason}",
+        row.source,
+        row.cmd_raw,
+        row.mounts,
+        row.cwd,
+        row.env,
+        config_key(&row.config)
+    )
+}
+
+fn test_entries(lines: &[String]) -> Vec<Entry> {
+    parse_dispositions(&lines.join("\n")).expect("the test's dispositions parse")
+}
+
+/// `row` classified `class`: what [`evaluate`] returns, minus the verdict.
+fn test_outcome(row: &Row, class: Class) -> Outcome<'_> {
+    Outcome {
+        row,
+        class,
+        got: Decision::Allow,
+        rule: None,
+        would: None,
+        parse: ParseStatus::Understood,
+        unresolved: Vec::new(),
+    }
+}
+
+/// `row` as a missed gap: allowed, understood, no rule firing.
+fn test_gap(row: &Row) -> Outcome<'_> {
+    test_outcome(row, Class::GapMissed)
+}
+
+/// loom-guard#130: a gap row without an entry is a problem that names the
+/// row, and so is an entry that matches no gap row.
+#[test]
+fn a_gap_row_without_an_entry_and_a_stale_entry_are_each_named() {
+    let a = test_row(10, "cat <<'EOF'{{NL}}ls{{NL}}EOF", "", "", "");
+    let b = test_row(20, "cargo clean", "", "", "");
+    let closed = test_row(30, "cargo test", "", "", "");
+    let gone = test_row(40, "cargo bench", "peer-worktree", "", "");
+    let (ra, rb, rc) = ("a body that cat prints", "the walker skips it", "a closed gap");
+    let entries = test_entries(&[
+        test_line("inert-data", &a, ra),
+        test_line("real-miss", &b, rb),
+    ]);
+    assert!(disposition_problems(&[test_gap(&a), test_gap(&b)], &entries).is_empty());
+
+    // A gap row without an entry: the row is named, with the line to add.
+    let entries = test_entries(&[test_line("inert-data", &a, ra)]);
+    let problems = disposition_problems(&[test_gap(&a), test_gap(&b)], &entries);
+    assert_eq!(problems.len(), 1, "{}", problems.join("\n"));
+    let problem = &problems[0];
+    assert!(
+        problem.contains("corpus line 20 (test): no entry for `cargo clean`"),
+        "{problem}"
+    );
+    assert!(problem.contains(&RowKey::of(&b).text()), "{problem}");
+    assert!(!problem.contains("cat <<"), "{problem}");
+
+    // An entry whose row is still in the corpus but is no longer a gap: the
+    // entry's line, the corpus line and what the row is now.
+    let entries = test_entries(&[
+        test_line("inert-data", &a, ra),
+        test_line("real-miss", &b, rb),
+        test_line("undecided", &closed, rc),
+    ]);
+    let outcomes = [
+        test_gap(&a),
+        test_gap(&b),
+        test_outcome(&closed, Class::AgreeWould),
+    ];
+    let problems = disposition_problems(&outcomes, &entries);
+    assert_eq!(problems.len(), 1, "{}", problems.join("\n"));
+    let problem = &problems[0];
+    assert!(
+        problem.contains(&format!(
+            "{DISPOSITIONS_FILE}:3: the entry for `cargo test` matches no gap row: \
+             corpus line 30 is now {}",
+            Class::AgreeWould.label()
+        )),
+        "{problem}"
+    );
+    assert!(problem.contains("removes its entry"), "{problem}");
+
+    // An entry whose row is gone: its line, its command and where it came from.
+    let entries = test_entries(&[
+        test_line("inert-data", &a, ra),
+        test_line("undecided", &gone, rc),
+    ]);
+    let problems = disposition_problems(&[test_gap(&a)], &entries);
+    assert_eq!(problems.len(), 1, "{}", problems.join("\n"));
+    assert!(
+        problems[0].contains(&format!(
+            "{DISPOSITIONS_FILE}:2: the entry for `cargo bench` matches no gap row: \
+             no corpus row has this key (source -)"
+        )),
+        "{}",
+        problems[0]
+    );
+}
+
+/// loom-guard#130: an entry covers the rows with its key and no other. Two
+/// rows that differ only in `cwd`, `env` or `config` are not both satisfied by
+/// one entry; two identical rows are.
+#[test]
+fn an_entry_covers_only_the_rows_with_its_key() {
+    let base = test_row(1, "cargo clean", "", "", "");
+    let entries = test_entries(&[test_line("undecided", &base, "needs a decision")]);
+    for field in ["cwd", "env", "config", "source", "mounts", "command"] {
+        let mut other = test_row(2, "cargo clean", "", "", "");
+        match field {
+            "cwd" => other.cwd = "main-checkout".into(),
+            "env" => other.env = "LOOM_GUARD_CARGO_CLEAN=1".into(),
+            "config" => other.config = r#"{"guards":{"cargoCleanScope":false}}"#.into(),
+            "source" => other.source = "loom-guard#130".into(),
+            "mounts" => other.mounts = "tmp-tmpfs".into(),
+            "command" => other.cmd_raw = "cargo test".into(),
+            _ => unreachable!(),
+        }
+        let problems = disposition_problems(&[test_gap(&base), test_gap(&other)], &entries);
+        assert_eq!(problems.len(), 1, "{field}: {}", problems.join("\n"));
+        assert!(
+            problems[0]
+                .contains(&format!("corpus line 2 (test): no entry for `{}`", other.cmd_raw)),
+            "{field}: {}",
+            problems[0]
+        );
+    }
+    // Two rows that differ only in what does not decide a verdict: `expect`
+    // and `status`. One entry covers both, deliberately: it serves the gap
+    // row, and it is not stale while that row is a gap.
+    let mut twin = test_row(3, "cargo clean", "", "", "");
+    twin.expect = "any".into();
+    twin.status = "open-bug".into();
+    let outcomes = [test_gap(&base), test_outcome(&twin, Class::ReportOnly)];
+    assert!(disposition_problems(&outcomes, &entries).is_empty());
+}
+
+/// loom-guard#130: a malformed line is an error that names it.
+#[test]
+fn a_malformed_disposition_line_is_named() {
+    let row = test_row(1, "cargo clean", "", "", "");
+    let ok = test_line("undecided", &row, "needs a decision");
+    for (lines, expected) in [
+        (
+            vec![ok.clone(), test_line("maybe", &row, "r")],
+            ":2: \"maybe\" is not a disposition",
+        ),
+        (vec![ok.clone(), "undecided\ta\tb".to_owned()], ":2: 8 fields expected, 3 found"),
+        (vec![ok.clone(), test_line("real-miss", &row, "  ")], ":2: the reason is empty"),
+        (
+            vec![ok.clone(), test_line("real-miss", &row, "a second entry")],
+            ":2: a second entry for `cargo clean`",
+        ),
+    ] {
+        let err = parse_dispositions(&lines.join("\n"))
+            .err()
+            .expect("a malformed file");
+        assert!(err.contains(expected), "{err}");
+    }
+    // A comment and a blank line are not data.
+    let parsed = parse_dispositions(&format!("# a comment\n\n{ok}\n")).expect("parses");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].line, 3);
+    assert_eq!(parsed[0].key, RowKey::of(&row));
+    assert_eq!(parsed[0].disposition, Disposition::Undecided);
+}
+
+/// loom-guard#130: a short `config` is a key as written and a long one is a
+/// digest; the digest is FNV-1a, whose published values are pinned here.
+#[test]
+fn a_long_config_is_a_digest_of_its_text() {
+    assert_eq!(config_key(""), "");
+    assert_eq!(config_key(&"x".repeat(120)), "x".repeat(120));
+    let long = "y".repeat(121);
+    assert_eq!(config_key(&long), format!("fnv1a:{:016x}", fnv1a(&long)));
+    assert_eq!(config_key(&long).len(), "fnv1a:".len() + 16);
+    assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
+    assert_eq!(fnv1a("foobar"), 0x8594_4171_f739_67e8);
+    // Two long configs that differ in one character get different keys.
+    let other = format!("{}z", &long[..120]);
+    assert_ne!(config_key(&other), config_key(&format!("{}y", &long[..120])));
 }
