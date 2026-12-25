@@ -29,6 +29,23 @@ its GitHub Release notes, so a tag cannot be released without one.
   log-mode `force-op` check alone, as does a mirror push outside any
   repository. The rule's description now says what it matches. No rule id,
   mode or tier change. 19 corpus rows.
+- `force-op:protected` judges a force push by the branches its refspecs name,
+  not by the branch checked out
+  ([#127](https://github.com/2AMLogic/loom-guard/issues/127)). Under
+  `forceScope: protected`, a push naming working branches recorded
+  `force-op:protected` from `main`, and a push naming the default branch
+  recorded nothing from a worktree. The check now takes each refspec's
+  destination: a protected branch records `force-op:protected`; a destination
+  that names no single branch records `force-op:detached` (a word the walk
+  cannot resolve, a pattern, or the matching refspec `:`, unless it asks as
+  an every-branch push above); anything else
+  records nothing. `heads/main` reads as `main`. A push with no refspec and
+  `git reset --hard` still take the checked-out branch. `LOOM_DEFAULT_BRANCH`
+  joins `REQUEST_ENV` and names one more protected branch for this check, and
+  the branch `origin/HEAD` names is protected too. The catastrophic tier reads
+  the same destinations as before, so no row that reached it changes its
+  decision, and `forceScope: all` and `off` are unchanged. The rule stays in
+  log mode. 8 corpus rows leave "would fire" and 1 leaves "Real gaps".
 
 ## [0.2.0] - 2026-12-24
 

@@ -284,6 +284,206 @@ fn force_push_of_every_branch() {
     assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{v:?}");
 }
 
+/// `Probe`'s tree with `origin/HEAD` naming `develop`: the primary checkout
+/// is on `develop`, the worktree on a detached `HEAD`.
+struct OriginHead;
+
+impl RepoProbe for OriginHead {
+    fn repo_of(&self, path: &str) -> Option<RepoInfo> {
+        Probe.repo_of(path).map(|r| RepoInfo {
+            branch: r.is_primary.then(|| "develop".to_owned()),
+            default_branch: Some("develop".into()),
+            ..r
+        })
+    }
+}
+
+/// `cmd` from `cwd`, with force scope `scope` and `LOOM_DEFAULT_BRANCH` set
+/// to `default_branch` when it is `Some`.
+fn eval_scoped(cmd: &str, cwd: &str, scope: &str, default_branch: Option<&str>) -> Verdict {
+    scoped(cmd, cwd, scope, default_branch, &Probe)
+}
+
+fn scoped(
+    cmd: &str,
+    cwd: &str,
+    scope: &str,
+    default_branch: Option<&str>,
+    probe: &dyn RepoProbe,
+) -> Verdict {
+    let env: BTreeMap<String, String> = default_branch
+        .map(|b| ("LOOM_DEFAULT_BRANCH".to_owned(), b.to_owned()))
+        .into_iter()
+        .collect();
+    let cfg = Config::resolve(|k| (k == "LOOM_FORCE_SCOPE").then(|| scope.to_owned()), None);
+    let req = Request {
+        command: cmd.to_owned(),
+        cwd: Some(cwd.to_owned()),
+        home: Some(HOME.to_owned()),
+        env,
+    };
+    evaluate_with(&req, &cfg, probe)
+}
+
+/// The verdict allows, and records `rule` with `would = ask`, or records
+/// nothing when `rule` is `None`.
+fn logged(cmd: &str, v: &Verdict, rule: Option<&str>) {
+    assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    match rule {
+        Some(rule) => {
+            assert_eq!(v.rule, Some(rule), "{cmd:?}: {v:?}");
+            assert_eq!(v.would, Some(Decision::Ask), "{cmd:?}: {v:?}");
+        }
+        None => assert!(v.matches.is_empty(), "{cmd:?}: {v:?}"),
+    }
+}
+
+/// loom-guard#127: under `protected`, a force push with refspecs is judged by
+/// the branches they name. It was judged by the branch checked out, so a push
+/// to working branches recorded `force-op:protected` from `main`, and a push
+/// to the default branch recorded nothing from a worktree.
+#[test]
+fn protected_force_push_judges_the_named_destinations() {
+    let protected = "protected";
+    // From `main`: the branches named are working branches.
+    for cmd in [
+        cat(&["git push --for", "ce origin feature/x"]),
+        cat(&["git push -", "f origin +feature/x"]),
+        cat(&["git push --for", "ce origin HEAD:feature/x"]),
+        cat(&["git push --for", "ce origin feature/x feature/y"]),
+        cat(&["git push -", "f origin +feature/x HEAD:feature/y"]),
+        cat(&["git push --for", "ce origin feature/x:refs/heads/feature/y"]),
+    ] {
+        let v = eval_scoped(&cmd, REPO, protected, None);
+        logged(&cmd, &v, None);
+    }
+    // From a worktree, with `develop` the configured default branch.
+    let develop = Some("develop");
+    for cmd in [
+        cat(&["git push --for", "ce origin develop"]),
+        cat(&["git push --for", "ce origin refs/heads/develop"]),
+        cat(&["git push --for", "ce origin feature/x develop"]),
+        cat(&["git push -", "f origin +develop"]),
+        cat(&["git push --for", "ce origin HEAD:develop"]),
+        cat(&["git push --for", "ce origin heads/main"]),
+        cat(&["git push --for", "ce origin feature/x:heads/master"]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, develop);
+        logged(&cmd, &v, Some("force-op:protected"));
+    }
+    // Negative control: without the variable, `develop` is a working branch.
+    for cmd in [
+        cat(&["git push --for", "ce origin develop"]),
+        cat(&["git push --for", "ce origin refs/heads/develop"]),
+        cat(&["git push --for", "ce origin feature/x develop"]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, None);
+        logged(&cmd, &v, None);
+    }
+    // `origin/HEAD` protects its branch too, on the checked-out branch.
+    for (cmd, rule) in [
+        ("git reset --hard", Some("force-op:protected")),
+        (&cat(&["git push --for", "ce origin feature/x"]), None),
+    ] {
+        let v = scoped(cmd, REPO, protected, None, &OriginHead);
+        logged(cmd, &v, rule);
+    }
+    // The other scopes do not look at the names.
+    for (scope, rule) in [("all", Some("force-op:all")), ("off", None)] {
+        let cmd = cat(&["git push --for", "ce origin feature/y"]);
+        let v = eval_scoped(&cmd, WT, scope, None);
+        logged(&cmd, &v, rule);
+    }
+}
+
+/// loom-guard#127: a destination that names no single branch is `detached`
+/// under `protected`, whatever branch is checked out. One that reaches the
+/// default branch (`:`, a covering pattern) is the catastrophic tier's
+/// (loom-guard#128).
+#[test]
+fn protected_force_push_marks_an_unresolved_destination_detached() {
+    let protected = "protected";
+    for cmd in [
+        cat(&["git push --for", "ce origin $B"]),
+        cat(&["git push --for", "ce origin HEAD:$B"]),
+        cat(&["git push --for", "ce origin feature/$B"]),
+        cat(&["git push --for", "ce origin feature/x $B"]),
+        cat(&[
+            "git push --for",
+            "ce origin refs/heads/feature/*:refs/heads/feature/*",
+        ]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, None);
+        logged(&cmd, &v, Some("force-op:detached"));
+    }
+    // From `main`, an unknown destination and `:` are denied; a pattern that
+    // misses the default branch is not.
+    for cmd in [
+        cat(&["git push --for", "ce origin $B"]),
+        cat(&["git push --for", "ce origin HEAD:$B"]),
+        cat(&["git push --for", "ce origin feature/$B"]),
+        cat(&["git push --for", "ce origin :"]),
+    ] {
+        let v = eval_scoped(&cmd, REPO, protected, None);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{cmd:?}: {v:?}");
+    }
+    let cmd = cat(&[
+        "git push --for",
+        "ce origin refs/heads/feature/*:refs/heads/feature/*",
+    ]);
+    let v = eval_scoped(&cmd, REPO, protected, None);
+    logged(&cmd, &v, Some("force-op:detached"));
+    // `:` and a covering pattern ask from a worktree, under any scope.
+    for cmd in [
+        cat(&["git push --for", "ce origin refs/heads/*:refs/heads/*"]),
+        cat(&["git push --for", "ce origin :"]),
+    ] {
+        let v = eval_scoped(&cmd, WT, protected, None);
+        assert_eq!(v.decision, Decision::Ask, "{cmd:?}: {v:?}");
+        assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"), "{cmd:?}: {v:?}");
+    }
+}
+
+/// loom-guard#127: a push with no refspec and `git reset --hard` still take
+/// the checked-out branch, which `LOOM_DEFAULT_BRANCH` protects too.
+#[test]
+fn protected_force_ops_still_take_the_checked_out_branch() {
+    let protected = "protected";
+    let push = cat(&["git push --for", "ce"]);
+    let head = cat(&["git push --for", "ce origin HEAD"]);
+    let feature = cat(&["git push --for", "ce origin feature/x"]);
+    let main = cat(&["git push --for", "ce origin main"]);
+    for (cmd, cwd, default_branch, rule) in [
+        ("git reset --hard", REPO, None, Some("force-op:protected")),
+        ("git reset --hard", WT, None, None),
+        ("git reset --hard", WT, Some("feature/x"), Some("force-op:protected")),
+        ("git reset --hard origin/feature/issue-1", WT, None, None),
+        (push.as_str(), WT, None, None),
+    ] {
+        let v = eval_scoped(cmd, cwd, protected, default_branch);
+        logged(cmd, &v, rule);
+    }
+    // On a detached `HEAD`, a refspec that leaves the branch to git is
+    // `detached`; one that names a branch is judged by it. With `origin/HEAD`
+    // on `develop`, `main` is no longer the catastrophic tier's and stays
+    // protected here.
+    for (cmd, rule) in [
+        ("git reset --hard", Some("force-op:detached")),
+        (push.as_str(), Some("force-op:detached")),
+        (head.as_str(), Some("force-op:detached")),
+        (feature.as_str(), None),
+        (main.as_str(), Some("force-op:protected")),
+    ] {
+        let v = scoped(cmd, WT, protected, None, &OriginHead);
+        logged(cmd, &v, rule);
+    }
+    // An explicit refspec to `main` is the catastrophic tier's.
+    let v = eval_scoped(&main, WT, protected, None);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{v:?}");
+}
+
 #[test]
 fn remote_repo_delete() {
     denied_by(&cat(&["gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete");
