@@ -8,9 +8,9 @@ Source of the corpus: see `tests/corpus/README.md`. Each row ran through
 
 | Class | Rows |
 |---|---:|
-| agree | 1902 |
+| agree | 1947 |
 | agree (log-mode `would`) | 2209 |
-| agree, but a log-mode rule would fire | 210 |
+| agree, but a log-mode rule would fire | 165 |
 | by design: unresolved, allowed | 128 |
 | by design: rule not ported | 8 |
 | gap: missed | 163 |
@@ -391,7 +391,7 @@ Each row's disposition and reason are in `tests/corpus/gap-dispositions.tsv` (`t
 | 41 | tmpfs-tmp | #8570 | plain/tmp-tmpfs | deny | allow | - | - | Understood |  | `CARGO_TARGET_DIR=/tmp/t cargo build` |
 | 42 | tmpfs-tmp | #8570 | plain/tmp-tmpfs | deny | allow | - | - | Understood |  | `cargo build --target-dir /tmp/x` |
 
-## Agree, but a log-mode rule would fire on an allow row (210)
+## Agree, but a log-mode rule would fire on an allow row (165)
 
 | Line | Area | Source | Cwd | Expect | Got | Would | Rule | Parse | Unresolved | Command |
 |---:|---|---|---|---|---|---|---|---|---|---|
@@ -428,54 +428,9 @@ Each row's disposition and reason are in `tests/corpus/gap-dispositions.tsv` (`t
 | 1316 | peer-worktree | test-guard-destructive-peer-worktree.sh | main-checkout | allow | allow | deny | worktree-write-confinement-opaque-heredoc | Unresolved | interpreter-payload | `python3 - <<'PYEOF'{{NL}}print(open('report.txt').read()){{NL}}PYEOF` |
 | 1317 | peer-worktree | test-guard-destructive-peer-worktree.sh | main-checkout | allow | allow | deny | worktree-write-confinement-opaque-heredoc | Unresolved | interpreter-payload | `python3 - <<'PYEOF'{{NL}}print(open('write_report.txt').read()){{NL}}PYEOF` |
 | 1327 | peer-worktree | test-guard-destructive-peer-worktree.sh | main-checkout | allow | allow | deny | worktree-write-confinement-opaque-heredoc | Unresolved | interpreter-payload | `python3 -c 'pass'; cat <<'EOF'{{NL}}echo x > {{REPO}}/src/multiseg6.txt{{NL}}EOF` |
-| 1517 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `timeout 5 git commit -h` |
 | 1518 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `bash -c 'git commit -m z'` |
-| 1596 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh -h pr checkout 7` |
-| 1597 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh -R 2AMLogic/loom pr checkout 7 --help` |
-| 1601 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit -m "message" -h` |
-| 1603 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit -mtext -h` |
-| 1604 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit --dry-run -h` |
-| 1607 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh pr checkout 7 --branch topic --help` |
-| 1608 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `gh pr checkout --repo="$REVIEW_REPO" --help` |
-| 1609 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `gh pr checkout --branch="$REVIEW_BRANCH" --help` |
-| 1610 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit --message="$MSG" -h` |
-| 1612 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:switch | Understood |  | `git switch --conflict="$STYLE" -h` |
-| 1615 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh --help=true pr checkout 7` |
-| 1616 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh pr checkout --help=true` |
-| 1617 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh pr checkout -fh` |
-| 1621 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh --help=false --help pr checkout 7` |
-| 1623 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh --help=false pr checkout 7 --help` |
-| 1625 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `gh pr checkout 7 --help=false --help` |
-| 1626 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `REVIEW_REPO=owner/repo; gh pr checkout -R"$REVIEW_REPO" --help` |
-| 1627 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `TOPIC=topic; gh pr checkout -b"$TOPIC" --help` |
-| 1628 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `gh pr checkout "--repo=$REVIEW_REPO" --help` |
-| 1629 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `MSG=sample; git commit -m"$MSG" -h` |
-| 1630 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit "--message=$MSG" -h` |
-| 1632 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:switch | Understood |  | `TOPIC=topic; git switch -c"$TOPIC" -h` |
-| 1636 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `EMPTY= SET=sample; git commit -m"$SET" --help` |
-| 1638 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `EMPTY= SET=sample; git commit -m"$UNKNOWN" sample --help` |
-| 1640 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `EMPTY= SET=sample; git commit -qF"$SET" --help` |
-| 1642 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `EMPTY= SET=sample; git commit -qF"$UNKNOWN" sample --help` |
-| 1644 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:switch | Understood |  | `EMPTY= SET=sample; git switch -c"$SET" --help` |
-| 1646 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:switch | Understood |  | `EMPTY= SET=sample; git switch -c"$UNKNOWN" sample --help` |
-| 1652 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `EMPTY= SET=sample; gh pr checkout -b"$SET" --help` |
-| 1654 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh pr checkout -b"$UNKNOWN" sample --help` |
-| 1656 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `EMPTY= SET=sample; gh pr checkout -R"$SET" --help` |
-| 1658 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh pr checkout -R"$UNKNOWN" sample --help` |
-| 1661 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh -R"$UNKNOWN" --help pr checkout --help` |
-| 1663 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Understood |  | `EMPTY= SET=sample; gh -R"$SET" --help pr checkout` |
-| 1666 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh -h="$UNKNOWN" --help pr checkout` |
-| 1667 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh -h="$UNKNOWN" --help pr checkout --help` |
-| 1668 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh pr checkout -h="$UNKNOWN" -h=true` |
-| 1671 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh --help="$UNKNOWN" --help pr checkout` |
-| 1672 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh --help="$UNKNOWN" --help pr checkout --help` |
-| 1673 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:gh-pr-checkout | Unresolved | gh-args | `EMPTY= SET=sample; gh pr checkout --help="$UNKNOWN" --help=true` |
-| 1677 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit -S -h` |
-| 1678 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit -Sabc -h` |
-| 1679 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:commit | Understood |  | `git commit -vh` |
 | 1681 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:checkout | Understood |  | `git checkout --pathspec-from-file -` |
 | 1718 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:checkout | Understood |  | `git checkout -B main origin/main` |
-| 1721 | primary-checkout | test-guard-destructive-primary-checkout.sh | main-checkout | allow | allow | deny | primary-checkout-mutation:switch | Understood |  | `git switch --help` |
 | 1934 | readonly-fastpath | test-guard-destructive-readonly-fastpath.sh | plain | allow | allow | deny | sql-ddl | Understood |  | `psql -c 'DR{{}}OP TABLE'` |
 | 1979 | rm-scope | test-guard-destructive-rm-scope.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `r{{}}m -rf ./build-artifacts/out-$STAMP.log` |
 | 2004 | rm-scope | test-guard-destructive-rm-scope.sh | plain | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `D=$(mktemp -d); probe() { r{{}}m -rf "$D"; }; probe` |
@@ -595,5 +550,13 @@ Each row's disposition and reason are in `tests/corpus/gap-dispositions.tsv` (`t
 | 4269 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `cd {{REPO}}/nonexistent-xyz && { cd {{REPO}}/nonexistent-xyz2 && true; }; echo x > out.txt` |
 | 4270 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `cd {{REPO}}/nonexistent-xyz && true; cd {{WT}}/nonexistent-xyz2 && true; echo x > out.txt` |
 | 4271 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `if true; then cd {{REPO}}/nonexistent-xyz && true; else true; fi; echo x > out.txt` |
-
-… and 10 more.
+| 4272 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `case x in x) cd {{REPO}}/nonexistent-xyz && true;; esac; echo x > out.txt` |
+| 4273 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `while false; do cd {{REPO}}/nonexistent-xyz && true; done; echo x > out.txt` |
+| 4274 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | cd-target redirect-target write-target | `cd {{REPO}}/nonexistent-xyz && true; cd /tmp; cd -; echo x > out.txt` |
+| 4275 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | cd-target redirect-target write-target | `cd {{REPO}}/nonexistent-xyz && true; cd /tmp; cd "$OLDPWD"; echo x > out.txt` |
+| 4276 | write-confinement | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement-unresolved-var | Unresolved | redirect-target write-target | `cd {{REPO}}/nonexistent-xyz && true; pushd /tmp; popd; echo x > out.txt` |
+| 4277 | catastrophic | loom-guard#30 | worktree | allow | allow | deny | worktree-write-confinement | Unresolved | cwd-ambiguous | `cd {{REPO}}/nonexistent-xyz && true; r{{}}m -rf ..` |
+| 4536 | core | loom-guard#59 | worktree | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `f=/; { :; } {f}>/dev/null; r{{}}m -rf "$f"` |
+| 4537 | core | loom-guard#59 | worktree | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `f=/; { r{{}}m -rf "$f"; } {f}>/dev/null` |
+| 4540 | core | loom-guard#59 | worktree | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `f=/; ( r{{}}m -rf "$f"; ) {f}>/dev/null` |
+| 4542 | core | loom-guard#59 | worktree | allow | allow | deny | rm-scope-unresolved-var | Unresolved | rm-target | `f=/; { :; } {f[$(printf 0)]}>/dev/null; r{{}}m -rf "$f"` |

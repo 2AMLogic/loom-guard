@@ -3252,3 +3252,48 @@ fn printenv_secret_asks_for_a_key_named_variable_and_spares_its_pointers() {
         }
     }
 }
+
+#[test]
+fn help_requests_are_not_primary_checkout_mutations() {
+    for cmd in [
+        "git commit -h",
+        "git commit --dry-run --help",
+        "git commit -S -h",
+        "git commit -m message -vh",
+        "git switch --help",
+        "git switch -c topic -h",
+        "git checkout -b topic --help",
+        "git checkout feature/y -h",
+        "gh pr checkout --help",
+        "gh -h pr checkout 7",
+        "gh pr checkout 7 -fh",
+        "gh pr checkout 7 --help=false --help=true",
+    ] {
+        let v = eval_in(cmd, REPO);
+        logged(cmd, &v, None);
+    }
+}
+
+#[test]
+fn help_shaped_operands_are_still_primary_checkout_mutations() {
+    let commit = "primary-checkout-mutation:commit";
+    let switch = "primary-checkout-mutation:switch";
+    let checkout = "primary-checkout-mutation:checkout";
+    let gh = "primary-checkout-mutation:gh-pr-checkout";
+    for (cmd, rule) in [
+        ("git commit -m --help", commit),
+        ("git commit --mess -h", commit),
+        ("git commit -m $UNKNOWN --help", commit),
+        ("git commit -Sabch -m x", commit),
+        ("git commit -m x -- -h", commit),
+        ("git switch -c -h", switch),
+        ("git switch --conflict --help topic", switch),
+        ("git checkout -b -h", checkout),
+        ("git checkout --orphan --help", checkout),
+        ("gh pr checkout 7 --branch --help", gh),
+        ("gh pr checkout 7 -bh", gh),
+        ("gh pr checkout 7 --help --help=false", gh),
+    ] {
+        logged_as(cmd, REPO, rule, Decision::Deny);
+    }
+}
