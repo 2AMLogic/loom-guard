@@ -137,7 +137,7 @@ pub static RULES: &[Rule] = &[
     rule!("force-op:all", Standard, Log, Ask, None,
         "Force operation (git push --force, git reset --hard)."),
     rule!("force-op:protected", Standard, Log, Ask, None,
-        "Force operation on main/master."),
+        "Force operation on a protected branch (main, master, the repository's default branch or LOOM_DEFAULT_BRANCH)."),
     rule!("force-op:detached", Standard, Log, Ask, None,
         "Force operation on a detached or unresolved branch."),
     rule!("ask:git-clean", Standard, Log, Ask, None,
@@ -281,6 +281,15 @@ impl<'a> Ctx<'a> {
         ["LOOM_SWEEP_ID", "LOOM_WORKTREE_PATH", "LOOM_WORKSPACE"]
             .iter()
             .any(|k| self.env.get(*k).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// `b` is a protected branch of the checkout `info` describes: `main`,
+    /// `master`, the one `origin/HEAD` names, or the one
+    /// `LOOM_DEFAULT_BRANCH` names. Read by the `protected` force scope only.
+    fn protected(&self, b: &str, info: Option<&RepoInfo>) -> bool {
+        matches!(b, "main" | "master")
+            || info.is_some_and(|r| r.is_default(b))
+            || self.env.get("LOOM_DEFAULT_BRANCH").is_some_and(|d| d == b)
     }
 }
 
@@ -597,30 +606,31 @@ fn disk_tool(name: &str, args: &[Arg]) -> bool {
     }
 }
 
-/// Non-option words, skipping the operand of each option in `with_arg`.
+/// Non-option words, skipping the operand of each option in `with_arg`. A
+/// word the walk cannot resolve comes back as `""`.
 fn positionals<'a>(args: &'a [Arg], with_arg: &[&str]) -> Vec<&'a str> {
+    positional_args(args, with_arg)
+        .iter()
+        .map(|a| a.as_str().unwrap_or(""))
+        .collect()
+}
+
+/// The operands [`positionals`] returns, with their words: an unresolved one
+/// still has `text: None`.
+fn positional_args<'a>(args: &'a [Arg], with_arg: &[&str]) -> Vec<&'a Arg> {
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
-        let Some(t) = a.as_str() else {
-            if skip {
-                skip = false;
-            } else if !a.is_option() {
-                out.push("");
-            }
-            continue;
-        };
         if skip {
             skip = false;
             continue;
         }
-        if t.starts_with('-') && t.len() > 1 {
-            if with_arg.contains(&t) {
-                skip = true;
-            }
-            continue;
+        match a.as_str() {
+            Some(t) if t.starts_with('-') && t.len() > 1 => skip = with_arg.contains(&t),
+            Some(_) => out.push(a),
+            None if !a.is_option() => out.push(a),
+            None => {}
         }
-        out.push(t);
     }
     out
 }
@@ -1091,15 +1101,18 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                     || t == "--force-if-includes"
                     || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
             });
-            let pos =
-                positionals(rest, &["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
-            let refspecs = pos.get(1..).unwrap_or(&[]);
-            let force = force_flag || refspecs.iter().any(|r| r.starts_with('+'));
+            let operands = positional_args(
+                rest,
+                &["-o", "--push-option", "--repo", "--receive-pack", "--exec"],
+            );
+            let refspecs = operands.get(1..).unwrap_or(&[]);
+            let words: Vec<&str> = refspecs.iter().map(|a| a.as_str().unwrap_or("")).collect();
+            let force = force_flag || words.iter().any(|r| r.starts_with('+'));
             if !force {
                 return;
             }
             let current = repo_info.as_ref().and_then(|r| r.branch.clone());
-            let dests: Vec<Option<String>> = refspecs
+            let dests: Vec<Option<String>> = words
                 .iter()
                 .map(|r| {
                     let r = r.trim_start_matches('+');
@@ -1116,7 +1129,7 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 b.as_deref()
                     .is_some_and(|b| default_branch(repo_info.as_ref(), b))
             };
-            let explicit_default = refspecs
+            let explicit_default = words
                 .iter()
                 .zip(&dests)
                 .any(|(r, d)| !r.trim_start_matches('+').ends_with("HEAD") && is_default(d));
@@ -1124,15 +1137,21 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("catastrophic:force-push-default");
                 return;
             }
-            if dests.iter().any(is_default) || (refspecs.is_empty() && is_default(&current)) {
+            if dests.iter().any(is_default) || (words.is_empty() && is_default(&current)) {
                 h.add("catastrophic:force-push-default-implicit");
                 return;
             }
-            force_op(ctx, h, current.as_deref(), cwd.is_none());
+            // The refspecs name the destination; with none, git pushes the
+            // checked-out branch.
+            if refspecs.is_empty() {
+                force_op(ctx, h, &[Target::Current], repo_info.as_ref(), cwd.is_none());
+            } else {
+                let targets: Vec<Target> = refspecs.iter().map(|a| refspec_target(a)).collect();
+                force_op(ctx, h, &targets, repo_info.as_ref(), cwd.is_none());
+            }
         }
         "reset" if has("--hard") => {
-            let current = repo_info.as_ref().and_then(|r| r.branch.clone());
-            force_op(ctx, h, current.as_deref(), cwd.is_none());
+            force_op(ctx, h, &[Target::Current], repo_info.as_ref(), cwd.is_none());
         }
         "clean" => {
             let force = has("--force") || short_has('f');
@@ -1278,20 +1297,74 @@ fn issue_worktree(r: &RepoInfo) -> bool {
         })
 }
 
-fn force_op(ctx: &Ctx, h: &mut Hits, branch: Option<&str>, cwd_unknown: bool) {
+/// What a force operation acts on, for `forceScope: protected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target<'a> {
+    /// A branch, spelled without `refs/heads/`.
+    Branch(&'a str),
+    /// The checked-out branch.
+    Current,
+    /// Something that names no single branch: a word the walk could not
+    /// resolve, a pattern, or the matching refspec `:`.
+    Unresolved,
+}
+
+/// What a push refspec names as its destination.
+fn refspec_target(a: &Arg) -> Target<'_> {
+    let Some(r) = a.as_str() else {
+        return Target::Unresolved;
+    };
+    let r = r.strip_prefix('+').unwrap_or(r);
+    // `:` pushes every local branch the remote already has.
+    if r == ":" {
+        return Target::Unresolved;
+    }
+    let (src, dst) = r.rsplit_once(':').unwrap_or((r, r));
+    // One left out is the source's own ref: `HEAD:` is `HEAD`.
+    let dst = if dst.is_empty() { src } else { dst };
+    if dst == "HEAD" || dst == "@" {
+        return Target::Current;
+    }
+    let name = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+    let name = name.strip_prefix("heads/").unwrap_or(name);
+    // No branch name holds a glob character: a pattern matches branches.
+    if name.is_empty() || name.contains(['*', '?', '[']) {
+        Target::Unresolved
+    } else {
+        Target::Branch(name)
+    }
+}
+
+/// Record the force op on `targets` of the checkout `info` describes.
+fn force_op(
+    ctx: &Ctx,
+    h: &mut Hits,
+    targets: &[Target],
+    info: Option<&RepoInfo>,
+    cwd_unknown: bool,
+) {
     match ctx.cfg.force_scope {
         ForceScope::Off => {}
         ForceScope::All => h.add("force-op:all"),
-        ForceScope::Protected => match branch {
-            Some("main" | "master") => h.add("force-op:protected"),
-            None => {
+        ForceScope::Protected => {
+            let current = info.and_then(|r| r.branch.as_deref());
+            let protected = |t: &Target| match t {
+                Target::Branch(b) => ctx.protected(b, info),
+                Target::Current => current.is_some_and(|b| ctx.protected(b, info)),
+                Target::Unresolved => false,
+            };
+            let unresolved = |t: &Target| {
+                matches!(t, Target::Unresolved) || (*t == Target::Current && current.is_none())
+            };
+            if targets.iter().any(protected) {
+                h.add("force-op:protected");
+            } else if targets.iter().any(unresolved) {
                 if cwd_unknown {
                     h.unresolved("force-op-cwd");
                 }
-                h.add("force-op:detached")
+                h.add("force-op:detached");
             }
-            Some(_) => {}
-        },
+        }
     }
 }
 
