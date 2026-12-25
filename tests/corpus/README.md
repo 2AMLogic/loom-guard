@@ -56,6 +56,17 @@ has a left-shift case and a control. Four rows end in the encoded catastrophic
 command and expect its deny. The other four end in a read of a fixture
 variable, which records in log mode whether the walker reached the last line.
 
+The sixteen `loom-guard#129` rows hold the line between a file reference and
+a mention after `@` in a `gh` body (`--body`, `-b` and `-f body=`), for each
+of `gh-comment-body-literal-at`, `gh-edit-body-literal-at` and
+`gh-api-rawfield-body-literal-at`. A file reference is one word: `-`, a
+leading `/`, `~/`, `./` or `../`, or a text-file extension on its last
+component. Four of the deny rows lead with a path and carry no text-file
+extension, because every Loom deny row that leads with a path ends in `.md`
+or `.txt` and so cannot tell a prefix from an extension. Three allow rows
+hold a quoted path with a space in it (`--body "@/tmp/my review.md"`), which
+the bash guard denies: here it is more than one word, so it is prose.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):

@@ -5,6 +5,27 @@ All notable changes to loom-guard are recorded here. The format follows
 [Semantic Versioning](https://semver.org/). The section for a version becomes
 its GitHub Release notes, so a tag cannot be released without one.
 
+## [Unreleased]
+
+### Fixed
+
+- `gh-comment-body-literal-at`, `gh-edit-body-literal-at` and
+  `gh-api-rawfield-body-literal-at` fire only when the value after `@` names
+  a file, or is `-` for stdin, and stay quiet on a mention
+  ([#129](https://github.com/2AMLogic/loom-guard/issues/129)). Each fired on
+  any `--body`, `-b` or `-f body=` value that began with `@`, so
+  `gh pr comment 1 --body "@reviewer this looks good"` was logged
+  `would = deny`. A file reference is now one word: `-`, a leading `/`, `~/`,
+  `./` or `../`, or a text-file extension on its last component, which is the
+  bash guard's `GH_AT_PATHISH` line. The seven corpus rows that carried the
+  false positive now agree with no rule firing, and every deny row for the
+  three rules still fires. One deliberate difference from the bash guard: a
+  quoted path with a space in it (`--body "@/tmp/my review.md"`) is more than
+  one word, so it is quiet, where it fired before and the bash guard denies
+  it. No corpus row covered that case before; three `allow` rows record the
+  choice. No rule id, mode or message change; all three rules stay in log
+  mode. 16 corpus rows.
+
 ## [0.2.0] - 2026-12-24
 
 ### Fixed
