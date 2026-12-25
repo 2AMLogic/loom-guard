@@ -67,6 +67,21 @@ or `.txt` and so cannot tell a prefix from an extension. Three allow rows
 hold a quoted path with a space in it (`--body "@/tmp/my review.md"`), which
 the bash guard denies: here it is more than one word, so it is prose.
 
+The ninety-three `loom-guard#146` rows carry Loom's disk-wide `find` rule
+([loom#17847](https://github.com/2AMLogic/loom/issues/17847), on Loom's
+`main` as `44239a897`) for the consumers that do not run Loom's workflow
+hook. A `find` that starts at `/` or the home directory with no `-maxdepth`
+of 6 or less and no `-prune` records `loom:disk-wide-find`, which ships in
+`log` mode, so its 52 deny rows agree by `would`. Loom's own matching and
+non-matching cases are all here. `--help` stays quiet, as `--version` does:
+`find` prints and exits, so there is no walk. Loom's rule judges the start path as
+written; the walk resolves what it tracks, so seven deny rows record where
+the two differ: a tracked variable naming `/` or the home directory, a
+`-maxdepth` held in one, and a relative or missing start path after a `cd`
+to `/` or the home directory all record the rule here and are allowed by
+Loom. A command in an `ssh` remote shell walks another host's disk, and is
+allowed here as Loom allows it.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):

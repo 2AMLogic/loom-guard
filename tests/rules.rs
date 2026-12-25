@@ -3297,3 +3297,147 @@ fn help_shaped_operands_are_still_primary_checkout_mutations() {
         logged_as(cmd, REPO, rule, Decision::Deny);
     }
 }
+
+const DISK_WIDE_FIND: &str = "loom:disk-wide-find";
+
+/// loom-guard#146: Loom's disk-wide `find` rule (loom#17847), carried in `log`
+/// mode. A `find` that starts at `/` or the home directory, with no
+/// `-maxdepth` of 6 or less and no `-prune`, is logged with Loom's deny.
+#[test]
+fn disk_wide_find_is_logged_with_a_deny() {
+    for cmd in [
+        "find / -name x",
+        "find // -name x",
+        "find /. -name x",
+        "find /",
+        "find ~ -name x",
+        "find ~/ -type f",
+        "find $HOME -name x",
+        "find \"$HOME\" -name x",
+        "find \"$HOME/\" -name x",
+        "find ${HOME} -name x",
+        "find /home/u -name x",
+        "find /home/u/ -name x",
+        "find -H / -name x",
+        "find -L -P ~ -name x",
+        "find -O3 -D stat / -name x",
+        "find -- / -name x",
+        "find . / -name x",
+        "find /tmp/a $HOME -name x",
+        "find \"$X\" / -name x",
+        "find / -name x 2>/dev/null",
+        "find / -name x | head -1",
+        "find / -maxdepth 99 -name x",
+        "find / -xdev -name x",
+        "/usr/bin/find / -name x",
+        "sudo find / -name x",
+        "timeout 100 find / -name x",
+        "nice -n 10 find ~ -name x",
+        "LC_ALL=C find / -name x",
+        "cd /tmp && find / -name x",
+        "x=$(find / -name x)",
+        "echo \"$(find ~ -name x)\"",
+        "bash -c 'find / -name x'",
+        "eval 'find / -name x'",
+        "if find / -name x; then echo y; fi",
+        "for f in $(find / -name x); do echo \"$f\"; done",
+        "bash <<'EOF'\nfind / -name x\nEOF",
+        "cat <<'EOF' | sh\nfind / -name x\nEOF",
+        "find / -name x -exec ls {} \\;",
+    ] {
+        logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
+    }
+}
+
+/// A bounded, a narrower, or a merely mentioned `find` records nothing.
+#[test]
+fn disk_wide_find_stays_quiet_when_bounded_narrow_or_mentioned() {
+    for cmd in [
+        "find . -name x",
+        "find -name x",
+        "find /home/u/GitHub/repo -name x",
+        "find /home/u/GitHub/repo/.loom/worktrees/issue-1 -name x",
+        "find ~/GitHub -name x",
+        "find $HOME/GitHub -name x",
+        "find /tmp -name x",
+        "find /usr/lib -name x",
+        "find / -maxdepth 1",
+        "find / -maxdepth 6 -name x",
+        "find ~ -maxdepth 3 -name x",
+        "find / -maxdepth \"$DEPTH\" -name x",
+        "find / -path /proc -prune -o -name x -print",
+        "find ~ -path ~/.cache -prune -o -name x -print",
+        "find \"$(git rev-parse --show-toplevel)\" -name x",
+        "find \"$(pwd)/\" -name x",
+        "find `pwd`/ -name x",
+        "find \"$REPO/\" -name x",
+        "find ${HOME:-/x}/a -name x",
+        "find . -newer / -name x",
+        "find . -path /home/u",
+        "echo \"find / -name x\"",
+        "echo find / -name x",
+        "git commit -m \"stop running find / -name x\"",
+        "gh issue comment 1 --body 'find ~ walks everything'",
+        "gh issue comment 1 -F - <<'EOF'\nfind / -name x was slow\nEOF",
+        "cat > notes.md <<'EOF'\nfind / -name x\nEOF",
+        "git commit -F - <<'EOF'\nfind / -name x\nEOF",
+        "grep -rn 'find /' docs",
+        "ls / # find / -name x",
+        "find / --help",
+        "cd ~ && find --help",
+        "cd ~ && find --version",
+    ] {
+        let v = eval(cmd);
+        logged(cmd, &v, None);
+    }
+}
+
+/// loom-guard#146: Loom's line lexer allows a start path it cannot resolve.
+/// The walk judges the one it tracked, like any other path operand: a
+/// variable, a `cd`, a depth. A remote shell walks another host's disk, and
+/// is left alone as Loom leaves it.
+#[test]
+fn disk_wide_find_judges_the_start_path_the_walk_resolved() {
+    for cmd in [
+        "x=/; find \"$x\" -name x",
+        "cd / && find . -name x",
+        "cd /; find . -name x",
+        "cd ~ && find . -name x",
+        "cd ~ && find -name x",
+        "DEPTH=99; find / -maxdepth \"$DEPTH\" -name x",
+        "find . -exec find / {} \\;",
+    ] {
+        logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
+    }
+    for cmd in [
+        "x=/tmp; find \"$x\" -name x",
+        "cd /tmp && find . -name x",
+        "DEPTH=3; find / -maxdepth \"$DEPTH\" -name x",
+        "cd ~ && find \"$EMPTY\" -name x",
+        "ssh host 'find / -name x'",
+        "ssh host 'find ~ -name x'",
+        "ssh host 'cd / && find . -name x'",
+        "ssh host 'x=/; find \"$x\"'",
+        "ssh host <<'EOF'\nfind / -name x\nEOF",
+        "ssh host 'find /' && find . -name x",
+        // Unknown means allow: an unresolved start path or cwd is never logged.
+        "find \"$X\" -name x",
+        "cd \"$X\" && find . -name x",
+        "find \"$X\" / -maxdepth \"$D\"",
+    ] {
+        let v = eval(cmd);
+        logged(cmd, &v, None);
+    }
+    // It ships in `log`; a mode set for it is honoured, as for any standard rule.
+    let req = Request {
+        command: "find / -name x".into(),
+        cwd: Some(WT.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::new(),
+    };
+    let j = serde_json::json!({"guards": {"modes": {DISK_WIDE_FIND: "deny"}}});
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&j)), &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some(DISK_WIDE_FIND));
+    assert!(v.reason.unwrap().contains("-maxdepth"));
+}

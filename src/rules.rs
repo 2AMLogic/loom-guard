@@ -212,6 +212,9 @@ pub static RULES: &[Rule] = &[
         "Use ./.loom/scripts/merge-pr.sh instead of gh pr merge."),
     rule!("cargo-clean-scope-outside-repo", Standard, Log, Deny, Some(F::CargoClean),
         "cargo clean of a target-dir outside this repo clears every project's build."),
+    // --- disk-wide walk -----------------------------------------------------
+    rule!("loom:disk-wide-find", Standard, Log, Deny, None,
+        "find starts at / or the home directory with nothing to bound the walk. Start lower, or add -maxdepth 6 or less, or -prune."),
 ];
 
 /// Look a rule up by id.
@@ -430,6 +433,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
         "cargo" => cargo_clean(inv, ctx, h),
+        "find" => disk_wide_find(inv, ctx, h),
         n if disk_tool(n, args) => h.add("catastrophic:disk-wipe"),
         _ => {}
     }
@@ -1875,6 +1879,82 @@ fn cargo_clean(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     if !within_root(&dir, &s.primary, ctx) {
         h.add("cargo-clean-scope-outside-repo");
     }
+}
+
+// --- disk-wide walk ---------------------------------------------------------
+
+/// The deepest `-maxdepth` that counts as bounding a walk from `/` or home.
+const MAX_BOUNDED_DEPTH: u32 = 6;
+
+/// `find` that would walk the whole filesystem or the whole home directory
+/// with nothing to bound it (Loom's `loom:disk-wide-find`, carried for the
+/// consumers that do not run Loom's workflow hook). It guards against
+/// slowness, not damage, so a start path the walk cannot resolve is allowed.
+/// The start paths are judged like any other path operand, as the walk
+/// resolves them: `x=/; find "$x"` and `cd /; find .` are a walk from `/`.
+/// A command in an `ssh` remote shell walks another host's disk, and is
+/// left alone.
+fn disk_wide_find(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
+    if inv.via.contains(&"ssh") {
+        return;
+    }
+    let args = inv.args();
+    // `--help` and `--version`, wherever they come, print and exit: there is
+    // no walk.
+    if args.iter().any(|a| a.is("--help") || a.is("--version")) {
+        return;
+    }
+    // Global options come before the start paths.
+    let mut i = 0;
+    loop {
+        match args.get(i).map(Arg::as_str) {
+            Some(Some("-H" | "-L" | "-P")) => i += 1,
+            Some(Some("-D")) => i += 2,
+            Some(Some(t)) if t.starts_with("-O") => i += 1,
+            Some(Some("--")) => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let rest = args.get(i..).unwrap_or(&[]);
+    // The expression begins at the first option, `(`, `!` or `,`; the start
+    // paths come before it, and none at all means `.`.
+    let expr_at = rest
+        .iter()
+        .position(|a| a.is_option() || a.is("(") || a.is("!") || a.is(","))
+        .unwrap_or(rest.len());
+    let (starts, expr) = rest.split_at(expr_at);
+    let dot = [Arg::lit(".")];
+    let starts = if starts.is_empty() { &dot[..] } else { starts };
+    if !starts.iter().any(|a| whole_tree(inv, a, ctx)) {
+        return;
+    }
+    let bounded = expr.iter().enumerate().any(|(k, a)| match a.as_str() {
+        Some("-prune") => true,
+        // A depth that is not a number cannot be judged, so it bounds.
+        Some("-maxdepth") => expr.get(k + 1).is_none_or(|n| !deeper_than_bound(n)),
+        _ => false,
+    });
+    if !bounded {
+        h.add("loom:disk-wide-find");
+    }
+}
+
+/// Whether the start path `a` is `/` or the home directory itself. An empty
+/// word names no directory: `find` stops on it.
+fn whole_tree(inv: &Invocation, a: &Arg, ctx: &Ctx) -> bool {
+    matches!(a.as_str(), Some(t) if !t.is_empty())
+        && inv
+            .path(a)
+            .is_some_and(|p| p == "/" || ctx.home.is_some_and(|home| p == repo::normalize(home)))
+}
+
+fn deeper_than_bound(a: &Arg) -> bool {
+    a.as_str()
+        .and_then(|t| t.parse::<u32>().ok())
+        .is_some_and(|d| d > MAX_BOUNDED_DEPTH)
 }
 
 #[cfg(test)]

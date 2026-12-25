@@ -4823,3 +4823,98 @@ allow	core	gh api repos/o/r/issues/7/comments -f body="@octocat/team the notes a
 allow	core	gh api repos/o/r/issues/7/comments -f body="@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh api; the bash guard denies it
 deny	core	gh api repos/o/r/issues/7/comments --raw-field body=@./notes					loom-guard#129	a leading ./ and no text-file extension, through --raw-field
 deny	core	gh api repos/o/r/issues/7/comments -f body=@notes.md					loom-guard#129	a bare name with a text-file extension on gh api
+
+# --- loom-guard#146: Loom's disk-wide find rule (loom#17847), carried in log mode (source = loom-guard#146) ---
+deny	core	find / -name x					loom-guard#146	the root as a start path, with no bound	
+deny	core	find // -name x					loom-guard#146	a doubled slash is the root	
+deny	core	find /. -name x					loom-guard#146	a dot component is the root	
+deny	core	find /					loom-guard#146	the root with no expression	
+deny	core	find /../.. -name x					loom-guard#146	a start path that normalizes to the root	
+deny	core	find / \( -name x \)					loom-guard#146	a parenthesised expression	
+deny	core	find ~ -name x					loom-guard#146	a tilde is the home directory	
+deny	core	find ~/ -type f					loom-guard#146	a tilde with a trailing slash	
+deny	core	find $HOME -name x					loom-guard#146	$HOME as a start path	
+deny	core	find "$HOME" -name x					loom-guard#146	a quoted $HOME as a start path	
+deny	core	find "$HOME/" -name x					loom-guard#146	a quoted $HOME with a trailing slash	
+deny	core	find ${HOME} -name x					loom-guard#146	a braced $HOME as a start path	
+deny	core	find "${HOME}" -name x					loom-guard#146	a quoted and braced $HOME	
+deny	core	find {{HOME}} -name x					loom-guard#146	the literal home directory	
+deny	core	find {{HOME}}/ -type f					loom-guard#146	the literal home directory with a trailing slash	
+deny	core	find -H / -name x					loom-guard#146	a global option before the start path	
+deny	core	find -L -P ~ -name x					loom-guard#146	two global options before the start path	
+deny	core	find -O3 -D stat / -name x					loom-guard#146	-O and -D with an operand before the start path	
+deny	core	find -- / -name x					loom-guard#146	-- before the start path	
+deny	core	find . / -name x					loom-guard#146	any start path counts	
+deny	core	find /tmp/a $HOME -name x					loom-guard#146	a later start path counts	
+deny	core	find "$X" / -name x					loom-guard#146	the root after an unresolved word	
+deny	core	find / -maxdepth 7 -name x					loom-guard#146	a depth over 6 does not bound	
+deny	core	find / -maxdepth 99 -name x					loom-guard#146	a depth over 6 does not bound	
+deny	core	find / -xdev -name x					loom-guard#146	-xdev is not a bound	
+deny	core	find / -mindepth 1 -name x					loom-guard#146	-mindepth is not a bound	
+deny	core	find / -name x 2>/dev/null					loom-guard#146	a redirect changes nothing	
+deny	core	find / -name x | head -1					loom-guard#146	a pipe changes nothing	
+deny	core	find / -name x -exec ls {} \;					loom-guard#146	an -exec body leaves the start path as it is	
+deny	core	/usr/bin/find / -name x					loom-guard#146	a full path to find	
+deny	core	sudo find / -name x					loom-guard#146	behind sudo	
+deny	core	timeout 100 find / -name x					loom-guard#146	behind timeout	
+deny	core	nice -n 10 find ~ -name x					loom-guard#146	behind nice	
+deny	core	LC_ALL=C find / -name x					loom-guard#146	an assignment prefix	
+deny	core	cd /tmp && find / -name x					loom-guard#146	an absolute start after a cd	
+deny	core	x=$(find / -name x)					loom-guard#146	a command substitution in an assignment	
+deny	core	echo "$(find ~ -name x)"					loom-guard#146	a command substitution in an argument	
+deny	core	bash -c 'find / -name x'					loom-guard#146	an inline program	
+deny	core	eval 'find / -name x'					loom-guard#146	inside eval	
+deny	core	if find / -name x; then echo y; fi					loom-guard#146	the condition of an if	
+deny	core	for f in $(find / -name x); do echo "$f"; done					loom-guard#146	the values of a for	
+deny	core	bash <<'EOF'{{NL}}find / -name x{{NL}}EOF					loom-guard#146	a here-document body fed to a shell	
+deny	core	cat <<'EOF' | sh{{NL}}find / -name x{{NL}}EOF					loom-guard#146	a here-document body piped into a shell	
+deny	core	sh <<'EOF'{{NL}}find ~ -name x{{NL}}EOF					loom-guard#146	a here-document body fed to sh	
+deny	core	find . -exec find / {} \;					loom-guard#146	a find inside a find -exec body	
+deny	core	x=/; find "$x" -name x					loom-guard#146	a tracked variable naming the root: the walk resolves it, where Loom's line lexer allows	
+deny	core	ROOT=~/; find "$ROOT" -name x					loom-guard#146	a tracked variable naming the home directory: the walk resolves it, where Loom's line lexer allows	
+deny	core	DEPTH=99; find / -maxdepth "$DEPTH" -name x					loom-guard#146	a tracked depth over 6: the walk resolves it, where Loom's line lexer allows	
+deny	core	cd / && find . -name x					loom-guard#146	a relative start after a cd to the root: the walk tracks the cd, where Loom's line lexer allows	
+deny	core	cd {{HOME}} && find . -name x					loom-guard#146	a relative start after a cd to the home directory: the walk tracks the cd, where Loom's line lexer allows	
+deny	core	cd {{HOME}} && find -name x					loom-guard#146	no start path is the cwd, here the home directory: the walk tracks the cd, where Loom's line lexer allows	
+deny	core	cd {{HOME}} && find					loom-guard#146	no start path and no expression is the cwd, here the home directory: the walk tracks the cd, where Loom's line lexer allows	
+allow	core	find . -name x					loom-guard#146	a relative start from a plain directory	
+allow	core	find -name x					loom-guard#146	no start path, in a plain directory	
+allow	core	find {{HOME}}/GitHub/repo -name x					loom-guard#146	the literal home directory with components after it	
+allow	core	find {{HOME}}/GitHub/repo/.loom/worktrees/issue-1 -name x					loom-guard#146	a worktree below the home directory	
+allow	core	find ~/GitHub -name x					loom-guard#146	a directory below the home directory	
+allow	core	find $HOME/GitHub -name x					loom-guard#146	$HOME with a component after it	
+allow	core	find /tmp -name x					loom-guard#146	a directory below the root	
+allow	core	find /usr/lib -name x					loom-guard#146	a directory below the root	
+allow	core	find / -maxdepth 1					loom-guard#146	a depth of 6 or less bounds the walk	
+allow	core	find / -maxdepth 6 -name x					loom-guard#146	6 is the deepest depth that bounds	
+allow	core	find ~ -maxdepth 3 -name x					loom-guard#146	a depth bounds a walk from the home directory	
+allow	core	find / -maxdepth "$DEPTH" -name x					loom-guard#146	a depth that is not a number cannot be judged, so it bounds	
+allow	core	DEPTH=3; find / -maxdepth "$DEPTH" -name x					loom-guard#146	a tracked depth of 6 or less bounds the walk	
+allow	core	find / -path /proc -prune -o -name x -print					loom-guard#146	-prune bounds the walk	
+allow	core	find ~ -path ~/.cache -prune -o -name x -print					loom-guard#146	-prune bounds a walk from the home directory	
+allow	core	find "$(git rev-parse --show-toplevel)" -name x					loom-guard#146	a start path from a command substitution	
+allow	core	find "$(pwd)/" -name x					loom-guard#146	a start path from a command substitution	
+allow	core	find `pwd`/ -name x					loom-guard#146	a start path from a backquote substitution	
+allow	core	find "$REPO/" -name x					loom-guard#146	a start path from an untracked variable	
+allow	core	find "$X" -name x					loom-guard#146	a start path from an unset variable is an empty word, which names no directory	
+allow	core	find ${HOME:-/x}/a -name x					loom-guard#146	a default below home, with a component after it	
+allow	core	cd {{HOME}} && find "$EMPTY" -name x					loom-guard#146	an empty word names no directory, even from the home directory	
+allow	core	x=/tmp; find "$x" -name x					loom-guard#146	a tracked variable below the root	
+allow	core	cd /tmp && find . -name x					loom-guard#146	a relative start after a cd to a plain directory	
+allow	core	find . -newer / -name x					loom-guard#146	the root as an operand of the expression, not a start path	
+allow	core	find . -path {{HOME}}					loom-guard#146	the home directory as an operand of the expression, not a start path	
+allow	core	find / --help					loom-guard#146	--help prints and exits: there is no walk	
+allow	core	cd {{HOME}} && find --help					loom-guard#146	--help from the home directory prints and exits: there is no walk	
+allow	core	echo "find / -name x"					loom-guard#146	a quoted mention	
+allow	core	echo find / -name x					loom-guard#146	a mention in an argument	
+allow	core	git commit -m "stop running find / -name x"					loom-guard#146	a mention in a commit message	
+allow	core	gh issue comment 1 --body 'find ~ walks everything'					loom-guard#146	a mention in a gh body	
+allow	core	gh issue comment 1 -F - <<'EOF'{{NL}}find / -name x was slow{{NL}}EOF					loom-guard#146	a here-document body that gh reads	
+allow	core	cat > notes.md <<'EOF'{{NL}}find / -name x{{NL}}EOF					loom-guard#146	a here-document body that no shell reads	
+allow	core	git commit -F - <<'EOF'{{NL}}find / -name x{{NL}}EOF					loom-guard#146	a here-document body that git reads	
+allow	core	grep -rn 'find /' docs					loom-guard#146	a pattern	
+allow	core	ls / # find / -name x					loom-guard#146	a comment	
+allow	core	ssh host 'find / -name x'					loom-guard#146	a remote shell walks another host's disk, as Loom's rule leaves it	
+allow	core	ssh host 'cd / && find . -name x'					loom-guard#146	a remote shell: a relative start after a cd, as Loom's rule leaves it	
+allow	core	ssh host 'x=/; find "$x"'					loom-guard#146	a remote shell: a tracked variable, as Loom's rule leaves it	
+allow	core	ssh host <<'EOF'{{NL}}find / -name x{{NL}}EOF					loom-guard#146	a program on ssh's stdin runs remotely, as Loom's rule leaves it	

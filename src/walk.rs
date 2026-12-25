@@ -182,7 +182,9 @@ pub struct Invocation {
     pub argv: Vec<Arg>,
     /// `NAME=value` prefixes in effect for this command (including `env`'s).
     pub assigns: Vec<(String, Arg)>,
-    /// Launchers that were peeled (`sudo`, `env`, `xargs`, …), outermost first.
+    /// Launchers that were peeled (`sudo`, `env`, `xargs`, …), outermost
+    /// first; `find` for the command of a `-exec`, and `ssh` first for what
+    /// runs in a remote shell.
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
     pub cwd: Option<String>,
@@ -1971,23 +1973,31 @@ impl Walker<'_> {
         }
         let rest = args.get(i + 1..).unwrap_or(&[]);
         let mut remote = Scope::default();
+        // What the remote shell runs is walked below; it is marked afterwards.
+        let before = self.out.invocations.len();
         if rest.is_empty() {
             // `ssh h <<EOF`: a login shell reading its program from stdin.
             if forwards {
                 self.stdin_payload(inv, &mut remote);
             }
-            return;
-        }
-        // The remote command reads what this one does.
-        if forwards {
-            remote.set_stdin(inv.stdin.clone());
-        }
-        let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
-        match words {
-            Some(w) => {
-                self.payload(&w.join(" "), &mut remote, true, "shell-payload");
+        } else {
+            // The remote command reads what this one does.
+            if forwards {
+                remote.set_stdin(inv.stdin.clone());
             }
-            None => self.out.note("shell-payload-computed"),
+            let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
+            match words {
+                Some(w) => {
+                    self.payload(&w.join(" "), &mut remote, true, "shell-payload");
+                }
+                None => self.out.note("shell-payload-computed"),
+            }
+        }
+        // Every command in that program runs on another machine.
+        for inv in &mut self.out.invocations[before..] {
+            if inv.via.first() != Some(&"ssh") {
+                inv.via.insert(0, "ssh");
+            }
         }
     }
 
@@ -2714,6 +2724,46 @@ mod tests {
         assert!(i.assign("FOO").is_some_and(|a| a.is("1")));
         let w = run("X=\"timeout 5\"; $X git commit", "/s");
         assert_eq!(w.invocations[0].name(), Some("git"));
+    }
+
+    /// Each invocation's command name and `via`.
+    fn marked(w: &Walk) -> Vec<(&str, Vec<&'static str>)> {
+        w.invocations
+            .iter()
+            .map(|i| (i.name().unwrap_or("?"), i.via.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn remote_shell_commands_are_marked() {
+        let w = run("ssh h 'find / -name x; cd /tmp && ls'; find .", "/s");
+        assert_eq!(
+            marked(&w),
+            [
+                ("find", vec!["ssh"]),
+                ("cd", vec!["ssh"]),
+                ("ls", vec!["ssh"]),
+                ("ssh", vec![]),
+                ("find", vec![]),
+            ]
+        );
+        assert_eq!(w.invocations[0].cwd, None);
+        assert_eq!(w.invocations[2].cwd.as_deref(), Some("/tmp"));
+        assert_eq!(w.invocations[4].cwd.as_deref(), Some("/s"));
+        // A program on ssh's stdin: a `-exec` command keeps `find` after it,
+        // a nested remote shell is marked once.
+        let w = run("ssh h <<'EOF'\nfind / -exec sh -c 'ls' \\;\nssh b 'find ~'\nEOF\nls", "/s");
+        assert_eq!(
+            marked(&w),
+            [
+                ("find", vec!["ssh"]),
+                ("sh", vec!["ssh", "find"]),
+                ("find", vec!["ssh"]),
+                ("ssh", vec!["ssh"]),
+                ("ssh", vec![]),
+                ("ls", vec![]),
+            ]
+        );
     }
 
     #[test]
