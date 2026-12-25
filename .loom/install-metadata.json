@@ -1,7 +1,7 @@
 {
-  "loom_version": "0.20.176",
-  "loom_commit": "9365bd4a9619b16d3c4233b5de83d551db5b5b6c",
-  "requires_daemon": "0.20.176",
+  "loom_version": "0.20.184",
+  "loom_commit": "d759acccbdebca9bd104f922ae131cd5ab8a6949",
+  "requires_daemon": "0.20.178",
   "install_date": "2026-12-07",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
   "installed_files": [
@@ -201,7 +201,6 @@
     ".loom/docs/tracing.md",
     ".loom/docs/transcript-token-ingest.md",
     ".loom/docs/troubleshooting.md",
-    ".loom/docs/unnamed-block-review.md",
     ".loom/docs/untrusted-external-content.md",
     ".loom/docs/verification-ownership.md",
     ".loom/docs/verification-recipes.md",
@@ -1094,7 +1093,13 @@
     ".loom/hooks/guard-destructive.sh",
     ".loom/scripts/tests/test-check-shutdown.sh",
     ".loom/scripts/tests/test-script-invocation-record.sh",
-    ".loom/scripts/tests/test-strict-mode-entry-points.sh"
+    ".loom/scripts/tests/test-strict-mode-entry-points.sh",
+    ".loom/scripts/lib/agent-scope.sh",
+    ".loom/scripts/lib/spawn-codex-headless.sh",
+    ".loom/scripts/tests/test-spawn-agent-scope.sh",
+    ".loom/scripts/tests/test-sweep-lease-fence-native.sh",
+    ".loom/scripts/tests/test-sweep-lease-publish-native.sh",
+    ".loom/scripts/tests/test-sweep-lease-renew-native.sh"
   ],
-  "last_resync": "2026-12-24"
+  "last_resync": "2026-12-25"
 }
