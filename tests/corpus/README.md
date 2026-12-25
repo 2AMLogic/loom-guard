@@ -67,23 +67,23 @@ or `.txt` and so cannot tell a prefix from an extension. Three allow rows
 hold a quoted path with a space in it (`--body "@/tmp/my review.md"`), which
 the bash guard denies: here it is more than one word, so it is prose.
 
-The 102 `loom-guard#146` rows carry Loom's disk-wide `find` rule
+The 110 `loom-guard#146` rows carry Loom's disk-wide `find` rule
 ([loom#17847](https://github.com/2AMLogic/loom/issues/17847), on Loom's
 `main` as `44239a897`) for the consumers that do not run Loom's workflow
 hook. A `find` that starts at `/` or the home directory with no `-maxdepth`
 of 6 or less and no `-prune` records `loom:disk-wide-find`, which ships in
-`log` mode, so its 56 deny rows agree by `would`. Loom's own matching and
+`log` mode, so its 60 deny rows agree by `would`. Loom's own matching and
 non-matching cases are all here. The expression is read as `find` reads it: a
 predicate's operand or an `-exec` command's argument is neither a request for
 help nor a bound. `-help` and `-version` stay quiet (`find` prints and exits,
 so there is no walk), as does `-files0-from` (the start paths are in a file),
 and a relative start path under `-execdir` or `-okdir` (the matched entry's
-directory is unknown). Loom's rule judges the start path as
-written; the walk resolves what it tracks, so seven deny rows record where
-the two differ: a tracked variable naming `/` or the home directory, a
-`-maxdepth` held in one, and a relative or missing start path after a `cd`
-to `/` or the home directory all record the rule here and are allowed by
-Loom. A command in an `ssh` remote shell walks another host's disk, and is
+directory is unknown). A leading comma names a start path. A literal
+`+` belongs to the child command unless it terminates a batch with `{} +`.
+A `..` in a start path uses the physical parent of the directory it leaves.
+Loom judges the start path as written. Here the walker can also resolve a
+tracked variable naming `/` or home, a `-maxdepth` held in a variable, and a
+relative or missing start path after a `cd` to `/` or home. A command in an `ssh` remote shell walks another host's disk, and is
 allowed here as Loom allows it.
 
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is

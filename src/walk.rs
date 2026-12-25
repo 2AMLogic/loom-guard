@@ -2284,42 +2284,33 @@ impl Walker<'_> {
 
     /// `find … -exec cmd {} ;` and friends: each command is an invocation.
     fn find_exec(&mut self, inv: &Invocation, args: &[Arg], extra: &mut Vec<Invocation>) {
-        let mut i = 0;
-        while i < args.len() {
-            let is_exec = args[i]
-                .as_str()
-                .is_some_and(|t| matches!(t, "-exec" | "-execdir" | "-ok" | "-okdir"));
-            if !is_exec {
-                i += 1;
+        let Some((_, expr)) = crate::find::split_args(args) else {
+            return;
+        };
+        for (action, words) in crate::find::terms(expr) {
+            if !matches!(action, Some("-exec" | "-execdir" | "-ok" | "-okdir")) || words.is_empty()
+            {
                 continue;
             }
-            let start = i + 1;
-            let mut end = start;
-            while end < args.len() && !(args[end].is(";") || args[end].is("+")) {
-                end += 1;
+            let argv = words
+                .iter()
+                .map(|a| {
+                    if a.is("{}") {
+                        Arg::unknown("{}")
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect();
+            let mut child = Invocation::new(argv, inv.cwd.clone());
+            child.assigns = inv.assigns.clone();
+            child.via.push("find");
+            // `cwd` stays the caller's for the rules that need a base.
+            if matches!(action, Some("-execdir" | "-okdir")) {
+                child.via.push("execdir");
             }
-            if end > start {
-                let argv: Vec<Arg> = args[start..end]
-                    .iter()
-                    .map(|a| {
-                        if a.is("{}") {
-                            Arg::unknown("{}")
-                        } else {
-                            a.clone()
-                        }
-                    })
-                    .collect();
-                let mut e = Invocation::new(argv, inv.cwd.clone());
-                e.assigns = inv.assigns.clone();
-                e.via = vec!["find"];
-                // `cwd` stays the caller's for the rules that need a base.
-                if args[i].is("-execdir") || args[i].is("-okdir") {
-                    e.via.push("execdir");
-                }
-                e.runtime_args = true;
-                extra.push(e);
-            }
-            i = end + 1;
+            child.runtime_args = true;
+            extra.push(child);
         }
     }
 }

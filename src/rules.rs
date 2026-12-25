@@ -1898,98 +1898,72 @@ fn disk_wide_find(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     if inv.via.contains(&"ssh") {
         return;
     }
-    let args = inv.args();
-    // Global options come before the start paths.
-    let mut i = 0;
-    loop {
-        match args.get(i).map(Arg::as_str) {
-            Some(Some("-H" | "-L" | "-P")) => i += 1,
-            // `-D help` prints and exits.
-            Some(Some("-D")) if args.get(i + 1).is_some_and(|a| a.is("help")) => return,
-            Some(Some("-D")) => i += 2,
-            Some(Some(t)) if t.starts_with("-O") => i += 1,
-            Some(Some("--")) => {
-                i += 1;
-                break;
-            }
-            _ => break,
-        }
-    }
-    let rest = args.get(i..).unwrap_or(&[]);
-    // The expression begins at the first option, `(`, `!` or `,`; the start
-    // paths come before it, and none at all means `.`.
-    let expr_at = rest
-        .iter()
-        .position(|a| a.is_option() || a.is("(") || a.is("!") || a.is(","))
-        .unwrap_or(rest.len());
-    let (starts, expr) = rest.split_at(expr_at);
-    let dot = [Arg::lit(".")];
-    let starts = if starts.is_empty() { &dot[..] } else { starts };
-    if !starts.iter().any(|a| whole_tree(inv, a, ctx)) {
+    let Some((starts, expr)) = crate::find::split_args(inv.args()) else {
+        return;
+    };
+    if crate::find::terms(expr).any(|(term, operands)| match term {
+        Some("-help" | "--help" | "-version" | "--version" | "-prune" | "-files0-from") => true,
+        // An unresolved depth counts as bounded.
+        Some("-maxdepth") => operands.first().is_none_or(|n| !deeper_than_bound(n)),
+        _ => false,
+    }) {
         return;
     }
-    // Read the expression as `find` does, so that a predicate's operand or a
-    // child command's argument is never taken for a part of the expression.
-    let mut bounded = false;
-    let mut k = 0;
-    while let Some(a) = expr.get(k) {
-        k += 1;
-        match a.as_str() {
-            // These print and exit: there is no walk.
-            Some("-help" | "--help" | "-version" | "--version") => return,
-            // The start paths are read from a file, which is not read here.
-            Some("-files0-from") => return,
-            Some("-prune") => bounded = true,
-            Some("-maxdepth") => {
-                // A depth that is not a number cannot be judged, so it bounds.
-                bounded |= expr.get(k).is_none_or(|n| !deeper_than_bound(n));
-                k += 1;
-            }
-            Some("-exec" | "-execdir" | "-ok" | "-okdir") => {
-                k += child_words(expr.get(k..).unwrap_or(&[]));
-            }
-            Some(p) => k += operand_count(p),
-            None => {}
-        }
-    }
-    if !bounded {
+    let wide = if starts.is_empty() {
+        whole_tree(inv, ".", ctx)
+    } else {
+        starts
+            .iter()
+            .filter_map(Arg::as_str)
+            .any(|s| whole_tree(inv, s, ctx))
+    };
+    if wide {
         h.add("loom:disk-wide-find");
     }
 }
 
-/// The words an `-exec` command takes, with its terminator: a `;`, or a `+`
-/// that follows `{}`.
-fn child_words(rest: &[Arg]) -> usize {
-    (0..rest.len())
-        .find(|&i| rest[i].is(";") || (rest[i].is("+") && i > 0 && rest[i - 1].is("{}")))
-        .map_or(rest.len(), |i| i + 1)
-}
+/// Is this start path the root or home? A relative path in an `-execdir`
+/// child has an unknown base. Before crossing a parent component, resolve
+/// the directory being left so that a symlink leads to its target's parent.
+fn whole_tree(inv: &Invocation, start: &str, ctx: &Ctx) -> bool {
+    use std::path::Path;
 
-/// How many operands follow a GNU `find` test, action or option.
-fn operand_count(p: &str) -> usize {
-    match p {
-        "-fprintf" => 2,
-        "-amin" | "-anewer" | "-atime" | "-cmin" | "-cnewer" | "-context" | "-ctime" | "-fls"
-        | "-fprint" | "-fprint0" | "-fstype" | "-gid" | "-group" | "-ilname" | "-iname"
-        | "-inum" | "-ipath" | "-iregex" | "-iwholename" | "-links" | "-lname" | "-mindepth"
-        | "-mmin" | "-mtime" | "-name" | "-newer" | "-path" | "-perm" | "-printf" | "-regex"
-        | "-regextype" | "-samefile" | "-size" | "-type" | "-uid" | "-used" | "-user"
-        | "-wholename" | "-xtype" => 1,
-        // `-newerXY reference`.
-        _ => usize::from(p.len() == "-newerXY".len() && p.starts_with("-newer")),
+    if start.is_empty() {
+        return false;
     }
-}
-
-/// Whether the start path `a` is `/` or the home directory itself. An empty
-/// word names no directory: `find` stops on it. `-execdir` and `-okdir` run
-/// in each matched entry's directory, which is not known, so a relative start
-/// path there is not judged.
-fn whole_tree(inv: &Invocation, a: &Arg, ctx: &Ctx) -> bool {
-    let in_entry_dir = inv.via.contains(&"execdir");
-    matches!(a.as_str(), Some(t) if !t.is_empty() && (t.starts_with('/') || !in_entry_dir))
-        && inv
-            .path(a)
-            .is_some_and(|p| p == "/" || ctx.home.is_some_and(|home| p == repo::normalize(home)))
+    let root = Path::new("/");
+    let base = if start.starts_with('/') {
+        "/"
+    } else if let Some(cwd) = inv.cwd.as_deref().filter(|_| !inv.via.contains(&"execdir")) {
+        cwd
+    } else {
+        return false;
+    };
+    let mut path = Path::new(base).to_owned();
+    let mut crossed_parent = false;
+    for component in start.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if path != root {
+                    let dir = path.to_string_lossy();
+                    if !ctx.probe.enterable(&dir) {
+                        return false;
+                    }
+                    path = ctx.probe.physical(&dir).into();
+                    path.pop();
+                    crossed_parent = true;
+                }
+            }
+            name => path.push(name),
+        }
+    }
+    path == root
+        || ctx.home.is_some_and(|home| {
+            path == Path::new(home)
+                || ((crossed_parent || home.split('/').any(|c| c == ".."))
+                    && path == Path::new(&ctx.probe.physical(home)))
+        })
 }
 
 fn deeper_than_bound(a: &Arg) -> bool {

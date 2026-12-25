@@ -3471,3 +3471,64 @@ fn disk_wide_find_judges_the_start_path_the_walk_resolved() {
     assert_eq!(v.rule, Some(DISK_WIDE_FIND));
     assert!(v.reason.unwrap().contains("-maxdepth"));
 }
+
+#[test]
+fn disk_wide_find_keeps_paths_and_child_arguments_in_position() {
+    for cmd in [
+        r#"find child/leaf -exec find "$HOME" -name + -maxdepth 1 -print \;"#,
+        r"find child/leaf -execdir find / -name + -maxdepth 1 -name {} +",
+        "find , -print",
+        "find , child -print , -print",
+    ] {
+        logged(cmd, &eval_in(cmd, HOME), None);
+    }
+    for cmd in [
+        "find , / -print",
+        r"find / -ok echo {} + -maxdepth 1 \;",
+        r"find / -okdir echo {} + -maxdepth 1 \;",
+        r"find child -name -exec -o -exec find ~ -print \;",
+    ] {
+        logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
+    }
+}
+
+#[test]
+fn disk_wide_find_resolves_parents_through_directory_links() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("loom-guard-find-{}", std::process::id()));
+    let real_home = base.join("home");
+    let home = base.join("home-link");
+    let work = base.join("work");
+    fs::create_dir_all(real_home.join("child")).unwrap();
+    symlink(&real_home, &home).unwrap();
+    fs::create_dir_all(work.join("project")).unwrap();
+    symlink(work.join("project"), home.join("project")).unwrap();
+    symlink(home.join("child"), work.join("child")).unwrap();
+    fs::write(home.join("file"), "").unwrap();
+    let cfg = Config::resolve(
+        |_| None,
+        Some(&serde_json::json!({
+            "guards": {"modes": {DISK_WIDE_FIND: "deny"}}
+        })),
+    );
+    for (cwd, command, expected) in [
+        (&home, "find project/.. -print", Decision::Allow),
+        (&home, r#"find "$HOME/project/.." -print"#, Decision::Allow),
+        (&home, "find missing/.. -print", Decision::Allow),
+        (&home, "find file/.. -print", Decision::Allow),
+        (&home, "find child/.. -print", Decision::Deny),
+        (&work, "find child/.. -print", Decision::Deny),
+    ] {
+        let req = Request {
+            command: command.into(),
+            cwd: Some(cwd.to_str().unwrap().into()),
+            home: Some(home.to_str().unwrap().into()),
+            env: BTreeMap::new(),
+        };
+        let verdict = evaluate_with(&req, &cfg, &loom_guard::FsProbe);
+        assert_eq!(verdict.decision, expected, "{cwd:?} {command}: {verdict:?}");
+    }
+    fs::remove_dir_all(base).unwrap();
+}

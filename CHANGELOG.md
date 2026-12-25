@@ -31,10 +31,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   host's disk and is allowed, as Loom allows it: each command the walk finds
   in a remote program now carries `ssh` first in `Invocation::via`, as a
   `-exec` body carries `find`. The rule guards against slowness, not damage,
-  so it is not in the catastrophic tier and has no family toggle. 93 corpus
-  rows with source `loom-guard#146` cover every case in the issue; the
-  agreement figure is 4414 of 4715 judged rows (93%), and no earlier row
-  changes class.
+  so it is not in the catastrophic tier and has no family toggle. All 110
+  corpus rows tagged `loom-guard#146` agree, bringing the total to 4431 of
+  4732 judged rows (93%). See the [corpus report](tests/corpus/REPORT.md).
 
 - `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
   `tests/corpus/REPORT.md` a disposition and a reason

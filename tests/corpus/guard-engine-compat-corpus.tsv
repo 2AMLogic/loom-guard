@@ -4927,3 +4927,11 @@ allow	core	cd / && find -version					loom-guard#146	-version prints and exits: t
 allow	core	cd / && find -files0-from /dev/null -print					loom-guard#146	the start paths are read from a file, so the cwd is not one	
 allow	core	cd / && find tmp -execdir find . -name x \;					loom-guard#146	-execdir runs in the matched entry's directory, which is unknown	
 allow	core	cd / && find tmp -okdir find . -name x \;					loom-guard#146	-okdir runs in the matched entry's directory, which is unknown	
+allow	core	find child/leaf -exec find "$HOME" -name + -maxdepth 1 -print \;					loom-guard#146	a literal + is a filename in the bounded child search
+allow	core	cd {{HOME}} && find , -print					loom-guard#146	a comma before the expression names a directory below home
+deny	core	find , / -print					loom-guard#146	a comma and the root are both start paths
+allow	core	cd {{HOME}} && find missing/.. -print					loom-guard#146	an absent intermediate directory cannot lead back to home
+deny	core	find /tmp/.. -name x					loom-guard#146	the parent of the fixture tmp directory is the root
+deny	core	find / -ok echo {} + -maxdepth 1 \;					loom-guard#146	an interactive child takes + and the following words as arguments
+deny	core	find child -name -exec -o -exec find ~ -print \;					loom-guard#146	the filename operand leaves the real child action visible
+allow	core	find {{REPO}}/link-to-wt/../../../../.. -print					loom-guard#146	five parents from the linked worktree reach the fixture tmp directory
