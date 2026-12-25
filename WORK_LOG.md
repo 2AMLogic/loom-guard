@@ -10,6 +10,13 @@ _None yet._
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #137**: test: give each corpus gap a disposition and a reason
+- **PR #132**: fix: judge a protected force push by the branch it names
+- **Issue #130** (closed): Classify the 166 corpus gaps so real misses are separate from inert-text differences
+- **Issue #127** (closed): force-op:protected judges the checked-out branch, not the branch a force push names
+
 ### 2026-12-24
 
 - **PR #124**: chore: release 0.2.0
