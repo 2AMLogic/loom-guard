@@ -3298,6 +3298,25 @@ fn help_shaped_operands_are_still_primary_checkout_mutations() {
     }
 }
 
+#[test]
+fn invocation_can_be_constructed_by_callers() {
+    use loom_guard::walk::{Arg, Invocation};
+
+    let invocation = Invocation {
+        argv: vec![Arg::lit("find"), Arg::lit(".")],
+        assigns: vec![],
+        via: vec![],
+        cwd: Some(WT.into()),
+        writes: vec![],
+        stdin: None,
+        piped_from: None,
+        runtime_args: false,
+        xargs_input: None,
+        speculative: false,
+    };
+    assert_eq!(invocation.name(), Some("find"));
+}
+
 const DISK_WIDE_FIND: &str = "loom:disk-wide-find";
 
 /// loom-guard#146: Loom's disk-wide `find` rule (loom#17847), carried in `log`
@@ -3501,7 +3520,9 @@ fn disk_wide_find_resolves_parents_through_directory_links() {
     let real_home = base.join("home");
     let home = base.join("home-link");
     let work = base.join("work");
-    fs::create_dir_all(real_home.join("child")).unwrap();
+    let child = real_home.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("leaf"), "").unwrap();
     symlink(&real_home, &home).unwrap();
     fs::create_dir_all(work.join("project")).unwrap();
     symlink(work.join("project"), home.join("project")).unwrap();
@@ -3563,6 +3584,26 @@ fn disk_wide_find_resolves_parents_through_directory_links() {
             r#"cd "$HOME" && d=$PWD && d=$HOME/child/.. && find "$d/" -print"#,
             Decision::Deny,
         ),
+        (
+            &home,
+            r#"cd "$HOME" && find child/leaf -exec find -P "$PWD" -print \;"#,
+            Decision::Allow,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && find child/leaf -exec find -P "$PWD/" -print \;"#,
+            Decision::Deny,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && export D="$PWD" && find -P "$D" -print"#,
+            Decision::Allow,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && export D="$PWD" && find -P "$D/" -print"#,
+            Decision::Deny,
+        ),
         // A child shell expands its program in the environment it was given.
         (
             &home,
@@ -3583,6 +3624,28 @@ fn disk_wide_find_resolves_parents_through_directory_links() {
             r#"TREE=child; env TREE="$HOME/" true; sh -c 'find "$TREE" -print'"#,
             Decision::Allow,
         ),
+        (
+            &child,
+            r#"TREE="$HOME/" env -u TREE sh -c 'find "${TREE:-.}" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &child,
+            r#"TREE="$HOME/" env -i sh -c 'find "${TREE:-.}" -print'"#,
+            Decision::Allow,
+        ),
+        (&child, r#"TREE="$HOME/" env sh -c 'find "${TREE:-.}" -print'"#, Decision::Deny),
+        (
+            &child,
+            r#"export TREE="$HOME/"; env --unset=TREE sh -c 'find "$TREE" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &child,
+            r#"export TREE="$HOME/"; env -u OTHER sh -c 'find "$TREE" -print'"#,
+            Decision::Deny,
+        ),
+        (&child, r#"env -i TREE="$HOME/" sh -c 'find "$TREE" -print'"#, Decision::Deny),
     ] {
         let req = Request {
             command: command.into(),

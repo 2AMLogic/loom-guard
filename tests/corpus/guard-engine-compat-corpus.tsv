@@ -4950,3 +4950,13 @@ allow	core	cd {{OUT}}/link-to-home && find -P "$PWD" -print					loom-guard#146	$
 deny	core	cd {{OUT}}/link-to-home && find -P "$PWD/" -print					loom-guard#146	a trailing slash enters the linked home	
 allow	core	env HOME={{OUT}} sh -c 'find "$HOME" -print'					loom-guard#146	a child shell reads the HOME env gave it	
 deny	core	env TREE=/ sh -c 'find "$TREE" -print'					loom-guard#146	a child shell reads the start path env gave it	
+allow	core	cd {{OUT}}/link-to-home && find child/leaf -exec find -P "$PWD" -print \;					loom-guard#146	a nested find visits the bare directory link
+deny	core	cd {{OUT}}/link-to-home && find child/leaf -exec find -P "$PWD/" -print \;					loom-guard#146	the nested start with a trailing slash enters home
+allow	core	cd {{OUT}}/link-to-home && export D="$PWD" && find -P "$D" -print					loom-guard#146	export keeps the link spelling of the start path
+deny	core	cd {{OUT}}/link-to-home && export D="$PWD" && find -P "$D/" -print					loom-guard#146	the exported path with a trailing slash enters home
+allow	core	TREE="$HOME" env -u TREE sh -c 'find "${TREE:-.}" -print'					loom-guard#146	env removes the prefixed variable before the child shell expands it
+allow	core	TREE="$HOME" env -i sh -c 'find "${TREE:-.}" -print'					loom-guard#146	env clears the prefixed variable before the child shell expands it
+deny	core	TREE="$HOME" env sh -c 'find "${TREE:-.}" -print'					loom-guard#146	an inherited prefix still resolves to home
+allow	core	export TREE="$HOME"; env --unset=TREE sh -c 'find "$TREE" -print'					loom-guard#146	env removes a tracked inherited variable
+deny	core	export TREE="$HOME"; env -u OTHER sh -c 'find "$TREE" -print'					loom-guard#146	env only removes the named variable
+deny	core	env -i TREE="$HOME" sh -c 'find "$TREE" -print'					loom-guard#146	an assignment after clearing the environment still resolves to home

@@ -205,9 +205,6 @@ pub struct Invocation {
     /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
     /// a directory the walk only suspects, so it may log but never enforce.
     pub speculative: bool,
-    /// `(name, value, spelled)` for assignments whose value bash spells
-    /// differently (`Scope::logical_vars`), handed on to a child shell.
-    logical_assigns: Vec<(String, String, String)>,
 }
 
 impl Invocation {
@@ -223,7 +220,6 @@ impl Invocation {
             runtime_args: false,
             xargs_input: None,
             speculative: false,
-            logical_assigns: vec![],
         }
     }
 
@@ -295,6 +291,8 @@ struct Scope {
     /// kernel resolves a relative path against) is physical. Counts only
     /// while `cwd` still equals that physical path.
     spelled: Option<(String, String)>,
+    /// A launcher cleared PWD. Its next value depends on the child shell.
+    pwd_unknown: bool,
     /// Variables with known values. Absent means unset or unknown.
     vars: HashMap<String, String>,
     /// Variables assigned from a symlinked `$PWD`: `(physical, spelled)`,
@@ -350,13 +348,26 @@ impl Scope {
     }
 
     fn set(&mut self, name: &str, value: Option<String>) {
+        self.set_spelled(name, value, None);
+    }
+
+    fn set_spelled(&mut self, name: &str, value: Option<String>, spelled: Option<&str>) {
         if self.readonly.contains(name) {
             return; // the assignment fails
         }
+        self.logical_vars.remove(name);
         match value {
-            Some(v) => self.vars.insert(name.to_owned(), v),
-            None => self.vars.remove(name),
-        };
+            Some(v) => {
+                if let Some(spelled) = spelled.filter(|spelled| *spelled != v) {
+                    self.logical_vars
+                        .insert(name.to_owned(), (v.clone(), spelled.to_owned()));
+                }
+                self.vars.insert(name.to_owned(), v);
+            }
+            None => {
+                self.vars.remove(name);
+            }
+        }
     }
 
     /// Install a command's temporary stdin, then restore the enclosing fd 0.
@@ -393,7 +404,11 @@ impl Scope {
             if o.maybe_cwd != self.maybe_cwd || self.cwd.is_none() {
                 self.maybe_cwd = None;
             }
-            self.vars.retain(|k, v| o.vars.get(k) == Some(v));
+            self.pwd_unknown |= o.pwd_unknown;
+            self.vars.retain(|k, v| {
+                o.vars.get(k) == Some(v) && o.logical_vars.get(k) == self.logical_vars.get(k)
+            });
+            self.logical_vars.retain(|k, _| self.vars.contains_key(k));
             self.fds.retain(|k, v| *k == 0 || o.fds.get(k) == Some(v));
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
@@ -412,6 +427,49 @@ impl Scope {
             self.readonly.extend(o.readonly);
         }
         self.set_stdin(stdin);
+    }
+}
+
+/// Environment information needed only while walking a child program.
+#[derive(Default)]
+struct LaunchEnv {
+    spelled: HashMap<String, String>,
+    removed: HashSet<String>,
+    cleared: bool,
+}
+
+impl LaunchEnv {
+    fn record_spelling(&mut self, name: &str, value: &Arg, spelled: Option<&str>) {
+        match (value.as_str(), spelled) {
+            (Some(value), Some(spelled)) if value != spelled => {
+                self.spelled.insert(name.to_owned(), spelled.to_owned());
+            }
+            _ => {
+                self.spelled.remove(name);
+            }
+        }
+    }
+
+    fn assign(&mut self, inv: &mut Invocation, arg: &Arg, spelled: Option<&Arg>) {
+        let (name, value) = split_assign(arg);
+        let spelled = spelled
+            .and_then(Arg::as_str)
+            .and_then(|s| s.split_once('='));
+        let spelled = spelled.filter(|(n, _)| *n == name).map(|(_, value)| value);
+        self.record_spelling(&name, &value, spelled);
+        inv.assigns.push((name, value));
+    }
+
+    fn forget(&mut self, inv: &mut Invocation, name: Option<&str>) {
+        if let Some(name) = name {
+            self.removed.insert(name.to_owned());
+            self.spelled.remove(name);
+            inv.assigns.retain(|(n, _)| n != name);
+        } else {
+            self.cleared = true;
+            self.spelled.clear();
+            inv.assigns.clear();
+        }
     }
 }
 
@@ -1028,6 +1086,7 @@ impl Walker<'_> {
                     Some(t)
                 }
                 Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
+                Part::Var(n, _) if n == "PWD" && sc.pwd_unknown => None,
                 Part::Var(n, _) if n == "PWD" && self.spell_pwd => sc.cd_base(),
                 Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
                 Part::Var(n, quoted) => {
@@ -1039,7 +1098,7 @@ impl Walker<'_> {
                         v
                     }
                 }
-                Part::VarOr { name, .. } => sc.vars.get(name).map(String::as_str),
+                Part::VarOr { name, .. } => self.var(sc, name),
                 _ => None,
             };
             match piece {
@@ -1354,24 +1413,23 @@ impl Walker<'_> {
             argv.extend(self.expand(w, sc));
         }
         // The same words as bash spells them, when that can differ.
-        let mut spelled_argv = Vec::new();
-        let mut logical_assigns = Vec::new();
-        if sc.spelled.is_some() || !sc.logical_vars.is_empty() {
-            self.spell_pwd = true;
-            for w in &s.words {
-                spelled_argv.extend(self.expand(w, sc));
-            }
-            for (a, (name, v)) in s.assigns.iter().zip(&assigns) {
-                let spelled = a.value.as_ref().filter(|_| !a.append);
-                let spelled = spelled.and_then(|w| self.resolve(w, sc).text);
-                if let (Some(v), Some(spelled)) = (&v.text, spelled) {
-                    if *v != spelled {
-                        logical_assigns.push((name.clone(), v.clone(), spelled));
-                    }
+        let mut launch_env = LaunchEnv::default();
+        let spelled_argv = (sc.spelled.is_some() || !sc.logical_vars.is_empty())
+            .then(|| {
+                self.spell_pwd = true;
+                let words: Vec<_> = s.words.iter().flat_map(|w| self.expand(w, sc)).collect();
+                for (a, (name, value)) in s.assigns.iter().zip(&assigns) {
+                    let spelled = a.value.as_ref().filter(|_| !a.append);
+                    let spelled = spelled.and_then(|w| self.resolve(w, sc).text);
+                    launch_env.record_spelling(name, value, spelled.as_deref());
                 }
-            }
-            self.spell_pwd = false;
-        }
+                self.spell_pwd = false;
+                words
+            })
+            .filter(|words| *words != argv);
+        let aligned = spelled_argv
+            .as_deref()
+            .filter(|words| words.len() == argv.len());
 
         // Bash expands the command words before applying redirects in order.
         // Without a command, fd assignments live only for the redirects.
@@ -1386,10 +1444,7 @@ impl Walker<'_> {
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
-                sc.set(&n, v.text);
-            }
-            for (n, physical, spelled) in logical_assigns {
-                sc.logical_vars.insert(n, (physical, spelled));
+                sc.set_spelled(&n, v.text, launch_env.spelled.get(&n).map(String::as_str));
             }
             // A redirection on its own opens and closes its fd: bash stores
             // nothing in a `{var}` it names.
@@ -1416,26 +1471,26 @@ impl Walker<'_> {
         inv.writes = r.writes;
         inv.stdin = stdin;
         inv.piped_from = from;
-        // `env NAME="$PWD" …` assigns through its arguments.
-        for (a, spelled) in inv.argv.iter().zip(&spelled_argv) {
-            if let (Some(a), Some(spelled)) = (a.as_str(), spelled.as_str()) {
-                if a != spelled && is_assignment(a) {
-                    let (n, v) = split_assign(&Arg::lit(a));
-                    let (_, spelled) = split_assign(&Arg::lit(spelled));
-                    if let (Some(v), Some(spelled)) = (v.text, spelled.text) {
-                        logical_assigns.push((n, v, spelled));
-                    }
+        self.peel(&mut inv, aligned, &mut launch_env);
+        let spelled_args = Self::spelled_command(&inv, aligned);
+        let mut extra = Vec::new();
+        if inv.name() == Some("find") {
+            self.find_exec(&inv, spelled_args, &mut extra);
+            if let Some(argv) = spelled_args {
+                inv.argv = argv.to_vec();
+            }
+            if spelled_argv.is_some() && spelled_args.is_none() {
+                // The two expansions cannot be aligned. Keep walking the
+                // child commands, but leave their find start paths unknown.
+                for find in std::iter::once(&mut inv).chain(
+                    extra
+                        .iter_mut()
+                        .filter(|child| child.name() == Some("find")),
+                ) {
+                    find.argv.truncate(1);
+                    find.argv.push(Arg::unknown("(find arguments)"));
                 }
             }
-        }
-        inv.logical_assigns = logical_assigns;
-        let words = inv.argv.len();
-        let mut extra = Vec::new();
-        self.peel(&mut inv, &mut extra);
-        // Only `find` tells a directory link from its target (`-P`), so it
-        // alone reads its operands as spelled.
-        if inv.name() == Some("find") && !inv.runtime_args && spelled_argv.len() == words {
-            inv.argv = spelled_argv.split_off(words - inv.argv.len());
         }
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
@@ -1464,7 +1519,14 @@ impl Walker<'_> {
             } else if let Some(bodies) = func {
                 (None, self.call(&bodies, sc, inv.piped_from.as_deref()))
             } else {
-                let feed = self.semantics(&inv, sc);
+                let feed = self.semantics(
+                    &inv,
+                    sc,
+                    &launch_env,
+                    spelled_args
+                        .and_then(|argv| argv.get(1..))
+                        .unwrap_or_default(),
+                );
                 // A `cd` that cannot enter its target reports it through the
                 // walker, as does `eval` or `source` for a payload ending in one.
                 (feed, self.failed_cd.take())
@@ -1538,7 +1600,13 @@ impl Walker<'_> {
     /// Apply what the shell itself does with this command: `cd`, variable
     /// builtins, `eval`, shells fed code, interpreters fed code. Returns
     /// the literal text the command prints, for a following pipe stage.
-    fn semantics(&mut self, inv: &Invocation, sc: &mut Scope) -> Option<Stdin> {
+    fn semantics(
+        &mut self,
+        inv: &Invocation,
+        sc: &mut Scope,
+        launch_env: &LaunchEnv,
+        spelled_args: &[Arg],
+    ) -> Option<Stdin> {
         let name = inv.name()?.to_owned();
         let args = inv.args();
         let in_shell = inv.in_shell();
@@ -1549,7 +1617,7 @@ impl Walker<'_> {
                     a.as_str()
                         .is_some_and(|t| t.starts_with('-') && t.contains('n'))
                 });
-                for a in args.iter().filter(|a| !a.is_option()) {
+                for (i, a) in args.iter().enumerate().filter(|(_, a)| !a.is_option()) {
                     let raw = a.as_str().unwrap_or(&a.raw);
                     let Some((n, v)) = raw.split_once('=') else {
                         if name == "readonly" {
@@ -1571,7 +1639,13 @@ impl Walker<'_> {
                     } else {
                         Some(v.to_owned())
                     };
-                    sc.set(&n, value);
+                    let spelled = spelled_args
+                        .get(i)
+                        .and_then(Arg::as_str)
+                        .and_then(|word| word.split_once('='))
+                        .filter(|(name, _)| *name == n)
+                        .map(|(_, value)| value);
+                    sc.set_spelled(&n, value, spelled);
                     if name == "readonly" {
                         sc.readonly.insert(n);
                     }
@@ -1598,6 +1672,7 @@ impl Walker<'_> {
                         self.out.note("source");
                         let home = sc.vars.get("HOME").cloned();
                         sc.vars.clear();
+                        sc.logical_vars.clear();
                         if let Some(h) = home {
                             sc.vars.insert("HOME".to_owned(), h);
                         }
@@ -1674,7 +1749,7 @@ impl Walker<'_> {
                 }
                 self.stdin_payload(inv, sc);
             }
-            n if SHELLS.contains(&n) => self.shell(inv, sc),
+            n if SHELLS.contains(&n) => self.shell(inv, sc, launch_env),
             n if is_interpreter(n) => {
                 let inline = args.iter().any(|a| {
                     a.as_str().is_some_and(|t| {
@@ -1876,6 +1951,7 @@ impl Walker<'_> {
     fn enter(&self, sc: &mut Scope, target: String) {
         // A definite cwd settles what a failed-cd chain left open.
         sc.maybe_cwd = None;
+        sc.pwd_unknown = false;
         if (self.enterable)(&target) {
             let phys = (self.physical)(&target);
             sc.spelled = (phys != target).then(|| (target, phys.clone()));
@@ -1967,26 +2043,37 @@ impl Walker<'_> {
 
     /// `bash -c '…'`, `sh <<EOF`, `echo … | bash`, `bash x.sh` (written
     /// earlier in this command).
-    fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
+    fn shell(&mut self, inv: &Invocation, sc: &mut Scope, launch_env: &LaunchEnv) {
         // A launcher can change the child's directory and environment before
         // the shell starts; neither reaches the caller.
         let mut own;
-        let sc = if inv.cwd != sc.cwd || !inv.assigns.is_empty() {
+        let sc = if inv.cwd != sc.cwd
+            || !inv.assigns.is_empty()
+            || launch_env.cleared
+            || !launch_env.removed.is_empty()
+        {
             own = sc.clone();
             if inv.cwd != sc.cwd {
                 own.cwd.clone_from(&inv.cwd);
                 own.spelled = None;
                 own.maybe_cwd = None;
             }
+            // Forget the affected values before applying assignments that
+            // survived peeling. An absent value stays unknown to the walker.
+            if launch_env.cleared {
+                own.vars.clear();
+                own.logical_vars.clear();
+            }
+            for name in &launch_env.removed {
+                own.vars.remove(name);
+                own.logical_vars.remove(name);
+            }
+            own.pwd_unknown |= launch_env.cleared || launch_env.removed.contains("PWD");
             for (name, value) in &inv.assigns {
                 // A child does not inherit `readonly`.
                 own.readonly.remove(name);
-                own.logical_vars.remove(name);
-                own.set(name, value.text.clone());
-            }
-            for (name, value, spelled) in &inv.logical_assigns {
-                let pair = (value.clone(), spelled.clone());
-                own.logical_vars.insert(name.clone(), pair);
+                let spelled = launch_env.spelled.get(name).map(String::as_str);
+                own.set_spelled(name, value.text.clone(), spelled);
             }
             &mut own
         } else {
@@ -2116,18 +2203,28 @@ impl Walker<'_> {
         }
     }
 
-    /// Peel launchers off `inv.argv` in place. `find -exec` and similar add
-    /// separate invocations to `extra`.
-    fn peel(&mut self, inv: &mut Invocation, extra: &mut Vec<Invocation>) {
+    /// Align the alternate argument spelling after peeling leading words.
+    fn spelled_command<'a>(inv: &Invocation, spelled: Option<&'a [Arg]>) -> Option<&'a [Arg]> {
+        let spelled = spelled?;
+        let offset = spelled.len().checked_sub(inv.argv.len())?;
+        let command = &spelled[offset..];
+        (!inv.runtime_args && command.first() == inv.argv.first()).then_some(command)
+    }
+
+    /// Peel launchers off `inv.argv` in place.
+    fn peel(&mut self, inv: &mut Invocation, spelled: Option<&[Arg]>, launch_env: &mut LaunchEnv) {
         let mut xargs_replace: Option<String> = None;
         for _ in 0..16 {
             let Some(name) = inv.name().map(str::to_owned) else {
                 return;
             };
             let args: Vec<Arg> = inv.args().to_vec();
+            let spelled = Self::spelled_command(inv, spelled)
+                .and_then(|argv| argv.get(1..))
+                .unwrap_or_default();
             let peeled = match name.as_str() {
-                "sudo" | "doas" => self.peel_sudo(inv, &args),
-                "env" => self.peel_env(inv, &args),
+                "sudo" | "doas" => self.peel_sudo(inv, &args, spelled, launch_env),
+                "env" => self.peel_env(inv, &args, spelled, launch_env),
                 "nice" => skip_opts(&args, &["-n", "--adjustment"], 0, |t| {
                     t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit())
                 }),
@@ -2155,10 +2252,6 @@ impl Walker<'_> {
                         }
                     }
                     at
-                }
-                "find" => {
-                    self.find_exec(inv, &args, extra);
-                    return;
                 }
                 _ => return,
             };
@@ -2202,7 +2295,13 @@ impl Walker<'_> {
         }
     }
 
-    fn peel_sudo(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+    fn peel_sudo(
+        &mut self,
+        inv: &mut Invocation,
+        args: &[Arg],
+        spelled: &[Arg],
+        launch_env: &mut LaunchEnv,
+    ) -> Option<usize> {
         let with_arg = [
             "-u",
             "-g",
@@ -2272,7 +2371,7 @@ impl Walker<'_> {
                 continue;
             }
             if is_assignment(t) {
-                inv.assigns.push(split_assign(&args[i]));
+                launch_env.assign(inv, &args[i], spelled.get(i));
                 i += 1;
                 continue;
             }
@@ -2289,7 +2388,13 @@ impl Walker<'_> {
         Some(i)
     }
 
-    fn peel_env(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+    fn peel_env(
+        &mut self,
+        inv: &mut Invocation,
+        args: &[Arg],
+        spelled: &[Arg],
+        launch_env: &mut LaunchEnv,
+    ) -> Option<usize> {
         let mut chdir = None;
         let mut i = 0;
         let command = loop {
@@ -2305,8 +2410,15 @@ impl Walker<'_> {
             };
             match t {
                 "--" => break i + 1,
-                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
-                "-u" | "--unset" => i += 2,
+                "-i" | "--ignore-environment" | "-" => {
+                    launch_env.forget(inv, None);
+                    i += 1;
+                }
+                "-0" | "--null" | "-v" | "--debug" => i += 1,
+                "-u" | "--unset" => {
+                    launch_env.forget(inv, args.get(i + 1).and_then(Arg::as_str));
+                    i += 2;
+                }
                 "-C" | "--chdir" => {
                     chdir = Some(args.get(i + 1).and_then(Arg::as_str));
                     i += 2;
@@ -2319,7 +2431,10 @@ impl Walker<'_> {
                     chdir = Some(Some(&t["--chdir=".len()..]));
                     i += 1;
                 }
-                _ if t.starts_with("--unset=") => i += 1,
+                _ if t.starts_with("--unset=") => {
+                    launch_env.forget(inv, t.strip_prefix("--unset="));
+                    i += 1;
+                }
                 _ if t.starts_with("-C") && t.len() > 2 => {
                     chdir = Some(Some(&t[2..]));
                     i += 1;
@@ -2327,6 +2442,9 @@ impl Walker<'_> {
                 _ if t.starts_with('-') && t.len() > 1 => {
                     // A flag cluster such as `-iC dir`.
                     if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                        if t.contains('i') {
+                            launch_env.forget(inv, None);
+                        }
                         i += 1;
                         continue;
                     }
@@ -2335,6 +2453,9 @@ impl Walker<'_> {
                             .chars()
                             .all(|c| matches!(c, 'i' | '0' | 'v'))
                     {
+                        if t.contains('i') {
+                            launch_env.forget(inv, None);
+                        }
                         chdir = Some(args.get(i + 1).and_then(Arg::as_str));
                         i += 2;
                         continue;
@@ -2342,7 +2463,7 @@ impl Walker<'_> {
                     return None;
                 }
                 _ if is_assignment(t) => {
-                    inv.assigns.push(split_assign(&args[i]));
+                    launch_env.assign(inv, &args[i], spelled.get(i));
                     i += 1;
                 }
                 _ => break i,
@@ -2415,15 +2536,40 @@ impl Walker<'_> {
     }
 
     /// `find … -exec cmd {} ;` and friends: each command is an invocation.
-    fn find_exec(&mut self, inv: &Invocation, args: &[Arg], extra: &mut Vec<Invocation>) {
-        let Some(find) = crate::find::split_args(args) else {
+    fn find_exec(
+        &mut self,
+        inv: &Invocation,
+        spelled: Option<&[Arg]>,
+        extra: &mut Vec<Invocation>,
+    ) {
+        let Some(find) = crate::find::split_args(inv.args()) else {
             return;
         };
+        let mut spelled_terms = spelled
+            .and_then(|argv| crate::find::split_args(&argv[1..]))
+            .map(|find| crate::find::terms(find.expression));
         for (action, words) in crate::find::terms(find.expression) {
+            let spelled_term = spelled_terms.as_mut().and_then(Iterator::next);
             if !matches!(action, Some("-exec" | "-execdir" | "-ok" | "-okdir")) || words.is_empty()
             {
                 continue;
             }
+            let command = words[0].as_str().and_then(|name| name.rsplit('/').next());
+            let unknown;
+            let words = if command == Some("find") && spelled.is_some() {
+                // Keep the shell spelling for a nested find's start paths.
+                // If the expressions disagree, its start paths are unknown.
+                if let Some((_, args)) = spelled_term
+                    .filter(|(term, args)| *term == action && args.first() == words.first())
+                {
+                    args
+                } else {
+                    unknown = [words[0].clone(), Arg::unknown("(find arguments)")];
+                    &unknown
+                }
+            } else {
+                words
+            };
             let argv = words
                 .iter()
                 .map(|a| {
