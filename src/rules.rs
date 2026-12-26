@@ -108,7 +108,7 @@ pub static RULES: &[Rule] = &[
     rule!("catastrophic:force-push-default", Catastrophic, Deny, Deny, None,
         "Force push to the default branch (main/master)."),
     rule!("catastrophic:force-push-default-implicit", Catastrophic, Ask, Ask, None,
-        "Mirror push that can prune the default branch, or a force push that includes it implicitly through the checked-out branch, --all/--branches, the matching refspec `:` or a wildcard refspec."),
+        "Mirror push that can prune the default branch, or a force push that includes it implicitly through the checked-out branch, --all/--branches, the matching refspec `:` or a wildcard refspec, or whose unresolved destination could be the default branch."),
     rule!("catastrophic:gh-repo-delete", Catastrophic, Deny, Deny, None,
         "Deletes a GitHub repository."),
     // --- bash catastrophic-pattern lineage, now log ------------------------
@@ -1043,10 +1043,27 @@ fn write_target(inv: &Invocation, path: Option<&str>, ctx: &Ctx, h: &mut Hits) {
 fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     let args = inv.args();
     let mut cwd = inv.cwd.clone();
+    // An explicit directory overrides discovery, and relative paths are
+    // interpreted after all of Git's -C options have changed its cwd.
+    let mut git_dir = inv
+        .assign("GIT_DIR")
+        .map(Arg::as_str)
+        .or_else(|| ctx.env.get("GIT_DIR").map(|dir| Some(dir.as_str())));
     let mut i = 0;
     // Global options before the subcommand.
     while i < args.len() {
-        let Some(t) = args[i].as_str() else { return };
+        let Some(t) = args[i].as_str() else {
+            if args[i]
+                .raw
+                .trim_start_matches(['\'', '"'])
+                .starts_with("--git-dir=")
+            {
+                git_dir = Some(None);
+                i += 1;
+                continue;
+            }
+            return;
+        };
         match t {
             "-C" => {
                 cwd = match (cwd.as_deref(), args.get(i + 1).and_then(Arg::as_str)) {
@@ -1059,7 +1076,15 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 };
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => i += 2,
+            "--git-dir" => {
+                git_dir = Some(args.get(i + 1).and_then(Arg::as_str));
+                i += 2;
+            }
+            _ if t.starts_with("--git-dir=") => {
+                git_dir = Some(t.strip_prefix("--git-dir="));
+                i += 1;
+            }
+            "-c" | "--work-tree" | "--namespace" | "--config-env" => i += 2,
             // These queries select Git's help/version command or print
             // information and exit before dispatching the named subcommand.
             // `--exec-path=<path>` is a modifier; bare `--exec-path` is a query.
@@ -1075,7 +1100,7 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     };
     let rest = &args[i + 1..];
     if sub == "push" {
-        git_push(rest, cwd.as_deref(), ctx, h);
+        git_push(rest, cwd.as_deref(), git_dir, ctx, h);
         return;
     }
     let has = |f: &str| rest.iter().any(|a| a.is(f));
@@ -1201,19 +1226,26 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
     }
 }
 
-fn git_push(rest: &[Arg], cwd: Option<&str>, ctx: &Ctx, h: &mut Hits) {
+fn git_push(
+    rest: &[Arg],
+    cwd: Option<&str>,
+    git_dir: Option<Option<&str>>,
+    ctx: &Ctx,
+    h: &mut Hits,
+) {
     let Some((options, operands)) = push_args(rest) else {
         return;
     };
+    if options.submodules_only {
+        // Git pushes submodules without updating the superproject refs.
+        return;
+    }
     let refspecs = operands.get(1..).unwrap_or_default();
     let requests_force = options.mirror
         || options.force
         || options.lease_all
         || !options.leases.is_empty()
-        || refspecs
-            .iter()
-            .filter_map(|a| a.as_str())
-            .any(|s| s.starts_with('+'));
+        || refspecs.iter().any(|a| refspec_forced(a));
     if !requests_force {
         return;
     }
@@ -1227,9 +1259,34 @@ fn git_push(rest: &[Arg], cwd: Option<&str>, ctx: &Ctx, h: &mut Hits) {
         .leases
         .iter()
         .any(|(_, expect)| expect.is_some_and(possible_null_oid));
-    let repo = cwd.and_then(|path| ctx.probe.push_repo(path, need_oid_width));
+    let mut repo_unknown = false;
+    let repo = match git_dir {
+        None => cwd.and_then(|path| ctx.probe.push_repo(path, need_oid_width)),
+        Some(value) => {
+            // An explicit empty --git-dir is invalid. Preserve .. components
+            // until filesystem lookup so symlinks resolve as Git would.
+            if value == Some("") {
+                return;
+            }
+            let path = value.and_then(|dir| {
+                if dir.starts_with('/') {
+                    Some(dir.to_owned())
+                } else {
+                    cwd.map(|cwd| format!("{cwd}/{dir}"))
+                }
+            });
+            if path.is_none() {
+                h.unresolved("git-dir");
+                repo_unknown = true;
+            }
+            path.and_then(|path| ctx.probe.push_repo_from_git_dir(&path, need_oid_width))
+        }
+    };
+    let Some(specs) = PushSpecs::parse(refspecs, repo.as_ref(), repo_unknown) else {
+        return;
+    };
     let default = repo.as_ref().and_then(|r| r.default_branch.as_deref());
-    let decide = |branch: &str| options.default_push(branch, refspecs, repo.as_ref());
+    let decide = |branch: &str| options.branch_push(branch, &specs, repo.as_ref(), repo_unknown);
     let decision = match default {
         Some(branch) => decide(branch),
         None => decide("main").max(decide("master")),
@@ -1238,14 +1295,137 @@ fn git_push(rest: &[Arg], cwd: Option<&str>, ctx: &Ctx, h: &mut Hits) {
         Decision::Deny => h.add("catastrophic:force-push-default"),
         Decision::Ask => h.add("catastrophic:force-push-default-implicit"),
         Decision::Allow => {
+            // Use the same selected destinations for enforcement and the
+            // protected-scope log rule, including refspec precedence and
+            // exclusions. An unrelated lease or + cannot force a protected ref.
             let current = repo.as_ref().and_then(|r| r.branch.as_deref());
-            let targets: Vec<_> = refspecs.iter().map(|a| refspec_target(a)).collect();
-            let targets = if targets.is_empty() {
-                &[Target::Current]
-            } else {
-                targets.as_slice()
+            let protected = [
+                Some("main"),
+                Some("master"),
+                default,
+                ctx.env.get("LOOM_DEFAULT_BRANCH").map(String::as_str),
+            ];
+            let mut targets: Vec<_> = protected
+                .into_iter()
+                .flatten()
+                .filter(|branch| decide(branch) != Decision::Allow)
+                .map(Target::Branch)
+                .collect();
+            if targets.is_empty() && options.unresolved_force(&specs, current) {
+                targets.push(Target::Unresolved);
+            }
+            force_op(ctx, h, &targets, current, default, cwd.is_none() || repo_unknown);
+        }
+    }
+}
+
+fn refspec_forced(arg: &Arg) -> bool {
+    arg.as_str()
+        .unwrap_or_else(|| arg.raw.trim_start_matches(['\'', '"']))
+        .starts_with('+')
+}
+
+/// A refspec with its destination form preserved. A fully-qualified remote
+/// name is suitable for duplicate detection. A short explicit destination
+/// can match a remote ref first, so local source information alone cannot
+/// establish that it coincides with another destination.
+enum PushMapping<'a> {
+    Exact { full_ref: String, implicit: bool },
+    Short(&'a str),
+    Pattern { src: &'a str, dst: &'a str },
+    Matching,
+    Unknown,
+    Detached,
+}
+
+struct PushSpec<'a> {
+    force: bool,
+    mapping: PushMapping<'a>,
+}
+
+#[derive(Default)]
+struct PushSpecs<'a> {
+    positive: Vec<PushSpec<'a>>,
+    excluded: Vec<&'a str>,
+    explicit: bool,
+}
+
+impl<'a> PushSpecs<'a> {
+    fn parse(refspecs: &[&'a Arg], repo: Option<&PushRepo>, repo_unknown: bool) -> Option<Self> {
+        let mut result = Self {
+            explicit: !refspecs.is_empty(),
+            ..Self::default()
+        };
+        let mut args = refspecs.iter();
+        while let Some(arg) = args.next() {
+            let force = refspec_forced(arg);
+            let mapping = match arg.as_str() {
+                None => PushMapping::Unknown,
+                Some("tag") => {
+                    // Git's two-word tag operand expands to a source-only
+                    // refs/tags/<name> refspec, even when the name is main.
+                    match args.next()?.as_str() {
+                        Some(name) => {
+                            Self::source_only(&format!("refs/tags/{name}"), repo, repo_unknown)
+                        }
+                        None => PushMapping::Unknown,
+                    }
+                }
+                Some(word) => {
+                    let spec = word.strip_prefix('+').unwrap_or(word);
+                    if let Some(negative) = spec.strip_prefix('^') {
+                        result.excluded.push(negative);
+                        continue;
+                    }
+                    if spec == ":" {
+                        PushMapping::Matching
+                    } else if let Some((src, dst)) = spec.split_once(':') {
+                        if dst.is_empty() {
+                            // Git rejects a nonempty source with an empty destination.
+                            return None;
+                        } else if src.contains('*') {
+                            PushMapping::Pattern { src, dst }
+                        } else if dst.starts_with("refs/") {
+                            PushMapping::Exact {
+                                full_ref: dst.to_owned(),
+                                implicit: false,
+                            }
+                        } else {
+                            PushMapping::Short(dst)
+                        }
+                    } else if spec.contains('*') {
+                        PushMapping::Pattern {
+                            src: spec,
+                            dst: spec,
+                        }
+                    } else {
+                        Self::source_only(spec, repo, repo_unknown)
+                    }
+                }
             };
-            force_op(ctx, h, targets, current, default, cwd.is_none());
+            result.positive.push(PushSpec { force, mapping });
+        }
+        Some(result)
+    }
+
+    fn source_only(source: &str, repo: Option<&PushRepo>, repo_unknown: bool) -> PushMapping<'a> {
+        if repo_unknown {
+            return PushMapping::Unknown;
+        }
+        let full_ref = match repo {
+            Some(repo) => repo.source_ref(source),
+            None if matches!(source, "HEAD" | "@") => Ok(None),
+            None => repo::modeled_source_ref(source).map(Some).ok_or(()),
+        };
+        match full_ref {
+            Ok(Some(full_ref)) => PushMapping::Exact {
+                full_ref,
+                implicit: matches!(source, "HEAD" | "@"),
+            },
+            // A detached HEAD cannot supply a branch name to a source-only
+            // push. Retain the detached log rule.
+            Ok(None) => PushMapping::Detached,
+            Err(()) => PushMapping::Unknown,
         }
     }
 }
@@ -1256,6 +1436,7 @@ struct PushOptions<'a> {
     mirror: bool,
     all: bool,
     tags: bool,
+    submodules_only: bool,
     lease_all: bool,
     // Named leases precede the blanket lease. An empty expectation permits
     // creating a missing ref, but cannot replace an existing one.
@@ -1290,13 +1471,17 @@ fn push_args(rest: &[Arg]) -> Option<(PushOptions<'_>, Vec<&Arg>)> {
                 options.lease_all = false;
                 options.leases.clear();
             }
-            Some(
-                "--push-option" | "--repo" | "--receive-pack" | "--exec" | "--recurse-submodules",
-            ) => {
+            Some("--recurse-submodules") => {
+                options.submodules_only = args.next()?.is("only");
+            }
+            Some("--no-recurse-submodules") => options.submodules_only = false,
+            Some("--push-option" | "--repo" | "--receive-pack" | "--exec") => {
                 args.next();
             }
             Some(long) if long.starts_with("--") => {
-                if let Some(lease) = long.strip_prefix("--force-with-lease=") {
+                if let Some(mode) = long.strip_prefix("--recurse-submodules=") {
+                    options.submodules_only = mode == "only";
+                } else if let Some(lease) = long.strip_prefix("--force-with-lease=") {
                     let named = lease
                         .split_once(':')
                         .map_or((lease, None), |(name, expect)| (name, Some(expect)));
@@ -1350,15 +1535,24 @@ impl PushOptions<'_> {
         }
     }
 
-    /// The strongest enforced decision for one possible default destination.
-    fn default_push(&self, branch: &str, refspecs: &[&Arg], repo: Option<&PushRepo>) -> Decision {
+    /// The strength with which the push selects and forces this branch.
+    /// The same mapping applies to the default and other protected branches.
+    fn branch_push(
+        &self,
+        branch: &str,
+        specs: &PushSpecs,
+        repo: Option<&PushRepo>,
+        repo_unknown: bool,
+    ) -> Decision {
         let full_ref = format!("refs/heads/{branch}");
         let forced = self.forces_branch(branch, &full_ref, repo.and_then(|r| r.oid_hex_len));
         let checked_out = repo.and_then(|r| r.branch.as_deref()) == Some(branch);
-        if refspecs.is_empty() {
+        let has_repo = repo.is_some() || repo_unknown;
+        if !specs.explicit {
             // Mirror pruning can remove a remote-only branch even after --no-force.
-            return if repo.is_some()
-                && (self.mirror || (forced && !self.tags && (self.all || checked_out)))
+            return if has_repo
+                && (self.mirror
+                    || (forced && !self.tags && (self.all || checked_out || repo_unknown)))
             {
                 Decision::Ask
             } else {
@@ -1366,73 +1560,114 @@ impl PushOptions<'_> {
             };
         }
 
-        let words = || refspecs.iter().filter_map(|a| a.as_str());
-        if words()
-            .filter_map(|s| s.strip_prefix('^'))
-            .any(|pat| ref_matches(pat, &full_ref))
-        {
+        if specs.excluded.iter().any(|pat| ref_matches(pat, &full_ref)) {
             return Decision::Allow;
         }
 
-        // Preserve the current-branch rule for an unresolved destination.
-        if checked_out && forced && refspecs.iter().any(|a| a.as_str().is_none()) {
-            return Decision::Deny;
-        }
-
-        // Git reserves exact destinations first, then picks the first wildcard
-        // matching each source. The matching refspec (:) is the fallback.
+        // Git reserves exact remote destinations first, then picks the first
+        // wildcard matching each source. Matching (:) is the fallback.
         let mut exact = None;
+        let mut uncertain = Decision::Allow;
         let mut prior_patterns: Vec<&str> = Vec::new();
         let mut wildcard = Decision::Allow;
         let mut matching_forced = false;
-        for word in words().filter(|s| !s.starts_with('^')) {
-            let force = forced || word.starts_with('+');
-            let spec = word.strip_prefix('+').unwrap_or(word);
-            if spec == ":" {
-                matching_forced |= force;
-                continue;
-            }
-            let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
-            if src.contains('*') {
-                if force
-                    && repo.is_some()
-                    && selects_destination(src, dst, &full_ref, &prior_patterns)
-                {
-                    wildcard = Decision::Ask;
+        for spec in &specs.positive {
+            let force = forced || spec.force;
+            match &spec.mapping {
+                PushMapping::Matching => matching_forced |= force,
+                PushMapping::Pattern { src, dst } => {
+                    if force
+                        && has_repo
+                        && (selects_destination(src, dst, &full_ref, &prior_patterns)
+                            || (!dst.starts_with("refs/")
+                                && (selects_destination(src, dst, branch, &prior_patterns)
+                                    || selects_destination(
+                                        src,
+                                        dst,
+                                        &format!("heads/{branch}"),
+                                        &prior_patterns,
+                                    ))))
+                    {
+                        wildcard = Decision::Ask;
+                    }
+                    prior_patterns.push(src);
                 }
-                prior_patterns.push(src);
-                continue;
+                PushMapping::Exact {
+                    full_ref: destination,
+                    implicit,
+                } if destination == &full_ref => {
+                    if exact.is_some() {
+                        // Both mappings select this same remote ref. Git
+                        // rejects duplicate updates to an existing ref.
+                        return Decision::Allow;
+                    }
+                    exact = Some(if force {
+                        if *implicit {
+                            Decision::Ask
+                        } else {
+                            Decision::Deny
+                        }
+                    } else {
+                        Decision::Allow
+                    });
+                }
+                PushMapping::Exact { full_ref: dst, .. }
+                    if force && short_branch_match(dst, branch) =>
+                {
+                    uncertain = Decision::Ask;
+                }
+                PushMapping::Short(dst) if force && short_branch_match(dst, branch) => {
+                    uncertain = Decision::Ask;
+                }
+                PushMapping::Unknown if force && has_repo => uncertain = Decision::Ask,
+                PushMapping::Detached if force && repo_unknown => uncertain = Decision::Ask,
+                _ => {}
             }
-            let strength = if dst == branch || dst == full_ref || (dst.is_empty() && checked_out) {
-                Decision::Deny
-            } else if dst == "HEAD" && checked_out {
-                Decision::Ask
+        }
+        let selected = exact.unwrap_or_else(|| {
+            if matching_forced
+                && has_repo
+                && !prior_patterns.iter().any(|p| ref_matches(p, &full_ref))
+            {
+                // Preserve the explicit deny for a forced ':' from the default branch.
+                if checked_out {
+                    Decision::Deny
+                } else {
+                    Decision::Ask
+                }
             } else {
-                continue;
-            };
-            if exact.is_some() {
-                // Git rejects a second explicit source for the same destination.
-                return Decision::Allow;
+                wildcard
             }
-            exact = Some(if force { strength } else { Decision::Allow });
-        }
-        if let Some(decision) = exact {
-            return decision;
-        }
-        if matching_forced
-            && repo.is_some()
-            && !prior_patterns.iter().any(|p| ref_matches(p, &full_ref))
-        {
-            // Preserve the explicit deny for a forced ':' from the default branch.
-            if checked_out {
-                Decision::Deny
-            } else {
-                Decision::Ask
-            }
-        } else {
-            wildcard
-        }
+        });
+        selected.max(uncertain)
     }
+
+    /// Log unresolved targets only if a force option can apply to them.
+    fn unresolved_force(&self, specs: &PushSpecs, current: Option<&str>) -> bool {
+        if !specs.explicit {
+            return !self.tags
+                && !self.all
+                && !self.mirror
+                && current.is_none()
+                && (self.force || self.lease_all);
+        }
+        specs.positive.iter().any(|spec| {
+            (self.force || self.lease_all || spec.force)
+                && matches!(
+                    spec.mapping,
+                    PushMapping::Pattern { .. }
+                        | PushMapping::Matching
+                        | PushMapping::Unknown
+                        | PushMapping::Detached
+                )
+        })
+    }
+}
+
+/// Remote matching can use the branch shorthand even when it starts with
+/// refs/ (for example a branch literally named refs/heads/topic).
+fn short_branch_match(name: &str, branch: &str) -> bool {
+    name == branch || name.strip_prefix("heads/") == Some(branch)
 }
 
 /// Invert the destination pattern to find the source. Git only uses this
@@ -1635,32 +1870,6 @@ enum Target<'a> {
     /// Something that names no single branch: a word the walk could not
     /// resolve, a pattern, or the matching refspec `:`.
     Unresolved,
-}
-
-/// What a push refspec names as its destination.
-fn refspec_target(a: &Arg) -> Target<'_> {
-    let Some(r) = a.as_str() else {
-        return Target::Unresolved;
-    };
-    let r = r.strip_prefix('+').unwrap_or(r);
-    // `:` pushes every local branch the remote already has.
-    if r == ":" {
-        return Target::Unresolved;
-    }
-    let (src, dst) = r.rsplit_once(':').unwrap_or((r, r));
-    // One left out is the source's own ref: `HEAD:` is `HEAD`.
-    let dst = if dst.is_empty() { src } else { dst };
-    if dst == "HEAD" || dst == "@" {
-        return Target::Current;
-    }
-    let name = dst.strip_prefix("refs/heads/").unwrap_or(dst);
-    let name = name.strip_prefix("heads/").unwrap_or(name);
-    // No branch name holds a glob character: a pattern matches branches.
-    if name.is_empty() || name.contains(['*', '?', '[']) {
-        Target::Unresolved
-    } else {
-        Target::Branch(name)
-    }
 }
 
 /// Record the force op on `targets` of the checkout `info` describes.

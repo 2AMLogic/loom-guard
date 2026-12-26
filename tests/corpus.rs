@@ -162,13 +162,17 @@ impl RepoProbe for Fixture {
 
     fn push_repo(&self, path: &str, _read_oid_width: bool) -> Option<PushRepo> {
         if path == format!("{}/mirror.git", outside()) {
-            return Some(PushRepo {
-                branch: Some("topic".into()),
-                default_branch: None,
-                oid_hex_len: Some(40),
-            });
+            return Some(PushRepo::new(Some("topic".into()), None, Some(40)));
         }
         self.repo_of(path).map(Into::into)
+    }
+
+    fn push_repo_from_git_dir(&self, path: &str, read_oid_width: bool) -> Option<PushRepo> {
+        if path == format!("{}/mirror.git", outside()) {
+            return self.push_repo(path, read_oid_width);
+        }
+        let checkout = path.strip_suffix("/.git")?;
+        self.push_repo(checkout, read_oid_width)
     }
 
     /// Fixture paths, plus the standard system directories every host has.

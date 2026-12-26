@@ -164,9 +164,13 @@ fn force_push_to_default() {
     denied_by(&cat(&["git push -", "f origin master"]), "catastrophic:force-push-default");
     denied_by(&cat(&["git push origin +", "main"]), "catastrophic:force-push-default");
     denied_by(
-        &cat(&["git push --force-with-", "lease origin HEAD:main"]),
+        &cat(&[
+            "git push --force-with-",
+            "lease origin HEAD:refs/heads/main",
+        ]),
         "catastrophic:force-push-default",
     );
+    check_push("--force-with-lease origin HEAD:main", WT, &Probe, Decision::Ask);
     // No refspec, on main: ask (the bash guard's force-op ask).
     let v = eval_in(&cat(&["git push --for", "ce"]), REPO);
     assert_eq!(v.decision, Decision::Ask, "{v:?}");
@@ -358,6 +362,77 @@ fn force_push_uses_the_selected_refspec() {
     }
 }
 
+#[test]
+fn force_push_distinguishes_source_and_remote_names() {
+    use Decision::{Allow, Ask, Deny};
+    for (args, decision) in [
+        ("--force origin refs/heads/topic:HEAD HEAD", Ask),
+        ("--force origin refs/heads/topic:HEAD refs/heads/topic:refs/heads/main", Deny),
+        ("--force origin HEAD refs/heads/topic:refs/heads/main", Allow),
+        ("--force origin refs/heads/topic:refs/heads/main HEAD", Allow),
+        ("--force origin HEAD", Ask),
+        ("--force origin @", Ask),
+        ("--force origin refs/heads/topic:HEAD", Allow),
+        ("--force origin tag main", Allow),
+        ("--force origin refs/tags/main", Allow),
+        ("--force origin refs/tags/main:refs/heads/main", Deny),
+        ("--force origin main refs/tags/main", Deny),
+        // A short destination cannot prove that two mappings collide.
+        ("origin HEAD:main +refs/heads/topic:refs/heads/main", Deny),
+    ] {
+        check_push(args, REPO, &OriginHead("main"), decision);
+    }
+    // Git can also match a fully qualified-looking destination as the
+    // shorthand of a branch with that literal name on the remote.
+    check_push("--force origin HEAD:refs/heads/main", WT, &OriginHead("refs/heads/main"), Ask);
+}
+
+#[test]
+fn force_push_submodule_only_skips_superproject_refs() {
+    use Decision::{Allow, Ask, Deny};
+    for (args, decision) in [
+        ("--all --force --recurse-submodules=only", Allow),
+        ("--all --force --recurse-submodules only", Allow),
+        ("--mirror --recurse-submodules=only", Allow),
+        ("--force --recurse-submodules=only origin refs/heads/main", Allow),
+        ("--recurse-submodules=on-demand --recurse-submodules only --mirror", Allow),
+        ("--recurse-submodules=only --no-recurse-submodules --mirror", Ask),
+        ("--recurse-submodules=only --recurse-submodules=on-demand --mirror", Ask),
+        ("--force --push-option=--recurse-submodules=only origin refs/heads/main", Deny),
+    ] {
+        check_push(args, REPO, &Probe, decision);
+    }
+}
+
+// Atomic creation with mode 0700 gives each test ownership of its own root,
+// even if another process has already created a candidate name.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("loom-guard-push-{}-{next}", std::process::id()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private fixture directory: {e}"),
+            }
+        }
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn fixture_git(cwd: &std::path::Path, args: &[&str]) {
     // A caller's Git directory, index, hooks or signing config must not reach the fixture.
     let output = std::process::Command::new("git")
@@ -387,10 +462,10 @@ fn force_push_from_a_bare_mirror() {
     use loom_guard::FsProbe;
     use std::fs;
 
-    let dir = std::env::temp_dir().join(format!("loom-guard-mirror-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    fixture_git(&dir, &["init", "--quiet", "source"]);
-    fixture_git(&dir, &["clone", "--quiet", "--mirror", "source", "mirror.git"]);
+    let fixture = PrivateDir::new();
+    let dir = &fixture.0;
+    fixture_git(dir, &["init", "--quiet", "source"]);
+    fixture_git(dir, &["clone", "--quiet", "--mirror", "source", "mirror.git"]);
 
     // Isolate the command-line flags from the clone's remote configuration.
     fixture_git(&dir.join("mirror.git"), &["config", "--unset", "remote.origin.mirror"]);
@@ -405,14 +480,134 @@ fn force_push_from_a_bare_mirror() {
         check_push("--mirror --no-force", path.to_str().unwrap(), &FsProbe, Decision::Ask);
         check_push("--mirror --no-mirror", path.to_str().unwrap(), &FsProbe, Decision::Allow);
     }
-    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn force_push_uses_git_selected_repository() {
+    use loom_guard::FsProbe;
+    use std::fs;
+    use Decision::{Allow, Ask, Deny};
+
+    let fixture = PrivateDir::new();
+    let root = &fixture.0;
+    fixture_git(root, &["init", "-q", "--bare", "-b", "trunk", "bare.git"]);
+    fixture_git(root, &["init", "-q", "-b", "main", "checkout"]);
+    fs::create_dir_all(root.join("bare.git/refs/remotes/origin")).unwrap();
+    fs::write(
+        root.join("bare.git/refs/remotes/origin/HEAD"),
+        "ref: refs/remotes/origin/trunk\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("invalid")).unwrap();
+    fs::create_dir(root.join("invalid/.git")).unwrap();
+    fixture_git(
+        root,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir=separate",
+            "separate-worktree",
+        ],
+    );
+
+    for (cmd, cwd, expected) in [
+        ("git --git-dir=bare.git push --mirror", root.clone(), Ask),
+        ("git --git-dir bare.git push --mirror", root.clone(), Ask),
+        ("git --git-dir bare.git -C .. push --mirror", root.join("checkout"), Ask),
+        ("git -C .. --git-dir bare.git push --mirror", root.join("checkout"), Ask),
+        ("GIT_DIR=bare.git git push --mirror", root.clone(), Ask),
+        (
+            "git --git-dir=bare.git push --for{}ce origin HEAD:refs/heads/trunk",
+            root.clone(),
+            Deny,
+        ),
+        (
+            "git --git-dir=bare.git push --for{}ce origin HEAD:refs/heads/main",
+            root.clone(),
+            Allow,
+        ),
+        ("git --git-dir=../invalid/.git push --mirror", root.join("checkout"), Allow),
+        (
+            "git --git-dir=../bare.git --git-dir=../invalid/.git push --mirror",
+            root.join("checkout"),
+            Allow,
+        ),
+        ("git push --mirror", root.join("invalid"), Allow),
+        ("git --git-dir=separate-worktree/.git push --mirror", root.clone(), Ask),
+        ("git --git-dir= push --mirror", root.join("bare.git"), Allow),
+        (r#"git --git-dir="$UNKNOWN" push --mirror"#, root.clone(), Ask),
+    ] {
+        let cmd = cmd.replace("{}", "");
+        let v = scoped(&cmd, cwd.to_str().unwrap(), "all", None, &FsProbe);
+        assert_eq!(v.decision, expected, "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn force_push_resolves_local_source_ref_namespace() {
+    use loom_guard::FsProbe;
+    use Decision::{Allow, Ask, Deny};
+
+    let fixture = PrivateDir::new();
+    let dir = &fixture.0;
+    fixture_git(dir, &["init", "-q", "-b", "topic"]);
+    fixture_git(dir, &["commit", "-q", "--allow-empty", "-m", "fixture"]);
+    fixture_git(dir, &["tag", "main"]);
+    for packed in [false, true] {
+        if packed {
+            fixture_git(dir, &["pack-refs", "--all"]);
+        }
+        for (args, decision) in [
+            ("--force origin main", Allow),
+            ("--force origin tag main", Allow),
+            ("--force origin refs/tags/main", Allow),
+            ("--force origin refs/tags/main:refs/heads/main", Deny),
+            ("--force origin refs/tags/main:main", Ask),
+            ("--force origin HEAD", Allow),
+        ] {
+            check_push(args, dir.to_str().unwrap(), &FsProbe, decision);
+        }
+    }
+    fixture_git(dir, &["branch", "main"]);
+    fixture_git(dir, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+    check_push("--force origin alias", dir.to_str().unwrap(), &FsProbe, Deny);
+    check_push("--force origin main", dir.to_str().unwrap(), &FsProbe, Ask);
+    check_push("--force origin tag main", dir.to_str().unwrap(), &FsProbe, Allow);
+    check_push("--force origin refs/heads/main", dir.to_str().unwrap(), &FsProbe, Deny);
+    // A fully qualified-looking source may itself be shorthand for a
+    // different local ref. Git follows the symbolic target, including
+    // for the two-word tag operand.
+    fixture_git(
+        dir,
+        &[
+            "symbolic-ref",
+            "refs/heads/refs/tags/nested",
+            "refs/heads/main",
+        ],
+    );
+    check_push("--force origin refs/tags/nested", dir.to_str().unwrap(), &FsProbe, Deny);
+    check_push("--force origin tag nested", dir.to_str().unwrap(), &FsProbe, Deny);
+
+    // A real branch named HEAD takes precedence over the pseudoref.
+    fixture_git(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    fixture_git(dir, &["update-ref", "refs/heads/HEAD", "refs/heads/topic"]);
+    check_push("--force origin HEAD", dir.to_str().unwrap(), &FsProbe, Allow);
+    check_push(
+        "--force origin HEAD refs/heads/topic:refs/heads/main",
+        dir.to_str().unwrap(),
+        &FsProbe,
+        Deny,
+    );
+    fixture_git(dir, &["tag", "HEAD", "refs/heads/topic"]);
+    check_push("--force origin HEAD", dir.to_str().unwrap(), &FsProbe, Ask);
 }
 
 #[test]
 fn force_push_null_lease_uses_repository_object_format() {
     use loom_guard::FsProbe;
     use std::fs;
-    let dir = std::env::temp_dir().join(format!("loom-guard-lease-{}", std::process::id()));
+    let fixture = PrivateDir::new();
+    let dir = &fixture.0;
     for (format, width, other_width) in [("sha1", 40, 64), ("sha256", 64, 40)] {
         let cwd = dir.join(format);
         fs::create_dir_all(&cwd).unwrap();
@@ -448,7 +643,6 @@ fn force_push_null_lease_uses_repository_object_format() {
             }
         }
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -570,12 +764,14 @@ fn protected_force_push_judges_the_named_destinations() {
         cat(&["git push --for", "ce origin feature/x develop"]),
         cat(&["git push -", "f origin +develop"]),
         cat(&["git push --for", "ce origin HEAD:develop"]),
-        cat(&["git push --for", "ce origin heads/main"]),
-        cat(&["git push --for", "ce origin feature/x:heads/master"]),
     ] {
         let v = eval_scoped(&cmd, WT, protected, develop);
         logged(&cmd, &v, Some("force-op:protected"));
     }
+    // The source shorthand names the default branch; an explicit remote
+    // shorthand could select it but requires an ask until resolved.
+    check_push("--force origin heads/main", WT, &Probe, Decision::Deny);
+    check_push("--force origin feature/x:heads/master", WT, &Probe, Decision::Ask);
     // Negative control: without the variable, `develop` is a working branch.
     for cmd in [
         cat(&["git push --for", "ce origin develop"]),
@@ -601,38 +797,49 @@ fn protected_force_push_judges_the_named_destinations() {
     }
 }
 
-/// loom-guard#127: a destination that names no single branch is `detached`
-/// under `protected`, whatever branch is checked out. One that reaches the
-/// default branch (`:`, a covering pattern) is the catastrophic tier's
-/// (loom-guard#128).
+#[test]
+fn protected_force_push_records_only_forced_destinations() {
+    for (args, rule) in [
+        ("--force-with-lease=refs/heads/topic origin refs/heads/main", None),
+        ("origin refs/heads/main +refs/heads/topic", None),
+        ("--force-with-lease=refs/heads/main: origin refs/heads/main", None),
+        (
+            "--force-with-lease=refs/heads/main origin refs/heads/main refs/heads/topic",
+            Some("force-op:protected"),
+        ),
+        ("origin +refs/heads/main refs/heads/topic", Some("force-op:protected")),
+        ("origin +refs/heads/main ^refs/heads/main", None),
+        ("--all --force-with-lease=refs/heads/main", Some("force-op:protected")),
+        ("--all --force-with-lease=refs/heads/topic", None),
+        ("--force --tags", None),
+        ("--force origin tag main", None),
+        ("--force --recurse-submodules=only origin refs/heads/main", None),
+    ] {
+        let cmd = format!("git push {args}");
+        let v = scoped(&cmd, WT, "protected", None, &OriginHead("trunk"));
+        logged(&cmd, &v, rule);
+    }
+}
+
+/// An unresolved refspec may name the default branch. A pattern known to
+/// miss it continues to record the detached log rule under protected scope.
 #[test]
 fn protected_force_push_marks_an_unresolved_destination_detached() {
     let protected = "protected";
-    for cmd in [
-        cat(&["git push --for", "ce origin $B"]),
-        cat(&["git push --for", "ce origin HEAD:$B"]),
-        cat(&["git push --for", "ce origin feature/$B"]),
-        cat(&["git push --for", "ce origin feature/x $B"]),
-        cat(&[
-            "git push --for",
-            "ce origin refs/heads/feature/*:refs/heads/feature/*",
-        ]),
-    ] {
-        let v = eval_scoped(&cmd, WT, protected, None);
-        logged(&cmd, &v, Some("force-op:detached"));
+    for cwd in [WT, REPO] {
+        for args in [
+            "--force origin $B",
+            "--force origin HEAD:$B",
+            "--force origin feature/$B",
+            "--force origin feature/x $B",
+        ] {
+            let cmd = format!("git push {args}");
+            let v = eval_scoped(&cmd, cwd, protected, None);
+            assert_eq!(v.decision, Decision::Ask, "{cmd:?}: {v:?}");
+            assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"), "{cmd:?}: {v:?}");
+        }
     }
-    // From `main`, an unknown destination and `:` are denied; a pattern that
-    // misses the default branch is not.
-    for cmd in [
-        cat(&["git push --for", "ce origin $B"]),
-        cat(&["git push --for", "ce origin HEAD:$B"]),
-        cat(&["git push --for", "ce origin feature/$B"]),
-        cat(&["git push --for", "ce origin :"]),
-    ] {
-        let v = eval_scoped(&cmd, REPO, protected, None);
-        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
-        assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{cmd:?}: {v:?}");
-    }
+    check_push("--force origin :", REPO, &Probe, Decision::Deny);
     let cmd = cat(&[
         "git push --for",
         "ce origin refs/heads/feature/*:refs/heads/feature/*",

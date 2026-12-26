@@ -37,7 +37,15 @@ its GitHub Release notes, so a tag cannot be released without one.
   still delete a remote-only branch. Exact mappings take precedence over
   wildcards. The first wildcard matching each source determines its
   destination and force setting. A lease expecting the full null object ID
-  can only create a ref, and push help exits before selecting refs.
+  can only create a ref, and push help exits before selecting refs. Duplicate
+  detection uses resolved remote names, distinguishing source-only `HEAD`
+  from an explicit destination named `HEAD`. Tag operands retain their tag
+  namespace. An uncertain mapping that could force the default branch asks.
+  Pushes use the Git directory selected by discovery or `--git-dir` (including
+  bare repositories and linked worktrees), and validate its layout before
+  treating it as a repository. Submodule-only mode omits the superproject's
+  refs. Protected-branch telemetry uses the same destination and force
+  selection as the catastrophic rules.
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one

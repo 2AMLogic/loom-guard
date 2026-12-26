@@ -44,14 +44,20 @@ fn build_fixture(fx: &Path) -> std::io::Result<()> {
     for repo in ["plain", "repo"] {
         let g = fx.join(repo).join(".git");
         std::fs::create_dir_all(g.join("refs/heads"))?;
+        std::fs::create_dir_all(g.join("objects"))?;
         std::fs::write(g.join("HEAD"), "ref: refs/heads/main\n")?;
+        std::fs::write(g.join("refs/heads/main"), format!("{}\n", "1".repeat(40)))?;
     }
     for wt in ["issue-1", "issue-2"] {
         let dir = fx.join("repo/.loom/worktrees").join(wt);
         let gd = fx.join("repo/.git/worktrees").join(wt);
         std::fs::create_dir_all(dir.join("src"))?;
         std::fs::create_dir_all(&gd)?;
+        let heads = fx.join("repo/.git/refs/heads/feature");
+        std::fs::create_dir_all(&heads)?;
+        std::fs::write(heads.join(wt), format!("{}\n", "1".repeat(40)))?;
         std::fs::write(gd.join("HEAD"), format!("ref: refs/heads/feature/{wt}\n"))?;
+        std::fs::write(gd.join("commondir"), "../..\n")?;
         std::fs::write(dir.join(".git"), format!("gitdir: {}\n", gd.display()))?;
     }
     let mirror = fx.join("out/mirror.git");

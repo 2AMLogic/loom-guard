@@ -92,6 +92,7 @@ pub const REQUEST_ENV: &[&str] = &[
     "LOOM_WORKSPACE",
     "CARGO_TARGET_DIR",
     "GIT_INDEX_FILE",
+    "GIT_DIR",
     "LOOM_DEFAULT_BRANCH",
 ];
 

@@ -4880,3 +4880,23 @@ allow	catastrophic	git push origin 'refs/heads/ma*:refs/heads/archive*' '+refs/h
 allow	catastrophic	git push --for{{}}ce-with-lease=main:0000000000000000000000000000000000000000 origin main		worktree			loom-guard#128	a full null object ID requires an absent ref
 allow	catastrophic	git push --mir{{}}ror -h		worktree			loom-guard#128	help exits before ref selection
 ask	catastrophic	git push --mir{{}}ror -o -h		worktree			loom-guard#128	a push-option value spelled like help leaves the mirror active
+ask	catastrophic	git push --for{{}}ce origin refs/heads/topic:HEAD HEAD		main-checkout			loom-guard#128	explicit HEAD destination is a different remote ref from source-only HEAD
+deny	catastrophic	git push origin refs/heads/topic:HEAD '+refs/heads/topic:{{}}refs/heads/main'		main-checkout			loom-guard#128	a branch named HEAD cannot cancel an explicit forced default destination
+allow	catastrophic	git push --for{{}}ce origin HEAD refs/heads/topic:refs/heads/main		main-checkout			loom-guard#128	source-only HEAD and fully qualified main are duplicate existing destinations
+allow	catastrophic	git push --for{{}}ce origin refs/heads/topic:refs/heads/main HEAD		main-checkout			loom-guard#128	resolved duplicate in the opposite argument order
+allow	catastrophic	git push --for{{}}ce origin tag main		main-checkout			loom-guard#128	tag is a two-word operand whose namespace is refs/tags	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin refs/tags/main		main-checkout			loom-guard#128	source-only fully qualified tag does not select the branch	{"guards":{"forceScope":"protected"}}
+deny	catastrophic	git push --for{{}}ce origin refs/tags/main:refs/heads/main		worktree			loom-guard#128	tag source with a fully qualified branch destination still forces the branch
+ask	catastrophic	git push --for{{}}ce origin refs/tags/main:main		worktree			loom-guard#128	unqualified remote destination may select the default branch
+ask	catastrophic	git push --for{{}}ce origin HEAD:main		worktree			loom-guard#128	unqualified explicit destination cannot prove its remote namespace
+ask	catastrophic	git push --for{{}}ce origin $B		worktree			loom-guard#128	an unresolved forced refspec may reach the default branch
+ask	catastrophic	git --git-dir={{OUT}}/mirror.git push --mir{{}}ror		outside			loom-guard#128	explicit Git directory selects a bare repository
+ask	catastrophic	git --git-dir {{OUT}}/mirror.git push --mir{{}}ror		outside			loom-guard#128	separate-value Git directory option selects a bare repository
+allow	catastrophic	git --git-dir={{OUT}}/d push --mir{{}}ror		main-checkout			loom-guard#128	invalid explicit Git directory does not fall back to the checkout	{"guards":{"forceScope":"protected"}}
+ask	catastrophic	git -C {{OUT}} --git-dir mirror.git push --mir{{}}ror		outside			loom-guard#128	relative Git directory is resolved after the cwd option
+allow	catastrophic	git push --all --for{{}}ce --recurse-submodules=only		worktree			loom-guard#128	submodule-only mode omits superproject branches
+allow	catastrophic	git push --all --for{{}}ce --recurse-submodules only		worktree			loom-guard#128	separate-value submodule-only option
+ask	catastrophic	git push --mir{{}}ror --recurse-submodules=only --no-recurse-submodules		worktree			loom-guard#128	the last recursion option restores the superproject push
+allow	catastrophic	git push --for{{}}ce --recurse-submodules=only origin refs/heads/main		main-checkout			loom-guard#128	submodule-only mode also omits an explicit superproject ref	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce-with-lease=refs/heads/topic origin refs/heads/main		main-checkout			loom-guard#128	an unrelated lease does not force the protected destination	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push origin refs/heads/main +refs/heads/topic		main-checkout			loom-guard#128	a forced topic does not force the separate protected branch	{"guards":{"forceScope":"protected"}}
