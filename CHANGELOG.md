@@ -50,6 +50,12 @@ its GitHub Release notes, so a tag cannot be released without one.
   ([#150](https://github.com/2AMLogic/loom-guard/issues/150)). No verdict,
   rule id, `unresolved` class or config key changes.
 
+- `walk::Invocation.runtime_args` is removed. It was set for `xargs` and
+  `find -exec` and never read, so it suggested a difference in treatment
+  that no rule makes
+  ([#135](https://github.com/2AMLogic/loom-guard/issues/135)). No verdict,
+  rule id or config key changes.
+
 ### Fixed
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
