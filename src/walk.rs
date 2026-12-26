@@ -791,10 +791,7 @@ impl Walker<'_> {
                     .insert(name.clone(), vec![Rc::new((**body).clone())]);
                 None
             }
-            Node::Opaque {
-                construct: _,
-                words,
-            } => {
+            Node::Opaque { words } => {
                 for w in words {
                     self.word_subs(w, sc);
                 }

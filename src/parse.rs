@@ -65,10 +65,10 @@ pub enum Node {
     /// A function definition. The body runs when the function is called,
     /// with the caller's cwd, and is judged there.
     Function(String, Box<Node>),
-    /// Syntax the guard does not model (arithmetic, `[[ ]]`). It may hold
-    /// command substitutions, which are returned for judging.
+    /// Syntax the guard does not model (arithmetic, `[[ ]]`, the tested word
+    /// of a `case`). It may hold command substitutions, which are returned
+    /// for judging.
     Opaque {
-        construct: &'static str,
         words: Vec<Word>,
     },
 }
@@ -142,8 +142,9 @@ pub enum Part {
     },
     /// `$( … )` or backticks: raw program text.
     CmdSub(String),
-    /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, …). Unresolvable.
-    Opaque(&'static str),
+    /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, `<(…)`, …).
+    /// Unresolvable.
+    Opaque,
 }
 
 #[derive(Debug, Clone)]
@@ -454,13 +455,9 @@ fn command(c: &Command, src: &str, blanked: &[NamedFd]) -> Node {
 fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
     match cc {
         CC::Arithmetic(a) => Node::Opaque {
-            construct: "arithmetic",
             words: vec![mk_word(&a.expr.value)],
         },
-        CC::ExtendedTest(_) => Node::Opaque {
-            construct: "extended-test",
-            words: vec![],
-        },
+        CC::ExtendedTest(_) => Node::Opaque { words: vec![] },
         CC::ArithmeticForClause(f) => Node::Cond {
             arms: vec![(list(&f.body.list, src, blanked), true, Fall::No)],
             may_skip: true,
@@ -473,8 +470,8 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
             body: Box::new(list(&f.body.list, src, blanked)),
         },
         CC::CaseClause(c) => {
+            // The tested word comes first, for its substitutions.
             let mut v = vec![Node::Opaque {
-                construct: "case-value",
                 words: vec![mk_word(&c.value.value)],
             }];
             let exits_after_match = c
@@ -636,7 +633,7 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
             // Keep its place in argv: `cp <(cmd) dest` has two operands.
             out.words.push(Word {
                 raw: "<(…)".to_owned(),
-                parts: Some(vec![Part::Opaque("process-substitution")]),
+                parts: Some(vec![Part::Opaque]),
             });
         }
     }
@@ -874,12 +871,13 @@ fn pieces_into(pieces: &[word::WordPieceWithSource], quoted: bool, out: &mut Vec
             WordPiece::TildeExpansion(t) => out.push(match t {
                 TildeExpr::Home => Part::Tilde(None),
                 TildeExpr::UserHome(u) => Part::Tilde(Some(u.clone())),
-                _ => Part::Opaque("tilde-dirstack"),
+                // `~+`, `~-` and `~N` name the directory stack.
+                _ => Part::Opaque,
             }),
             WordPiece::CommandSubstitution(s) | WordPiece::BackquotedCommandSubstitution(s) => {
                 out.push(Part::CmdSub(s.clone()))
             }
-            WordPiece::ArithmeticExpression(_) => out.push(Part::Opaque("arithmetic")),
+            WordPiece::ArithmeticExpression(_) => out.push(Part::Opaque),
             WordPiece::ParameterExpansion(pe) => out.push(param(pe, quoted)),
         }
     }
@@ -907,7 +905,7 @@ fn param(pe: &PE, quoted: bool) -> Part {
         PE::Parameter {
             parameter,
             indirect: false,
-        } => named(parameter).map_or(Part::Opaque("special-parameter"), |n| Part::Var(n, quoted)),
+        } => named(parameter).map_or(Part::Opaque, |n| Part::Var(n, quoted)),
         PE::UseDefaultValues {
             parameter,
             indirect: false,
@@ -924,7 +922,7 @@ fn param(pe: &PE, quoted: bool) -> Part {
                 name,
                 default: default_value.clone(),
             },
-            None => Part::Opaque("special-parameter"),
+            None => Part::Opaque,
         },
         PE::UseAlternativeValue {
             alternative_value: Some(v),
@@ -939,10 +937,11 @@ fn param(pe: &PE, quoted: bool) -> Part {
             if v.contains("$(") || v.contains('`') {
                 Part::CmdSub(format!("echo {v}"))
             } else {
-                Part::Opaque("parameter-expansion")
+                Part::Opaque
             }
         }
-        _ => Part::Opaque("parameter-expansion"),
+        // The other forms (`${#x}`, `${x%pat}`, `${!x}`, …).
+        _ => Part::Opaque,
     }
 }
 
@@ -1354,7 +1353,7 @@ mod named_fd_tests {
             } => {
                 format!("{}; cond({})", render(condition), render(body))
             }
-            Node::Opaque { construct, .. } => construct.to_string(),
+            Node::Opaque { .. } => "opaque".to_string(),
             other => format!("{other:?}").chars().take(30).collect::<String>(),
         }
     }
@@ -1402,7 +1401,7 @@ mod named_fd_tests {
             ),
             (
                 "case $x in x) : ;; y) : ;; esac {fd}<>out",
-                "{ case-value; cond(:; :); } {fd}NoneReadWriteout",
+                "{ opaque; cond(:; :); } {fd}NoneReadWriteout",
             ),
             ("( :; ){f}>out", "({ :; } {f}NoneWriteout)"),
             ("( :; ) {f}>out", "({ :; } {f}NoneWriteout)"),
@@ -1419,7 +1418,7 @@ mod named_fd_tests {
                 "{ :; } {a}>/dev/null {b}</dev/null; echo hi",
                 "{ :; } {a}NoneWrite/dev/null {b}NoneRead/dev/null; echo hi",
             ),
-            ("(( 1 )) {f}>out", "{ arithmetic; } {f}NoneWriteout"),
+            ("(( 1 )) {f}>out", "{ opaque; } {f}NoneWriteout"),
         ] {
             assert_eq!(shape(src), want, "{src:?}");
         }

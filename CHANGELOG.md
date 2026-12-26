@@ -42,6 +42,14 @@ its GitHub Release notes, so a tag cannot be released without one.
   ([#136](https://github.com/2AMLogic/loom-guard/issues/136)). No verdict,
   rule id or config key changes.
 
+- `parse::Part::Opaque` is a unit variant, and `parse::Node::Opaque` keeps
+  only its `words`. The construct labels they carried (`"arithmetic"`,
+  `"case-value"`, `"special-parameter"`, …) were never read: the walker
+  judges an `Opaque` node's words without looking at a label, and the
+  construct classes in `Verdict.unresolved` come from the walker alone
+  ([#150](https://github.com/2AMLogic/loom-guard/issues/150)). No verdict,
+  rule id, `unresolved` class or config key changes.
+
 ### Fixed
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
