@@ -1203,19 +1203,6 @@ impl Walker<'_> {
                     }
                 }
                 Redirect::FdDup {
-                    to: 0,
-                    from: Some(0),
-                    close_from: false,
-                } if var.is_none() => {
-                    // `0<&0` leaves fd 0 as it was: the command still reads it,
-                    // but nothing arranges to restore it afterwards, so it is
-                    // not recorded as a binding of its own.
-                    if !r.fds.contains_key(&0) {
-                        r.inherited = Some(r.held(0, sc, stdin));
-                    }
-                    continue;
-                }
-                Redirect::FdDup {
                     to,
                     from,
                     close_from,
@@ -1276,10 +1263,12 @@ impl Walker<'_> {
             if let Some((from, close_from)) = dup {
                 if let Some(from) = from {
                     if var.is_none() && to == 0 && from == 0 {
-                        // `0<&0-`, or a copy whose source expands to 0: Bash
-                        // makes no change to fd 0 (the move closes nothing),
-                        // so it is not a binding to restore. Keep any binding
-                        // an earlier redirect in the list set.
+                        // `0<&0`, `0<&0-`, or a copy whose source expands to
+                        // 0: Bash makes no change to fd 0 (the move closes
+                        // nothing). The command still reads it, but nothing
+                        // arranges to restore it afterwards, so it is not a
+                        // binding of its own. Keep any binding an earlier
+                        // redirect in the list set.
                         if !r.fds.contains_key(&0) {
                             r.inherited = Some(r.held(0, sc, stdin));
                         }
@@ -3946,6 +3935,32 @@ mod tests {
                 assert_eq!(cat.stdin, Some(Stdin::Text(expected.into())), "{src}");
             }
         }
+    }
+
+    #[test]
+    fn a_literal_fd_0_self_copy_leaves_the_command_reading_what_fd_0_already_held() {
+        let stdin_of = |src: &str| {
+            run(src, "/s")
+                .invocations
+                .into_iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap()
+                .stdin
+        };
+        for redirect in ["0<&0", "<&0", "0<&0-", "<&0-"] {
+            assert_eq!(stdin_of(&format!("bash {redirect}")), Some(Stdin::Unknown), "{redirect}");
+        }
+        assert_eq!(run("bash 0<&0", "/s").unresolved, ["shell-stdin"]);
+        for src in [
+            "bash 0<&0 <<<'text'",
+            "bash <<<'text' 0<&0",
+            "exec <<<'text'; bash 0<&0",
+        ] {
+            assert_eq!(stdin_of(src), Some(Stdin::Text("text".into())), "{src}");
+        }
+        assert_eq!(stdin_of("bash {f}<&0"), None);
+        assert_eq!(stdin_of("bash {f}<&0 0<&$f"), Some(Stdin::Unknown));
+        assert_eq!(stdin_of("bash"), None);
     }
 
     #[test]
