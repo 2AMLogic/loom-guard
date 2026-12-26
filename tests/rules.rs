@@ -3549,6 +3549,40 @@ fn disk_wide_find_resolves_parents_through_directory_links() {
         (&work, "sudo -D child/.. find . -print", Decision::Deny),
         (&work, "cd -P child/.. && find . -print", Decision::Deny),
         (&work, "cd child/.. && find . -print", Decision::Allow),
+        // `$PWD` keeps bash's spelling of a linked home.
+        (&home, r#"cd "$HOME" && find -P "$PWD" -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && find -P $PWD -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && d=$PWD && find -P "$d" -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && D="$PWD" sh -c 'find -P "$D"'"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && env D="$PWD" sh -c 'find -P "$D"'"#, Decision::Allow),
+        (&home, r#"cd -P "$HOME" && find -P "$PWD" -print"#, Decision::Deny),
+        (&home, r#"cd "$HOME" && find -P "$PWD/" -print"#, Decision::Deny),
+        (&home, r#"cd "$HOME" && d=$PWD && find -P "$d/" -print"#, Decision::Deny),
+        (
+            &home,
+            r#"cd "$HOME" && d=$PWD && d=$HOME/child/.. && find "$d/" -print"#,
+            Decision::Deny,
+        ),
+        // A child shell expands its program in the environment it was given.
+        (
+            &home,
+            r#"export TREE="$HOME"; env -C child TREE=. sh -c 'find "$TREE" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &home,
+            r#"export TREE="$HOME"; env -C child sh -c 'find "$TREE/" -print'"#,
+            Decision::Deny,
+        ),
+        (&home, r#"env HOME="$HOME/child" sh -c 'find "$HOME" -print'"#, Decision::Allow),
+        (&home, r#"HOME="$HOME/child" bash -c 'find ~ -print'"#, Decision::Allow),
+        (&home, r#"sudo HOME="$HOME/child" sh -c 'find "$HOME" -print'"#, Decision::Allow),
+        (&home, r#"env TREE="$HOME/" sh -c 'find "$TREE" -print'"#, Decision::Deny),
+        (
+            &home,
+            r#"TREE=child; env TREE="$HOME/" true; sh -c 'find "$TREE" -print'"#,
+            Decision::Allow,
+        ),
     ] {
         let req = Request {
             command: command.into(),

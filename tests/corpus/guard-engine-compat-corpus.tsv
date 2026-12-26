@@ -4946,3 +4946,7 @@ allow	core	sudo --chdir={{REPO}}/link-to-wt/../../../../.. find . -print					loo
 allow	core	cd -P {{REPO}}/link-to-wt/../../../../.. && find . -print					loom-guard#146	Bash physical cd reaches the fixture tmp directory
 deny	core	cd {{REPO}}/link-to-wt/../../../../.. && find . -print					loom-guard#146	Bash logical cd collapses the same components to root
 deny	core	env -C {{OUT}}/link-to-home sh -c 'find . -print'					loom-guard#146	a child shell inherits the launcher's physical directory
+allow	core	cd {{OUT}}/link-to-home && find -P "$PWD" -print					loom-guard#146	$PWD keeps the link spelling, which -P does not follow	
+deny	core	cd {{OUT}}/link-to-home && find -P "$PWD/" -print					loom-guard#146	a trailing slash enters the linked home	
+allow	core	env HOME={{OUT}} sh -c 'find "$HOME" -print'					loom-guard#146	a child shell reads the HOME env gave it	
+deny	core	env TREE=/ sh -c 'find "$TREE" -print'					loom-guard#146	a child shell reads the start path env gave it	

@@ -205,6 +205,9 @@ pub struct Invocation {
     /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
     /// a directory the walk only suspects, so it may log but never enforce.
     pub speculative: bool,
+    /// `(name, value, spelled)` for assignments whose value bash spells
+    /// differently (`Scope::logical_vars`), handed on to a child shell.
+    logical_assigns: Vec<(String, String, String)>,
 }
 
 impl Invocation {
@@ -220,6 +223,7 @@ impl Invocation {
             runtime_args: false,
             xargs_input: None,
             speculative: false,
+            logical_assigns: vec![],
         }
     }
 
@@ -293,6 +297,9 @@ struct Scope {
     spelled: Option<(String, String)>,
     /// Variables with known values. Absent means unset or unknown.
     vars: HashMap<String, String>,
+    /// Variables assigned from a symlinked `$PWD`: `(physical, spelled)`,
+    /// like `spelled`. Counts only while the variable still holds `physical`.
+    logical_vars: HashMap<String, (String, String)>,
     readonly: HashSet<String>,
     dirstack: Vec<Option<String>>,
     /// Each function's possible bodies (more than one after a definition in
@@ -330,6 +337,15 @@ impl Scope {
         match (&self.maybe_cwd, &self.cwd) {
             (Some((entry, _)), Some(c)) if entry == c => None,
             _ => self.pwd(),
+        }
+    }
+
+    /// A variable as bash spells it.
+    fn spelled_var(&self, name: &str) -> Option<&str> {
+        let v = self.vars.get(name)?;
+        match self.logical_vars.get(name) {
+            Some((physical, spelled)) if physical == v => Some(spelled),
+            _ => Some(v),
         }
     }
 
@@ -488,6 +504,7 @@ pub fn walk(
         failed_cd: None,
         missing_cd: false,
         last_missing: None,
+        spell_pwd: false,
     };
     w.node(root, &mut scope, None);
     w.out
@@ -514,6 +531,9 @@ struct Walker<'a> {
     missing_cd: bool,
     /// The target of the most recent such `cd`.
     last_missing: Option<String>,
+    /// Expanding `$PWD` as bash spells it, symlinks kept, rather than as the
+    /// physical cwd the other rules compare paths by.
+    spell_pwd: bool,
 }
 
 /// Shells whose `-c` string or stdin is shell code the guard can read.
@@ -971,7 +991,7 @@ impl Walker<'_> {
     /// unresolved.
     fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
         if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
-            if let Some(v) = sc.vars.get(n) {
+            if let Some(v) = self.var(sc, n) {
                 return v.split_whitespace().map(Arg::lit).collect();
             }
         }
@@ -979,6 +999,14 @@ impl Walker<'_> {
             return words.iter().flat_map(|w| self.expand(w, sc)).collect();
         }
         vec![self.resolve(w, sc)]
+    }
+
+    fn var<'s>(&self, sc: &'s Scope, name: &str) -> Option<&'s str> {
+        if self.spell_pwd {
+            sc.spelled_var(name)
+        } else {
+            sc.vars.get(name).map(String::as_str)
+        }
     }
 
     fn resolve(&mut self, w: &Word, sc: &Scope) -> Arg {
@@ -1000,9 +1028,10 @@ impl Walker<'_> {
                     Some(t)
                 }
                 Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
+                Part::Var(n, _) if n == "PWD" && self.spell_pwd => sc.cd_base(),
                 Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
                 Part::Var(n, quoted) => {
-                    let v = sc.vars.get(n).map(String::as_str);
+                    let v = self.var(sc, n);
                     if !quoted && v.is_some_and(|v| v.contains(char::is_whitespace)) {
                         self.out.note("word-splitting");
                         None
@@ -1324,6 +1353,25 @@ impl Walker<'_> {
         for w in &s.words {
             argv.extend(self.expand(w, sc));
         }
+        // The same words as bash spells them, when that can differ.
+        let mut spelled_argv = Vec::new();
+        let mut logical_assigns = Vec::new();
+        if sc.spelled.is_some() || !sc.logical_vars.is_empty() {
+            self.spell_pwd = true;
+            for w in &s.words {
+                spelled_argv.extend(self.expand(w, sc));
+            }
+            for (a, (name, v)) in s.assigns.iter().zip(&assigns) {
+                let spelled = a.value.as_ref().filter(|_| !a.append);
+                let spelled = spelled.and_then(|w| self.resolve(w, sc).text);
+                if let (Some(v), Some(spelled)) = (&v.text, spelled) {
+                    if *v != spelled {
+                        logical_assigns.push((name.clone(), v.clone(), spelled));
+                    }
+                }
+            }
+            self.spell_pwd = false;
+        }
 
         // Bash expands the command words before applying redirects in order.
         // Without a command, fd assignments live only for the redirects.
@@ -1339,6 +1387,9 @@ impl Walker<'_> {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
                 sc.set(&n, v.text);
+            }
+            for (n, physical, spelled) in logical_assigns {
+                sc.logical_vars.insert(n, (physical, spelled));
             }
             // A redirection on its own opens and closes its fd: bash stores
             // nothing in a `{var}` it names.
@@ -1365,8 +1416,27 @@ impl Walker<'_> {
         inv.writes = r.writes;
         inv.stdin = stdin;
         inv.piped_from = from;
+        // `env NAME="$PWD" …` assigns through its arguments.
+        for (a, spelled) in inv.argv.iter().zip(&spelled_argv) {
+            if let (Some(a), Some(spelled)) = (a.as_str(), spelled.as_str()) {
+                if a != spelled && is_assignment(a) {
+                    let (n, v) = split_assign(&Arg::lit(a));
+                    let (_, spelled) = split_assign(&Arg::lit(spelled));
+                    if let (Some(v), Some(spelled)) = (v.text, spelled.text) {
+                        logical_assigns.push((n, v, spelled));
+                    }
+                }
+            }
+        }
+        inv.logical_assigns = logical_assigns;
+        let words = inv.argv.len();
         let mut extra = Vec::new();
         self.peel(&mut inv, &mut extra);
+        // Only `find` tells a directory link from its target (`-P`), so it
+        // alone reads its operands as spelled.
+        if inv.name() == Some("find") && !inv.runtime_args && spelled_argv.len() == words {
+            inv.argv = spelled_argv.split_off(words - inv.argv.len());
+        }
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
@@ -1898,14 +1968,27 @@ impl Walker<'_> {
     /// `bash -c '…'`, `sh <<EOF`, `echo … | bash`, `bash x.sh` (written
     /// earlier in this command).
     fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
-        // A launcher can change the child's directory before the shell starts.
-        let mut relocated;
-        let sc = if inv.cwd != sc.cwd {
-            relocated = sc.clone();
-            relocated.cwd.clone_from(&inv.cwd);
-            relocated.spelled = None;
-            relocated.maybe_cwd = None;
-            &mut relocated
+        // A launcher can change the child's directory and environment before
+        // the shell starts; neither reaches the caller.
+        let mut own;
+        let sc = if inv.cwd != sc.cwd || !inv.assigns.is_empty() {
+            own = sc.clone();
+            if inv.cwd != sc.cwd {
+                own.cwd.clone_from(&inv.cwd);
+                own.spelled = None;
+                own.maybe_cwd = None;
+            }
+            for (name, value) in &inv.assigns {
+                // A child does not inherit `readonly`.
+                own.readonly.remove(name);
+                own.logical_vars.remove(name);
+                own.set(name, value.text.clone());
+            }
+            for (name, value, spelled) in &inv.logical_assigns {
+                let pair = (value.clone(), spelled.clone());
+                own.logical_vars.insert(name.clone(), pair);
+            }
+            &mut own
         } else {
             sc
         };
