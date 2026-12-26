@@ -3514,12 +3514,41 @@ fn disk_wide_find_resolves_parents_through_directory_links() {
         })),
     );
     for (cwd, command, expected) in [
+        (&home, r#"find -P "$HOME" -print"#, Decision::Allow),
+        (&home, r#"find "$HOME" -print"#, Decision::Allow),
+        (&home, r#"find -L -P "$HOME" -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && find . -print"#, Decision::Deny),
+        (&home, r#"find -H "$HOME" -print"#, Decision::Deny),
+        (&home, r#"find -P -L "$HOME" -print"#, Decision::Deny),
+        (&home, r#"find -P "$HOME/" -print"#, Decision::Deny),
+        (&home, r#"find -P "$HOME/." -print"#, Decision::Deny),
+        (&home, r#"find "$HOME" -print -follow"#, Decision::Deny),
+        (&home, r#"find "$HOME" -name -follow -print"#, Decision::Allow),
+        (&real_home, "find -print", Decision::Deny),
         (&home, "find project/.. -print", Decision::Allow),
         (&home, r#"find "$HOME/project/.." -print"#, Decision::Allow),
         (&home, "find missing/.. -print", Decision::Allow),
         (&home, "find file/.. -print", Decision::Allow),
         (&home, "find child/.. -print", Decision::Deny),
         (&work, "find child/.. -print", Decision::Deny),
+        (&home, "env -C project/.. find . -print", Decision::Allow),
+        (&home, "env --chdir=project/.. find . -print", Decision::Allow),
+        (&home, "env -Cproject/.. find . -print", Decision::Allow),
+        (&home, "env -iC project/.. find . -print", Decision::Allow),
+        (&home, "env -C project/.. sh -c 'find . -print'", Decision::Allow),
+        (&home, "env -C project/.. -C . find . -print", Decision::Deny),
+        (&home, "sudo -D project/.. find . -print", Decision::Allow),
+        (&home, "sudo --chdir=project/.. find . -print", Decision::Allow),
+        (&home, "sudo --chdir project/.. find . -print", Decision::Allow),
+        (&home, "cd -P project/.. && find . -print", Decision::Allow),
+        (&home, "cd -P project && cd .. && find . -print", Decision::Allow),
+        (&home, "cd -LP project/.. && find . -print", Decision::Allow),
+        (&home, "cd -PL project/.. && find . -print", Decision::Deny),
+        (&home, "cd project/.. && find . -print", Decision::Deny),
+        (&work, "env -C child/.. find . -print", Decision::Deny),
+        (&work, "sudo -D child/.. find . -print", Decision::Deny),
+        (&work, "cd -P child/.. && find . -print", Decision::Deny),
+        (&work, "cd child/.. && find . -print", Decision::Allow),
     ] {
         let req = Request {
             command: command.into(),
@@ -3527,6 +3556,17 @@ fn disk_wide_find_resolves_parents_through_directory_links() {
             home: Some(home.to_str().unwrap().into()),
             env: BTreeMap::new(),
         };
+        let verdict = evaluate_with(&req, &Config::default(), &loom_guard::FsProbe);
+        assert_eq!(verdict.decision, Decision::Allow, "{cwd:?} {command}: {verdict:?}");
+        assert_eq!(
+            (verdict.rule, verdict.would),
+            if expected == Decision::Deny {
+                (Some(DISK_WIDE_FIND), Some(Decision::Deny))
+            } else {
+                (None, None)
+            },
+            "{cwd:?} {command}: {verdict:?}"
+        );
         let verdict = evaluate_with(&req, &cfg, &loom_guard::FsProbe);
         assert_eq!(verdict.decision, expected, "{cwd:?} {command}: {verdict:?}");
     }

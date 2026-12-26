@@ -2,12 +2,23 @@
 
 use crate::walk::Arg;
 
-/// Skip global options and split start paths from the expression. A comma is
+pub(crate) struct FindArgs<'a> {
+    pub starts: &'a [Arg],
+    pub expression: &'a [Arg],
+    pub follow_start_links: bool,
+}
+
+/// Read global options and split start paths from the expression. A comma is
 /// a path until the expression begins. `-D help` exits before any walk.
-pub(crate) fn split_args(mut args: &[Arg]) -> Option<(&[Arg], &[Arg])> {
+pub(crate) fn split_args(mut args: &[Arg]) -> Option<FindArgs<'_>> {
+    let mut follow_start_links = false;
     while let Some(option) = args.first().and_then(Arg::as_str) {
         match option {
-            "-H" | "-L" | "-P" => args = &args[1..],
+            "-H" | "-L" | "-P" => {
+                // The last flag wins. For a start path, -H and -L agree.
+                follow_start_links = option != "-P";
+                args = &args[1..];
+            }
             "-D" => {
                 if args.get(1)?.is("help") {
                     return None;
@@ -25,7 +36,12 @@ pub(crate) fn split_args(mut args: &[Arg]) -> Option<(&[Arg], &[Arg])> {
     let at = args
         .iter()
         .position(|a| a.is_option() || a.is("(") || a.is("!"));
-    Some(args.split_at(at.unwrap_or(args.len())))
+    let (starts, expression) = args.split_at(at.unwrap_or(args.len()));
+    Some(FindArgs {
+        starts,
+        expression,
+        follow_start_links,
+    })
 }
 
 /// Each expression word with its operands. A child command's operands are

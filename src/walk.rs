@@ -460,7 +460,8 @@ fn known_status(node: &Node, sc: &Scope) -> Option<bool> {
 /// `enterable` whether it is a directory the process can enter (a `cd` to
 /// any other path that exists fails too). `physical` resolves the symlinks
 /// in a directory a `cd` enters, for resolving relative paths as the kernel
-/// does. The `cd` builtin itself is logical: `cd ..` pops the spelled path.
+/// does. By default the `cd` builtin pops the spelled path for `cd ..`;
+/// `cd -P` follows links before resolving the parent.
 pub fn walk(
     root: &Node,
     cwd: Option<&str>,
@@ -1650,6 +1651,7 @@ impl Walker<'_> {
         let mut ops: Vec<&Arg> = Vec::new();
         let mut no_cd = false;
         let mut dashdash = false;
+        let mut physical_cd = false;
         for a in args {
             match a.as_str() {
                 Some("--") if !dashdash => dashdash = true,
@@ -1658,7 +1660,18 @@ impl Walker<'_> {
                     if !dashdash
                         && t.starts_with('-')
                         && t.len() > 1
-                        && !t[1..].starts_with(|c: char| c.is_ascii_digit()) => {}
+                        && !t[1..].starts_with(|c: char| c.is_ascii_digit()) =>
+                {
+                    if name == "cd" {
+                        for flag in t[1..].chars() {
+                            match flag {
+                                'P' => physical_cd = true,
+                                'L' => physical_cd = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 _ => ops.push(a),
             }
         }
@@ -1710,18 +1723,22 @@ impl Walker<'_> {
                 self.out.note("dirstack");
                 return;
             }
-            Some(a) => {
-                let p = match a.as_str() {
-                    Some(t) if !t.starts_with('/') => sc.cd_base().map(|c| repo::join(c, t)),
-                    _ => self.abs(a, sc),
-                };
-                if p.is_none() {
-                    self.out.note("cd-target");
-                    sc.cwd = None;
-                    return;
-                }
-                p
-            }
+            Some(a) if physical_cd => a.as_str().map(str::to_owned),
+            Some(a) => match a.as_str() {
+                Some(t) if !t.starts_with('/') => sc.cd_base().map(|c| repo::join(c, t)),
+                _ => self.abs(a, sc),
+            },
+        };
+        let target = if physical_cd {
+            target
+                .and_then(|t| repo::absolute_operand(sc.cwd.as_deref(), &t))
+                .map(|t| {
+                    // Keep the operand if an intermediate directory is missing.
+                    // The usual failed-cd handling can then track the chain.
+                    repo::resolve_parents(&t, |p| self.can_enter(p), self.physical).unwrap_or(t)
+                })
+        } else {
+            target
         };
         let Some(target) = target else {
             self.out.note("cd-target");
@@ -1764,6 +1781,9 @@ impl Walker<'_> {
             sc.vars.remove("OLDPWD");
         }
         self.enter(sc, target);
+        if physical_cd {
+            sc.spelled = None;
+        }
     }
 
     /// Return to a remembered `$PWD` (`popd`, a bare `pushd` swap); `None` is
@@ -1878,6 +1898,17 @@ impl Walker<'_> {
     /// `bash -c '…'`, `sh <<EOF`, `echo … | bash`, `bash x.sh` (written
     /// earlier in this command).
     fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
+        // A launcher can change the child's directory before the shell starts.
+        let mut relocated;
+        let sc = if inv.cwd != sc.cwd {
+            relocated = sc.clone();
+            relocated.cwd.clone_from(&inv.cwd);
+            relocated.spelled = None;
+            relocated.maybe_cwd = None;
+            &mut relocated
+        } else {
+            sc
+        };
         let args = inv.args();
         let mut i = 0;
         let mut c_flag = false;
@@ -2076,6 +2107,18 @@ impl Walker<'_> {
         }
     }
 
+    /// Launchers use chdir(2), so relative parents follow directory symlinks.
+    fn launcher_chdir(&mut self, inv: &mut Invocation, operand: Option<&str>) {
+        inv.cwd = operand
+            .and_then(|t| repo::absolute_operand(inv.cwd.as_deref(), t))
+            .and_then(|t| repo::resolve_parents(&t, |p| self.can_enter(p), self.physical))
+            .filter(|p| self.can_enter(p))
+            .map(|p| (self.physical)(&p));
+        if inv.cwd.is_none() {
+            self.out.note("launcher-cwd");
+        }
+    }
+
     fn peel_sudo(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
         let with_arg = [
             "-u",
@@ -2102,28 +2145,26 @@ impl Walker<'_> {
             "--chroot",
         ];
         let mut shell_mode = false;
+        let mut chdir = None;
         let mut i = 0;
         while i < args.len() {
             let Some(t) = args[i].as_str() else {
                 if args[i].is_option() {
                     self.out.note("launcher-option");
                 }
-                return Some(i);
+                break;
             };
             if t == "--" {
                 i += 1;
                 break;
             }
             if t == "-D" || t == "--chdir" {
-                inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
-                if inv.cwd.is_none() {
-                    self.out.note("launcher-cwd");
-                }
+                chdir = Some(args.get(i + 1).and_then(Arg::as_str));
                 i += 2;
                 continue;
             }
             if let Some(d) = t.strip_prefix("--chdir=") {
-                inv.cwd = inv.path(&Arg::lit(d));
+                chdir = Some(Some(d));
                 i += 1;
                 continue;
             }
@@ -2152,7 +2193,10 @@ impl Walker<'_> {
                 i += 1;
                 continue;
             }
-            return Some(i);
+            break;
+        }
+        if let Some(operand) = chdir {
+            self.launcher_chdir(inv, operand);
         }
         if i >= args.len() && shell_mode {
             // `sudo -s` / `sudo -i` alone: a root shell reading stdin.
@@ -2163,24 +2207,25 @@ impl Walker<'_> {
     }
 
     fn peel_env(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+        let mut chdir = None;
         let mut i = 0;
-        while i < args.len() {
+        let command = loop {
+            if i >= args.len() {
+                break i;
+            }
             let Some(t) = args[i].as_str() else {
                 if args[i].is_option() {
                     self.out.note("launcher-option");
                     return None;
                 }
-                return Some(i);
+                break i;
             };
             match t {
-                "--" => return Some(i + 1),
+                "--" => break i + 1,
                 "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
                 "-u" | "--unset" => i += 2,
                 "-C" | "--chdir" => {
-                    inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
-                    if inv.cwd.is_none() {
-                        self.out.note("launcher-cwd");
-                    }
+                    chdir = Some(args.get(i + 1).and_then(Arg::as_str));
                     i += 2;
                 }
                 "-S" | "--split-string" => {
@@ -2188,12 +2233,12 @@ impl Walker<'_> {
                     return None;
                 }
                 _ if t.starts_with("--chdir=") => {
-                    inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
+                    chdir = Some(Some(&t["--chdir=".len()..]));
                     i += 1;
                 }
                 _ if t.starts_with("--unset=") => i += 1,
                 _ if t.starts_with("-C") && t.len() > 2 => {
-                    inv.cwd = inv.path(&Arg::lit(&t[2..]));
+                    chdir = Some(Some(&t[2..]));
                     i += 1;
                 }
                 _ if t.starts_with('-') && t.len() > 1 => {
@@ -2207,7 +2252,7 @@ impl Walker<'_> {
                             .chars()
                             .all(|c| matches!(c, 'i' | '0' | 'v'))
                     {
-                        inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                        chdir = Some(args.get(i + 1).and_then(Arg::as_str));
                         i += 2;
                         continue;
                     }
@@ -2217,10 +2262,14 @@ impl Walker<'_> {
                     inv.assigns.push(split_assign(&args[i]));
                     i += 1;
                 }
-                _ => return Some(i),
+                _ => break i,
             }
+        };
+        // GNU env changes directory once, using the last -C operand.
+        if let Some(operand) = chdir {
+            self.launcher_chdir(inv, operand);
         }
-        Some(i)
+        Some(command)
     }
 
     fn peel_xargs(&mut self, args: &[Arg], replace: &mut Option<String>) -> Option<usize> {
@@ -2284,10 +2333,10 @@ impl Walker<'_> {
 
     /// `find … -exec cmd {} ;` and friends: each command is an invocation.
     fn find_exec(&mut self, inv: &Invocation, args: &[Arg], extra: &mut Vec<Invocation>) {
-        let Some((_, expr)) = crate::find::split_args(args) else {
+        let Some(find) = crate::find::split_args(args) else {
             return;
         };
-        for (action, words) in crate::find::terms(expr) {
+        for (action, words) in crate::find::terms(find.expression) {
             if !matches!(action, Some("-exec" | "-execdir" | "-ok" | "-okdir")) || words.is_empty()
             {
                 continue;

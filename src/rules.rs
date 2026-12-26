@@ -1898,72 +1898,58 @@ fn disk_wide_find(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     if inv.via.contains(&"ssh") {
         return;
     }
-    let Some((starts, expr)) = crate::find::split_args(inv.args()) else {
+    let Some(crate::find::FindArgs {
+        starts,
+        expression,
+        mut follow_start_links,
+    }) = crate::find::split_args(inv.args())
+    else {
         return;
     };
-    if crate::find::terms(expr).any(|(term, operands)| match term {
-        Some("-help" | "--help" | "-version" | "--version" | "-prune" | "-files0-from") => true,
-        // An unresolved depth counts as bounded.
-        Some("-maxdepth") => operands.first().is_none_or(|n| !deeper_than_bound(n)),
-        _ => false,
-    }) {
-        return;
+    for (term, operands) in crate::find::terms(expression) {
+        match term {
+            Some("-help" | "--help" | "-version" | "--version" | "-prune" | "-files0-from") => {
+                return;
+            }
+            // An unresolved depth counts as bounded.
+            Some("-maxdepth") if operands.first().is_none_or(|n| !deeper_than_bound(n)) => return,
+            Some("-follow") => follow_start_links = true,
+            _ => {}
+        }
     }
+    let base = inv.cwd.as_deref().filter(|_| !inv.via.contains(&"execdir"));
+    let wide_start = |start| whole_tree(base, start, follow_start_links, ctx);
     let wide = if starts.is_empty() {
-        whole_tree(inv, ".", ctx)
+        wide_start(".")
     } else {
-        starts
-            .iter()
-            .filter_map(Arg::as_str)
-            .any(|s| whole_tree(inv, s, ctx))
+        starts.iter().filter_map(Arg::as_str).any(wide_start)
     };
     if wide {
         h.add("loom:disk-wide-find");
     }
 }
 
-/// Is this start path the root or home? A relative path in an `-execdir`
-/// child has an unknown base. Before crossing a parent component, resolve
-/// the directory being left so that a symlink leads to its target's parent.
-fn whole_tree(inv: &Invocation, start: &str, ctx: &Ctx) -> bool {
-    use std::path::Path;
-
-    if start.is_empty() {
-        return false;
-    }
-    let root = Path::new("/");
-    let base = if start.starts_with('/') {
-        "/"
-    } else if let Some(cwd) = inv.cwd.as_deref().filter(|_| !inv.via.contains(&"execdir")) {
-        cwd
-    } else {
+/// Is this start a directory that resolves to root or home?
+fn whole_tree(base: Option<&str>, start: &str, follow: bool, ctx: &Ctx) -> bool {
+    let Some(absolute) = repo::absolute_operand(base, start) else {
         return false;
     };
-    let mut path = Path::new(base).to_owned();
-    let mut crossed_parent = false;
-    for component in start.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                if path != root {
-                    let dir = path.to_string_lossy();
-                    if !ctx.probe.enterable(&dir) {
-                        return false;
-                    }
-                    path = ctx.probe.physical(&dir).into();
-                    path.pop();
-                    crossed_parent = true;
-                }
-            }
-            name => path.push(name),
-        }
+    let enterable = |p: &str| ctx.probe.enterable(p);
+    let physical = |p: &str| ctx.probe.physical(p);
+    let Some(path) = repo::resolve_parents(&absolute, enterable, physical) else {
+        return false;
+    };
+    // A trailing slash or dot requires directory lookup even under -P.
+    let names_link = !matches!(start.rsplit('/').next(), Some("" | "." | ".."));
+    if (!follow && names_link && ctx.probe.is_symlink(&path)) || !enterable(&path) {
+        return false;
     }
-    path == root
-        || ctx.home.is_some_and(|home| {
-            path == Path::new(home)
-                || ((crossed_parent || home.split('/').any(|c| c == ".."))
-                    && path == Path::new(&ctx.probe.physical(home)))
-        })
+    let path = physical(&path);
+    path == "/"
+        || ctx
+            .home
+            .and_then(|home| repo::resolve_parents(home, enterable, physical))
+            .is_some_and(|home| enterable(&home) && path == physical(&home))
 }
 
 fn deeper_than_bound(a: &Arg) -> bool {

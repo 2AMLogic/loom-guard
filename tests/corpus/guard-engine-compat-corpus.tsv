@@ -4935,3 +4935,14 @@ deny	core	find /tmp/.. -name x					loom-guard#146	the parent of the fixture tmp 
 deny	core	find / -ok echo {} + -maxdepth 1 \;					loom-guard#146	an interactive child takes + and the following words as arguments
 deny	core	find child -name -exec -o -exec find ~ -print \;					loom-guard#146	the filename operand leaves the real child action visible
 allow	core	find {{REPO}}/link-to-wt/../../../../.. -print					loom-guard#146	five parents from the linked worktree reach the fixture tmp directory
+allow	core	find -P {{OUT}}/link-to-home -print					loom-guard#146	a bare link under -P is visited as a link
+allow	core	find -L -P {{OUT}}/link-to-home -print					loom-guard#146	the last link-following flag wins
+deny	core	find -H {{OUT}}/link-to-home -print					loom-guard#146	-H follows the link to home
+deny	core	find -P {{OUT}}/link-to-home/ -print					loom-guard#146	a trailing slash enters the linked home under -P
+deny	core	find {{OUT}}/link-to-home -print -follow					loom-guard#146	-follow follows a start link
+deny	core	cd {{OUT}}/link-to-home && find . -print					loom-guard#146	the physical cwd is home after entering its alias
+allow	core	env -C {{REPO}}/link-to-wt/../../../../.. find . -print					loom-guard#146	env uses physical parents before running find
+allow	core	sudo --chdir={{REPO}}/link-to-wt/../../../../.. find . -print					loom-guard#146	sudo uses physical parents before running find
+allow	core	cd -P {{REPO}}/link-to-wt/../../../../.. && find . -print					loom-guard#146	Bash physical cd reaches the fixture tmp directory
+deny	core	cd {{REPO}}/link-to-wt/../../../../.. && find . -print					loom-guard#146	Bash logical cd collapses the same components to root
+deny	core	env -C {{OUT}}/link-to-home sh -c 'find . -print'					loom-guard#146	a child shell inherits the launcher's physical directory
