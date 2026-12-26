@@ -825,32 +825,32 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
     }
 
     // The real gaps, each under its disposition, then the by-design classes.
-    let reason = |o: &Outcome| {
+    // One pass over the gap rows: each row's entry is looked up once, its
+    // disposition picks the group and its reason travels with the row.
+    let mut groups: BTreeMap<Option<Disposition>, Vec<(&Outcome, Option<String>)>> =
+        BTreeMap::new();
+    for o in outcomes.iter().filter(|o| is_gap(o.class)) {
         let key = RowKey::of(o.row);
-        entry_of(&key, entries).map(|e| escape(&e.reason))
-    };
-    let gaps: Vec<&Outcome> = outcomes.iter().filter(|o| is_gap(o.class)).collect();
-    if !gaps.is_empty() {
-        let _ = writeln!(s, "\n## Real gaps ({})\n", gaps.len());
+        let found = entry_of(&key, entries);
+        groups
+            .entry(found.map(|e| e.disposition))
+            .or_default()
+            .push((o, found.map(|e| escape(&e.reason))));
+    }
+    let group = |want: Option<Disposition>| groups.get(&want).map_or(&[][..], Vec::as_slice);
+    if !groups.is_empty() {
+        let gaps: usize = groups.values().map(Vec::len).sum();
+        let _ = writeln!(s, "\n## Real gaps ({gaps})\n");
         let _ = writeln!(
             s,
             "Each row's disposition and reason are in `{DISPOSITIONS_FILE}` \
              (`tests/corpus/README.md`). A `real-miss` is input for its own issue.\n"
         );
-        let under = |want: Option<Disposition>| -> Vec<&Outcome> {
-            gaps.iter()
-                .filter(|o| {
-                    let key = RowKey::of(o.row);
-                    entry_of(&key, entries).map(|e| e.disposition) == want
-                })
-                .copied()
-                .collect()
-        };
         let _ = writeln!(s, "| Disposition | Rows |\n|---|---:|");
         for d in Disposition::ALL {
-            let _ = writeln!(s, "| {} | {} |", d.label(), under(Some(d)).len());
+            let _ = writeln!(s, "| {} | {} |", d.label(), group(Some(d)).len());
         }
-        let none = under(None);
+        let none = group(None);
         if !none.is_empty() {
             let _ = writeln!(s, "| (no entry) | {} |", none.len());
         }
@@ -859,20 +859,23 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
                 &mut s,
                 "###",
                 &format!("Real gaps: {}", d.label()),
-                under(Some(d)),
+                group(Some(d)),
                 400,
                 Some("Reason"),
-                &reason,
             );
         }
         if !none.is_empty() {
-            table(&mut s, "###", "Real gaps: no entry", none, 400, Some("Reason"), &reason);
+            table(&mut s, "###", "Real gaps: no entry", none, 400, Some("Reason"));
         }
     }
 
     let detail = |s: &mut String, title: &str, want: &dyn Fn(Class) -> bool, limit: usize| {
-        let rows = outcomes.iter().filter(|o| want(o.class)).collect();
-        table(s, "##", title, rows, limit, None, &|_| None);
+        let rows: Vec<(&Outcome, Option<String>)> = outcomes
+            .iter()
+            .filter(|o| want(o.class))
+            .map(|o| (o, None))
+            .collect();
+        table(s, "##", title, &rows, limit, None);
     };
     detail(
         &mut s,
@@ -913,7 +916,7 @@ fn escape(raw: &str) -> String {
 }
 
 /// One row of a detail table. `extra` is a cell before the command.
-fn report_row(o: &Outcome, extra: Option<String>) -> String {
+fn report_row(o: &Outcome, extra: Option<&str>) -> String {
     format!(
         "| {} | {} | {} | {}{} | {} | {} | {} | {} | {:?} | {} |{} `{}` |",
         o.row.line,
@@ -945,15 +948,14 @@ fn report_row(o: &Outcome, extra: Option<String>) -> String {
 }
 
 /// A detail table: `title`, then at most `limit` of `rows`. A named `extra`
-/// column goes before the command, with `cell`'s value for each row.
+/// column goes before the command, with each row's own cell.
 fn table(
     s: &mut String,
     heading: &str,
     title: &str,
-    rows: Vec<&Outcome>,
+    rows: &[(&Outcome, Option<String>)],
     limit: usize,
     extra: Option<&str>,
-    cell_of: &dyn Fn(&Outcome) -> Option<String>,
 ) {
     if rows.is_empty() {
         return;
@@ -966,8 +968,8 @@ fn table(
         "| Line | Area | Source | Cwd | Expect | Got | Would | Rule | Parse | Unresolved | {name}Command |\n\
          |---:|---|---|---|---|---|---|---|---|---|---|{bar}"
     );
-    for o in rows.iter().take(limit) {
-        let _ = writeln!(s, "{}", report_row(o, cell_of(o)));
+    for (o, cell) in rows.iter().take(limit) {
+        let _ = writeln!(s, "{}", report_row(o, cell.as_deref()));
     }
     if rows.len() > limit {
         let _ = writeln!(s, "\n… and {} more.", rows.len() - limit);
