@@ -9,6 +9,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell function named `exec` is called like any other function: its body
+  reads the stdin of the call, the call's arguments are not read as a command,
+  and the call's redirects do not outlive it. Where the function may be missing
+  (a definition in a branch or loop, an `unset`, a child shell) the builtin
+  reading is kept ([#75](https://github.com/2AMLogic/loom-guard/issues/75)).
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one

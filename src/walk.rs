@@ -291,6 +291,10 @@ struct Scope {
     /// Each function's possible bodies (more than one after a definition in
     /// a branch that may not have run).
     funcs: HashMap<String, Vec<Rc<Node>>>,
+    /// A function named `exec` is certainly defined, so the bare word calls
+    /// it and not the builtin. Any doubt leaves this unset: the builtin
+    /// reading keeps more of the command judged.
+    exec_function: bool,
     /// Files this command wrote with known content (`cat > x.sh <<EOF`).
     files: HashMap<String, String>,
     /// After a chain whose `cd` has a missing target: `(entry, target)`. The
@@ -375,6 +379,7 @@ impl Scope {
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
             }
+            self.exec_function &= o.exec_function;
             for (k, bodies) in o.funcs {
                 let mine = self.funcs.entry(k).or_default();
                 for b in bodies {
@@ -783,6 +788,7 @@ impl Walker<'_> {
                 last
             }
             Node::Function(name, body) => {
+                sc.exec_function |= name == "exec";
                 sc.funcs
                     .insert(name.clone(), vec![Rc::new((**body).clone())]);
                 None
@@ -882,6 +888,7 @@ impl Walker<'_> {
                         self.node(&n, sc, None)
                     } else {
                         let mut inner = sc.clone();
+                        inner.exec_function = false; // a new shell
                         self.node(&n, &mut inner, None);
                         None
                     };
@@ -907,6 +914,7 @@ impl Walker<'_> {
                     if let Ok(n) = parsed {
                         any_parsed = true;
                         let mut inner = sc.clone();
+                        inner.exec_function &= same_shell;
                         self.node(&n, &mut inner, None);
                         if same_shell {
                             outcomes.push(inner);
@@ -1344,7 +1352,12 @@ impl Walker<'_> {
         inv.stdin = stdin;
         inv.piped_from = from;
         let mut extra = Vec::new();
-        self.peel(&mut inv, &mut extra);
+        // A function named `exec` is looked up before the word is read as
+        // the builtin: its arguments are not a command to peel.
+        let exec_function = sc.exec_function && inv.argv.first().is_some_and(|a| a.is("exec"));
+        if !exec_function {
+            self.peel(&mut inv, &mut extra);
+        }
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
@@ -1352,7 +1365,7 @@ impl Walker<'_> {
         // `exec 3<<EOF` with no command to run: its redirections stay open
         // in this shell, so a later `bash <&3` reads the document. (Behind
         // `builtin`, bash restores the descriptors afterwards.)
-        if inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
+        if !exec_function && inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
             sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
         }
         let name = inv.name().map(str::to_owned);
@@ -1425,6 +1438,8 @@ impl Walker<'_> {
             return None;
         }
         self.depth += 1;
+        // A body can return before a definition in it is reached.
+        let exec_function = sc.exec_function;
         let last = if let [body] = bodies {
             self.node(body, sc, from)
         } else {
@@ -1439,6 +1454,7 @@ impl Walker<'_> {
             sc.merge(outcomes, stdin);
             None
         };
+        sc.exec_function &= exec_function;
         self.depth -= 1;
         last
     }
@@ -1486,6 +1502,7 @@ impl Walker<'_> {
                 }
             }
             "unset" if in_shell => {
+                sc.exec_function = false; // it may remove the function
                 for a in args.iter().filter(|a| !a.is_option()) {
                     match a.as_str() {
                         Some(t) => sc.set(t.split('[').next().unwrap_or(t), None),
@@ -2673,6 +2690,68 @@ mod tests {
         assert_eq!(cwd_of(&w, "rm -rf /home/u/y").as_deref(), Some("/home/u/x"));
         let w = run("HOME=/r; echo hi > ~/f", "/s");
         assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/r/f"));
+    }
+
+    /// A function named `exec` is not the builtin: the redirect on its call
+    /// is the call's own, and the caller's fd 0 is back after it.
+    #[test]
+    fn a_function_named_exec_does_not_keep_the_redirects_of_its_call() {
+        let inputs = |w: &Walk| -> Vec<Option<Stdin>> {
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |t: &str| Some(Stdin::Text(t.to_owned()));
+        // No tracked fd 0 before the call.
+        let w = run("exec() { bash; }; exec <<<'touch feed'; bash", "/s");
+        assert_eq!(inputs(&w), [text("touch feed"), None]);
+        // The caller's own fd 0 is tracked before the call.
+        let w = run("exec <<<'touch caller'; exec() { bash; }; exec <<<'touch feed'; bash", "/s");
+        assert_eq!(inputs(&w), [text("touch feed"), text("touch caller")]);
+        // The bare builtin keeps its redirect, also through `command`.
+        for call in ["exec <<<'touch feed'", "command exec <<<'touch feed'"] {
+            let w = run(&format!("{call}; bash"), "/s");
+            assert_eq!(inputs(&w), [text("touch feed")], "{call}");
+        }
+    }
+
+    /// A function named `exec` is called with its argument; `builtin exec`
+    /// still names the builtin.
+    #[test]
+    fn a_function_named_exec_is_called_with_arguments() {
+        let w = run("exec() { read x; }; exec foo <<<'touch feed'", "/s");
+        assert_eq!(
+            w.invocations
+                .iter()
+                .filter(|i| i.name() == Some("read"))
+                .map(|i| i.stdin.clone())
+                .collect::<Vec<_>>(),
+            [Some(Stdin::Text("touch feed".to_owned()))]
+        );
+        let w = run("exec() { :; }; builtin exec touch a", "/s");
+        assert!(w.invocations.iter().any(|i| i.name() == Some("touch")));
+    }
+
+    /// Where the function may be missing (a branch, an `unset`, a new shell),
+    /// the command handed to `exec` is still judged.
+    #[test]
+    fn a_doubtful_exec_function_does_not_hide_the_builtins_command() {
+        for src in [
+            "if false; then exec() { :; }; fi; exec touch a",
+            "false && exec() { :; }; exec touch a",
+            "for x in $y; do exec() { :; }; done; exec touch a",
+            "f() { return; exec() { :; }; }; f; exec touch a",
+            "exec() { :; }; unset -f exec; exec touch a",
+            "exec() { :; }; if [ -e /x ]; then unset -f exec; fi; exec touch a",
+            "exec() { :; }; bash -c 'exec touch a'",
+        ] {
+            let w = run(src, "/s");
+            assert!(names(&w).contains(&"touch a".to_string()), "{src}");
+        }
+        let w = run("exec() { :; }; (exec touch a)", "/s");
+        assert!(!names(&w).contains(&"touch a".to_string()));
     }
 
     #[test]
