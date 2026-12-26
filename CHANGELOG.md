@@ -14,6 +14,15 @@ its GitHub Release notes, so a tag cannot be released without one.
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
   wins) given to `gh pr checkout`
   ([#126](https://github.com/2AMLogic/loom-guard/issues/126)).
+- README "Rules": the `Toggle` column named `sql` for `sql-ddl` and
+  `sql-delete-no-where`, and `cargoClean` for
+  `cargo-clean-scope-outside-repo`. Neither key is read, so setting either
+  to `false` in `.loom/config.json` switched nothing off. The keys are
+  `sqlDdl` and `cargoCleanScope`. A test now runs a sample command for
+  every rule with its family on and off under the name the README gives
+  that family, so a name that reaches no family, a rule in no family that a
+  family switches off, and a rules table without one row per rule each fail
+  it ([#159](https://github.com/2AMLogic/loom-guard/issues/159)).
 
 ### Added
 
@@ -45,6 +54,20 @@ its GitHub Release notes, so a tag cannot be released without one.
   for tests only. It read here-document delimiters under the UTF-8 locale
   alone, while evaluation judges every reading
   ([#136](https://github.com/2AMLogic/loom-guard/issues/136)). No verdict,
+  rule id or config key changes.
+
+- `parse::Part::Opaque` is a unit variant, and `parse::Node::Opaque` keeps
+  only its `words`. The construct labels they carried (`"arithmetic"`,
+  `"case-value"`, `"special-parameter"`, …) were never read: the walker
+  judges an `Opaque` node's words without looking at a label, and the
+  construct classes in `Verdict.unresolved` come from the walker alone
+  ([#150](https://github.com/2AMLogic/loom-guard/issues/150)). No verdict,
+  rule id, `unresolved` class or config key changes.
+
+- `walk::Invocation.runtime_args` is removed. It was set for `xargs` and
+  `find -exec` and never read, so it suggested a difference in treatment
+  that no rule makes
+  ([#135](https://github.com/2AMLogic/loom-guard/issues/135)). No verdict,
   rule id or config key changes.
 
 ### Fixed

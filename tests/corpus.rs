@@ -27,7 +27,7 @@
 //! lists the gaps under their disposition, and `corpus_agreement` fails on a
 //! gap row without an entry and on an entry that matches no gap row.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use loom_guard::config::Config;
@@ -451,7 +451,7 @@ struct Entry {
 /// The columns of a corpus row that decide its verdict. Two rows with the
 /// same key get the same verdict, so one entry may cover both; two rows that
 /// differ in `cwd`, `env` or `config` never share a key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RowKey {
     source: String,
     cmd_raw: String,
@@ -557,35 +557,49 @@ fn dispositions() -> Result<Vec<Entry>, String> {
     parse_dispositions(DISPOSITIONS)
 }
 
-/// The entry for `row`, if it has one.
-fn entry_of<'a>(row: &Row, entries: &'a [Entry]) -> Option<&'a Entry> {
-    entries.iter().find(|e| e.key == RowKey::of(row))
+/// The entry for a row whose key is `key`, if it has one. The caller builds
+/// the key once, so a search over many entries does not rebuild it per entry.
+fn entry_of<'a>(key: &RowKey, entries: &'a [Entry]) -> Option<&'a Entry> {
+    entries.iter().find(|e| e.key == *key)
 }
 
 /// Gap rows without an entry, and entries that match no gap row: empty when
 /// the dispositions file is complete and current. Each problem names its row.
-fn disposition_problems(outcomes: &[Outcome], entries: &[Entry]) -> Vec<String> {
+///
+/// One pass over the outcomes, each row's key built once. A gap row whose key
+/// has no entry is reported there. A row whose key has an entry is what that
+/// entry matched: the first such row, or a gap row with the key, which keeps
+/// the entry live wherever it comes. The entries are then walked in file
+/// order against those matches, so nothing rescans the outcomes.
+fn disposition_problems<'a>(outcomes: &'a [Outcome], entries: &[Entry]) -> Vec<String> {
+    // What each entry has matched so far.
+    let mut matched: HashMap<&RowKey, Option<&'a Outcome>> =
+        entries.iter().map(|e| (&e.key, None)).collect();
     let mut problems = Vec::new();
-    for o in outcomes.iter().filter(|o| is_gap(o.class)) {
-        let row = o.row;
-        if entry_of(row, entries).is_none() {
-            let key = RowKey::of(row);
-            problems.push(format!(
-                "corpus line {} ({}): no entry for `{}`. Add this line to {DISPOSITIONS_FILE}:\n    \
-                 <disposition>\t{}\t<reason>",
-                row.line,
-                row.area,
-                row.cmd_raw,
-                key.text()
-            ));
+    for o in outcomes {
+        let key = RowKey::of(o.row);
+        let Some(match_) = matched.get_mut(&key) else {
+            if is_gap(o.class) {
+                problems.push(format!(
+                    "corpus line {} ({}): no entry for `{}`. Add this line to {DISPOSITIONS_FILE}:\n    \
+                     <disposition>\t{}\t<reason>",
+                    o.row.line,
+                    o.row.area,
+                    o.row.cmd_raw,
+                    key.text()
+                ));
+            }
+            continue;
+        };
+        match match_ {
+            None => *match_ = Some(o),
+            Some(first) if is_gap(o.class) && !is_gap(first.class) => *match_ = Some(o),
+            _ => {}
         }
     }
     for e in entries {
-        let same = || outcomes.iter().filter(|o| RowKey::of(o.row) == e.key);
-        if same().any(|o| is_gap(o.class)) {
-            continue;
-        }
-        let gone = match same().next() {
+        let gone = match matched[&e.key] {
+            Some(o) if is_gap(o.class) => continue,
             // Still in the corpus, but no longer a gap.
             Some(o) => format!("corpus line {} is now {}", o.row.line, o.class.label()),
             None => {
@@ -811,7 +825,10 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
     }
 
     // The real gaps, each under its disposition, then the by-design classes.
-    let reason = |o: &Outcome| entry_of(o.row, entries).map(|e| escape(&e.reason));
+    let reason = |o: &Outcome| {
+        let key = RowKey::of(o.row);
+        entry_of(&key, entries).map(|e| escape(&e.reason))
+    };
     let gaps: Vec<&Outcome> = outcomes.iter().filter(|o| is_gap(o.class)).collect();
     if !gaps.is_empty() {
         let _ = writeln!(s, "\n## Real gaps ({})\n", gaps.len());
@@ -822,7 +839,10 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
         );
         let under = |want: Option<Disposition>| -> Vec<&Outcome> {
             gaps.iter()
-                .filter(|o| entry_of(o.row, entries).map(|e| e.disposition) == want)
+                .filter(|o| {
+                    let key = RowKey::of(o.row);
+                    entry_of(&key, entries).map(|e| e.disposition) == want
+                })
                 .copied()
                 .collect()
         };
@@ -1348,6 +1368,62 @@ fn a_gap_row_without_an_entry_and_a_stale_entry_are_each_named() {
         "{}",
         problems[0]
     );
+
+    // Two rows with one key and neither a gap: the entry is stale, and names
+    // the first row.
+    let again = test_row(50, "cargo test", "", "", "");
+    let entries = test_entries(&[
+        test_line("inert-data", &a, ra),
+        test_line("undecided", &closed, rc),
+    ]);
+    let problems = disposition_problems(
+        &[
+            test_gap(&a),
+            test_outcome(&closed, Class::AgreeWould),
+            test_outcome(&again, Class::Agree),
+        ],
+        &entries,
+    );
+    assert_eq!(problems.len(), 1, "{}", problems.join("\n"));
+    assert!(
+        problems[0].contains(&format!(
+            "{DISPOSITIONS_FILE}:2: the entry for `cargo test` matches no gap row: \
+             corpus line 30 is now {}",
+            Class::AgreeWould.label()
+        )),
+        "{}",
+        problems[0]
+    );
+    // A gap row with the entry's key, behind a row that is no gap: the entry
+    // is live.
+    let problems = disposition_problems(
+        &[
+            test_outcome(&again, Class::Agree),
+            test_gap(&a),
+            test_gap(&closed),
+        ],
+        &entries,
+    );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    // Several of each: the missing entries in corpus order, then the stale
+    // entries in file order.
+    let d = test_row(60, "make clean", "", "", "");
+    let problems = disposition_problems(
+        &[test_gap(&d), test_gap(&b), test_gap(&a)],
+        &test_entries(&[
+            test_line("undecided", &gone, rc),
+            test_line("inert-data", &a, ra),
+        ]),
+    );
+    assert_eq!(problems.len(), 3, "{}", problems.join("\n"));
+    for (problem, expected) in problems.iter().zip([
+        "corpus line 60 (test): no entry for `make clean`",
+        "corpus line 20 (test): no entry for `cargo clean`",
+        &format!("{DISPOSITIONS_FILE}:1: the entry for `cargo bench` matches no gap row"),
+    ]) {
+        assert!(problem.contains(expected), "{problem}");
+    }
 }
 
 /// loom-guard#130: an entry covers the rows with its key and no other. Two

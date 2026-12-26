@@ -10,6 +10,17 @@ _None yet._
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #157**: Validate corpus gap dispositions in one pass over the outcomes
+- **PR #155**: refactor: drop the unread construct labels from opaque parse nodes
+- **PR #153**: Build the corpus disposition key once per entry lookup
+- **PR #149**: Use the common fd 0 self-copy path for literal redirects
+- **Issue #156** (closed): Validate corpus gap dispositions in one pass over the outcomes
+- **Issue #150** (closed): Drop the unread construct labels on Part::Opaque and Node::Opaque
+- **Issue #151** (closed): Build the corpus disposition key once per entry lookup
+- **Issue #148** (closed): Use the common fd 0 self-copy path for literal redirects
+
 ### 2026-12-25
 
 - **PR #144**: Do not fire primary-checkout rules on help requests
