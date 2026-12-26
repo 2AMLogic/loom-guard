@@ -557,9 +557,10 @@ fn dispositions() -> Result<Vec<Entry>, String> {
     parse_dispositions(DISPOSITIONS)
 }
 
-/// The entry for `row`, if it has one.
-fn entry_of<'a>(row: &Row, entries: &'a [Entry]) -> Option<&'a Entry> {
-    entries.iter().find(|e| e.key == RowKey::of(row))
+/// The entry for a row whose key is `key`, if it has one. The caller builds
+/// the key once, so a search over many entries does not rebuild it per entry.
+fn entry_of<'a>(key: &RowKey, entries: &'a [Entry]) -> Option<&'a Entry> {
+    entries.iter().find(|e| e.key == *key)
 }
 
 /// Gap rows without an entry, and entries that match no gap row: empty when
@@ -568,8 +569,8 @@ fn disposition_problems(outcomes: &[Outcome], entries: &[Entry]) -> Vec<String> 
     let mut problems = Vec::new();
     for o in outcomes.iter().filter(|o| is_gap(o.class)) {
         let row = o.row;
-        if entry_of(row, entries).is_none() {
-            let key = RowKey::of(row);
+        let key = RowKey::of(row);
+        if entry_of(&key, entries).is_none() {
             problems.push(format!(
                 "corpus line {} ({}): no entry for `{}`. Add this line to {DISPOSITIONS_FILE}:\n    \
                  <disposition>\t{}\t<reason>",
@@ -811,7 +812,10 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
     }
 
     // The real gaps, each under its disposition, then the by-design classes.
-    let reason = |o: &Outcome| entry_of(o.row, entries).map(|e| escape(&e.reason));
+    let reason = |o: &Outcome| {
+        let key = RowKey::of(o.row);
+        entry_of(&key, entries).map(|e| escape(&e.reason))
+    };
     let gaps: Vec<&Outcome> = outcomes.iter().filter(|o| is_gap(o.class)).collect();
     if !gaps.is_empty() {
         let _ = writeln!(s, "\n## Real gaps ({})\n", gaps.len());
@@ -822,7 +826,10 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
         );
         let under = |want: Option<Disposition>| -> Vec<&Outcome> {
             gaps.iter()
-                .filter(|o| entry_of(o.row, entries).map(|e| e.disposition) == want)
+                .filter(|o| {
+                    let key = RowKey::of(o.row);
+                    entry_of(&key, entries).map(|e| e.disposition) == want
+                })
                 .copied()
                 .collect()
         };
