@@ -56,6 +56,35 @@ has a left-shift case and a control. Four rows end in the encoded catastrophic
 command and expect its deny. The other four end in a read of a fixture
 variable, which records in log mode whether the walker reached the last line.
 
+The 77 `loom-guard#128` rows
+([loom-guard#128](https://github.com/2AMLogic/loom-guard/issues/128)) are
+`git push` forms that update the default branch without naming it. From a
+feature worktree, each asks: `--mirror` alone, with a force flag and with
+`--dry-run`; `--all` or `--branches` with a force flag; the wildcard refspecs
+`refs/heads/*:refs/heads/*` and `refs/*:refs/*`; and the matching refspec `:`,
+in both spellings of force. The controls stay allowed: `--all` or `:` with no
+force flag, and a forced `--tags`, a `refs/heads/feature/*` or `refs/tags/*`
+refspec, or a feature branch. One row from the main checkout expects the
+implicit ask that `--all` with a force flag already gave, and one the explicit
+deny of `:`. A bare `--mirror` trips the guard too, so it is split like a
+force flag; the two `+` rows break inside the quotes, where a space leaves a
+destination no ref matches. Five more controls stay allowed: a `+` on another
+refspec leaves `:` and a wildcard unforced, `--force-if-includes` without a
+lease does not force `--all`, and the value of `--push-option` or `-o` is not
+an option. The remaining rows cover flag order, leases scoped to a remote
+destination, and exclusions on matching or remapped destination names. The
+fixture has no `origin/HEAD`, so its exclusion controls account for both
+fallback names, `main` and `master`. The selection cases cover exact
+refspecs, overlapping wildcards, and the matching fallback. The bare mirror
+in `{{OUT}}/mirror.git` exercises pruning even after force is canceled.
+Other controls cover a directory outside a repository, a lease requiring an
+absent ref, and help flags in option and value positions. The final 20
+rows distinguish the source-only and explicit remote forms of `HEAD`,
+fully qualified tag and branch names, the two-word tag operand, and proven
+duplicate destinations. They cover uncertain destination mappings, explicit
+Git-directory selection (including a relative path after `-C`), submodule-only
+pushes, and force options scoped to a different destination.
+
 The sixteen `loom-guard#129` rows hold the line between a file reference and
 a mention after `@` in a `gh` body (`--body`, `-b` and `-f body=`), for each
 of `gh-comment-body-literal-at`, `gh-edit-body-literal-at` and

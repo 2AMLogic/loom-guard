@@ -9,6 +9,43 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A force push that updates every branch asks, from any checkout
+  ([#128](https://github.com/2AMLogic/loom-guard/issues/128)). The
+  catastrophic tier holds a force push to the default branch, but the guard
+  found one only from the refspecs on the command line, or from the
+  checked-out branch when there were none. A mirror push (`--mirror`)
+  force-updates every ref and needs no force flag; it matched no rule. From a
+  feature branch, an all-branches push with a force flag (`--all`,
+  `--branches`), a forced `refs/heads/*:refs/heads/*` or `refs/*:refs/*`
+  refspec and the matching refspec `:` (or `+:`) fell through to the log-mode
+  `force-op` check. Inside a repository, each now asks by
+  `catastrophic:force-push-default-implicit`, whatever branch is checked out
+  and with `--dry-run` too. **This widens what an enforced rule matches:** the
+  rule asked before only for a bare force push from the default branch, and it
+  still asks there. A push that names the default branch still denies by
+  `catastrophic:force-push-default`. `--all` without a force flag is not a
+  force push, and a forced `--tags`, a `refs/tags/*` or `refs/heads/feature/*`
+  refspec and a force push naming only a feature branch still reach the
+  log-mode `force-op` check alone, as does a mirror push outside any
+  repository. The rule's description now says what it matches. No rule id,
+  mode or tier change. Push options take effect in argument order, including
+  negations. `-o --mirror` sends `--mirror` as a push option. A scoped
+  lease and a leading `+` each apply to their own destination, and
+  `--force-if-includes` requires a lease to affect the push. Negative
+  refspecs exclude remote refs even when a wildcard renames them. The
+  guard recognizes a bare mirror clone and asks while mirror pruning can
+  still delete a remote-only branch. Exact mappings take precedence over
+  wildcards. The first wildcard matching each source determines its
+  destination and force setting. A lease expecting the full null object ID
+  can only create a ref, and push help exits before selecting refs. Duplicate
+  detection uses resolved remote names, distinguishing source-only `HEAD`
+  from an explicit destination named `HEAD`. Tag operands retain their tag
+  namespace. An uncertain mapping that could force the default branch asks.
+  Pushes use the Git directory selected by discovery or `--git-dir` (including
+  bare repositories and linked worktrees), and validate its layout before
+  treating it as a repository. Submodule-only mode omits the superproject's
+  refs. Protected-branch telemetry uses the same destination and force
+  selection as the catastrophic rules.
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
@@ -52,7 +89,8 @@ its GitHub Release notes, so a tag cannot be released without one.
   recorded nothing from a worktree. The check now takes each refspec's
   destination: a protected branch records `force-op:protected`; a destination
   that names no single branch records `force-op:detached` (a word the walk
-  cannot resolve, a pattern, or the matching refspec `:`); anything else
+  cannot resolve, a pattern, or the matching refspec `:`, unless it asks as
+  an every-branch push above); anything else
   records nothing. `heads/main` reads as `main`. A push with no refspec and
   `git reset --hard` still take the checked-out branch. `LOOM_DEFAULT_BRANCH`
   joins `REQUEST_ENV` and names one more protected branch for this check, and
