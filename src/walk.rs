@@ -194,9 +194,6 @@ pub struct Invocation {
     /// later stage: as that stage itself, or inside a compound stage or a
     /// function called as one.
     pub piped_from: Option<String>,
-    /// Whether argv carries input only known at run time (`xargs`, `find
-    /// -exec`'s `{}`), beyond the unresolved words themselves.
-    pub runtime_args: bool,
     /// Text `xargs` reads its arguments from, when known.
     pub xargs_input: Option<String>,
     /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
@@ -214,7 +211,6 @@ impl Invocation {
             writes: vec![],
             stdin: None,
             piped_from: None,
-            runtime_args: false,
             xargs_input: None,
             speculative: false,
         }
@@ -2010,7 +2006,6 @@ impl Walker<'_> {
                 "xargs" => {
                     let at = self.peel_xargs(&args, &mut xargs_replace);
                     if at.is_some() {
-                        inv.runtime_args = true;
                         if let Some(Stdin::Text(t)) = inv.stdin.take() {
                             inv.xargs_input = Some(t);
                         }
@@ -2287,7 +2282,6 @@ impl Walker<'_> {
                 let mut e = Invocation::new(argv, inv.cwd.clone());
                 e.assigns = inv.assigns.clone();
                 e.via = vec!["find"];
-                e.runtime_args = true;
                 extra.push(e);
             }
             i = end + 1;
