@@ -17,6 +17,26 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Added
 
+- `loom:disk-wide-find`, in `log` mode with a deny: a `find` that starts at
+  `/` or the home directory with no `-maxdepth` of 6 or less and no `-prune`
+  ([#146](https://github.com/2AMLogic/loom-guard/issues/146)). It carries
+  Loom's rule ([loom#17847](https://github.com/2AMLogic/loom/issues/17847))
+  for the consumers that do not run Loom's workflow hook, under the same id
+  as Loom's own verdict tag. The start paths are judged as the walk resolves
+  them, like any other path operand, so where Loom's line lexer allows what
+  it cannot resolve this rule logs: a tracked variable naming `/` or the
+  home directory, a tracked `-maxdepth`, and a relative or missing start path
+  after a `cd` to `/` or the home directory. A start path the walk cannot
+  resolve is allowed. A bare symlink only counts when `find` follows it.
+  A directory reached through a link is compared by its physical path.
+  A command in an `ssh` remote shell walks another
+  host's disk and is allowed, as Loom allows it: each command the walk finds
+  in a remote program now carries `ssh` first in `Invocation::via`, as a
+  `-exec` body carries `find`. The rule guards against slowness, not damage,
+  so it is not in the catastrophic tier and has no family toggle. All 125
+  corpus rows tagged `loom-guard#146` agree, bringing the total to 4446 of
+  4747 judged rows (93%). See the [corpus report](tests/corpus/REPORT.md).
+
 - `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
   `tests/corpus/REPORT.md` a disposition and a reason
   ([#130](https://github.com/2AMLogic/loom-guard/issues/130)). Of the 165

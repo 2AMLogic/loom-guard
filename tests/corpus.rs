@@ -72,6 +72,7 @@ struct Fixture {
     exists: HashSet<String>,
     /// Paths that exist but are not directories.
     files: HashSet<String>,
+    links: [(String, String); 5],
 }
 
 impl Fixture {
@@ -92,10 +93,6 @@ impl Fixture {
             format!("{}/.loom/scripts/worktree.sh", repo()),
             format!("{}/README.md", repo()),
             format!("{}/.loom/worktrees", repo()),
-            format!("{}/link-to-wt", repo()),
-            format!("{}/link-to-repo", outside()),
-            format!("{}/link-to-sub", outside()),
-            format!("{}/link-to-out", outside()),
             format!("{}/sub", repo()),
             format!("{}/d", outside()),
         ] {
@@ -107,26 +104,36 @@ impl Fixture {
             format!("{}/.loom/scripts/worktree.sh", repo()),
             format!("{}/README.md", repo()),
         ]);
-        Fixture { exists, files }
-    }
-}
-
-impl RepoProbe for Fixture {
-    /// The fixture's symlinks: $REPO/link-to-wt -> $WT, $OUT/link-to-repo ->
-    /// $REPO, $OUT/link-to-sub -> $REPO/sub, $OUT/link-to-out -> $OUT/d.
-    fn physical(&self, path: &str) -> String {
         let links = [
             (format!("{}/link-to-wt", repo()), wt()),
             (format!("{}/link-to-repo", outside()), repo()),
             (format!("{}/link-to-sub", outside()), format!("{}/sub", repo())),
             (format!("{}/link-to-out", outside()), format!("{}/d", outside())),
+            (format!("{}/link-to-home", outside()), HOME.to_owned()),
         ];
-        for (link, target) in links {
-            if path == link || path.starts_with(&format!("{link}/")) {
-                return path.replacen(&link, &target, 1);
+        exists.extend(links.iter().map(|(link, _)| link.clone()));
+        Fixture {
+            exists,
+            files,
+            links,
+        }
+    }
+}
+
+impl RepoProbe for Fixture {
+    fn physical(&self, path: &str) -> String {
+        for (link, target) in &self.links {
+            if let Some(rest) = path.strip_prefix(link) {
+                if rest.is_empty() || rest.starts_with('/') {
+                    return format!("{target}{rest}");
+                }
             }
         }
         path.to_owned()
+    }
+
+    fn is_symlink(&self, path: &str) -> bool {
+        self.links.iter().any(|(link, _)| path == link)
     }
 
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {

@@ -3297,3 +3297,375 @@ fn help_shaped_operands_are_still_primary_checkout_mutations() {
         logged_as(cmd, REPO, rule, Decision::Deny);
     }
 }
+
+#[test]
+fn invocation_can_be_constructed_by_callers() {
+    use loom_guard::walk::{Arg, Invocation};
+
+    let invocation = Invocation {
+        argv: vec![Arg::lit("find"), Arg::lit(".")],
+        assigns: vec![],
+        via: vec![],
+        cwd: Some(WT.into()),
+        writes: vec![],
+        stdin: None,
+        piped_from: None,
+        runtime_args: false,
+        xargs_input: None,
+        speculative: false,
+    };
+    assert_eq!(invocation.name(), Some("find"));
+}
+
+const DISK_WIDE_FIND: &str = "loom:disk-wide-find";
+
+/// loom-guard#146: Loom's disk-wide `find` rule (loom#17847), carried in `log`
+/// mode. A `find` that starts at `/` or the home directory, with no
+/// `-maxdepth` of 6 or less and no `-prune`, is logged with Loom's deny.
+#[test]
+fn disk_wide_find_is_logged_with_a_deny() {
+    for cmd in [
+        "find / -name x",
+        "find // -name x",
+        "find /. -name x",
+        "find /",
+        "find ~ -name x",
+        "find ~/ -type f",
+        "find $HOME -name x",
+        "find \"$HOME\" -name x",
+        "find \"$HOME/\" -name x",
+        "find ${HOME} -name x",
+        "find /home/u -name x",
+        "find /home/u/ -name x",
+        "find -H / -name x",
+        "find -L -P ~ -name x",
+        "find -O3 -D stat / -name x",
+        "find -- / -name x",
+        "find . / -name x",
+        "find /tmp/a $HOME -name x",
+        "find \"$X\" / -name x",
+        "find / -name x 2>/dev/null",
+        "find / -name x | head -1",
+        "find / -maxdepth 99 -name x",
+        "find / -xdev -name x",
+        "/usr/bin/find / -name x",
+        "sudo find / -name x",
+        "timeout 100 find / -name x",
+        "nice -n 10 find ~ -name x",
+        "LC_ALL=C find / -name x",
+        "cd /tmp && find / -name x",
+        "x=$(find / -name x)",
+        "echo \"$(find ~ -name x)\"",
+        "bash -c 'find / -name x'",
+        "eval 'find / -name x'",
+        "if find / -name x; then echo y; fi",
+        "for f in $(find / -name x); do echo \"$f\"; done",
+        "bash <<'EOF'\nfind / -name x\nEOF",
+        "cat <<'EOF' | sh\nfind / -name x\nEOF",
+        "find / -name x -exec ls {} \\;",
+    ] {
+        logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
+    }
+}
+
+/// A bounded, a narrower, or a merely mentioned `find` records nothing.
+#[test]
+fn disk_wide_find_stays_quiet_when_bounded_narrow_or_mentioned() {
+    for cmd in [
+        "find . -name x",
+        "find -name x",
+        "find /home/u/GitHub/repo -name x",
+        "find /home/u/GitHub/repo/.loom/worktrees/issue-1 -name x",
+        "find ~/GitHub -name x",
+        "find $HOME/GitHub -name x",
+        "find /tmp -name x",
+        "find /usr/lib -name x",
+        "find / -maxdepth 1",
+        "find / -maxdepth 6 -name x",
+        "find ~ -maxdepth 3 -name x",
+        "find / -maxdepth \"$DEPTH\" -name x",
+        "find / -path /proc -prune -o -name x -print",
+        "find ~ -path ~/.cache -prune -o -name x -print",
+        "find \"$(git rev-parse --show-toplevel)\" -name x",
+        "find \"$(pwd)/\" -name x",
+        "find `pwd`/ -name x",
+        "find \"$REPO/\" -name x",
+        "find ${HOME:-/x}/a -name x",
+        "find . -newer / -name x",
+        "find . -path /home/u",
+        "echo \"find / -name x\"",
+        "echo find / -name x",
+        "git commit -m \"stop running find / -name x\"",
+        "gh issue comment 1 --body 'find ~ walks everything'",
+        "gh issue comment 1 -F - <<'EOF'\nfind / -name x was slow\nEOF",
+        "cat > notes.md <<'EOF'\nfind / -name x\nEOF",
+        "git commit -F - <<'EOF'\nfind / -name x\nEOF",
+        "grep -rn 'find /' docs",
+        "ls / # find / -name x",
+        "find / --help",
+        "cd ~ && find --help",
+        "cd ~ && find --version",
+        "cd / && find -help",
+        "cd / && find -version",
+        "cd / && find -D help",
+        "find / -name x -version",
+        // The start paths come from a file, so no `.` is implied.
+        "cd / && find -files0-from /dev/null -print",
+        // The child runs in the matched entry's directory, which is unknown.
+        "cd / && find tmp -execdir find . -name x \\;",
+        "cd / && find tmp -okdir find -name x \\;",
+        "cd ~ && find a -execdir find .. {} +",
+        // A real bound after a child command still counts.
+        "find / -exec ls {} + -maxdepth 1",
+        "find / -exec ls \\; -prune",
+    ] {
+        let v = eval(cmd);
+        logged(cmd, &v, None);
+    }
+}
+
+/// loom-guard#146: Loom's line lexer allows a start path it cannot resolve.
+/// The walk judges the one it tracked, like any other path operand: a
+/// variable, a `cd`, a depth. A remote shell walks another host's disk, and
+/// is left alone as Loom leaves it.
+#[test]
+fn disk_wide_find_judges_the_start_path_the_walk_resolved() {
+    for cmd in [
+        "x=/; find \"$x\" -name x",
+        "cd / && find . -name x",
+        "cd /; find . -name x",
+        "cd ~ && find . -name x",
+        "cd ~ && find -name x",
+        "DEPTH=99; find / -maxdepth \"$DEPTH\" -name x",
+        "find . -exec find / {} \\;",
+        // `-exec` keeps the caller's cwd; `-execdir` still sees an absolute path.
+        "cd / && find tmp -exec find . \\;",
+        "find . -execdir find / -name x \\;",
+        "find . -okdir find ~ -name x \\;",
+        // A predicate's operand or a child's argument is not part of the
+        // expression, whatever it looks like.
+        "find / -name --help -print",
+        "find / -name -version",
+        "find / -name -prune",
+        "find / -name -files0-from",
+        "find / -newer -maxdepth",
+        "find / -newermt -prune",
+        "find / -fprintf -prune -maxdepth",
+        "find / -exec echo --help \\;",
+        "find / -exec echo -maxdepth 1 \\;",
+        "find / -exec echo -prune {} +",
+        "find / -exec echo + -maxdepth 1 \\;",
+    ] {
+        logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
+    }
+    for cmd in [
+        "x=/tmp; find \"$x\" -name x",
+        "cd /tmp && find . -name x",
+        "DEPTH=3; find / -maxdepth \"$DEPTH\" -name x",
+        "cd ~ && find \"$EMPTY\" -name x",
+        "ssh host 'find / -name x'",
+        "ssh host 'find ~ -name x'",
+        "ssh host 'cd / && find . -name x'",
+        "ssh host 'x=/; find \"$x\"'",
+        "ssh host <<'EOF'\nfind / -name x\nEOF",
+        "ssh host 'find /' && find . -name x",
+        // Unknown means allow: an unresolved start path or cwd is never logged.
+        "find \"$X\" -name x",
+        "cd \"$X\" && find . -name x",
+        "find \"$X\" / -maxdepth \"$D\"",
+    ] {
+        let v = eval(cmd);
+        logged(cmd, &v, None);
+    }
+    // It ships in `log`; a mode set for it is honoured, as for any standard rule.
+    let req = Request {
+        command: "find / -name x".into(),
+        cwd: Some(WT.into()),
+        home: Some(HOME.into()),
+        env: BTreeMap::new(),
+    };
+    let j = serde_json::json!({"guards": {"modes": {DISK_WIDE_FIND: "deny"}}});
+    let v = evaluate_with(&req, &Config::resolve(|_| None, Some(&j)), &Probe);
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some(DISK_WIDE_FIND));
+    assert!(v.reason.unwrap().contains("-maxdepth"));
+}
+
+#[test]
+fn disk_wide_find_keeps_paths_and_child_arguments_in_position() {
+    for cmd in [
+        r#"find child/leaf -exec find "$HOME" -name + -maxdepth 1 -print \;"#,
+        r"find child/leaf -execdir find / -name + -maxdepth 1 -name {} +",
+        "find , -print",
+        "find , child -print , -print",
+    ] {
+        logged(cmd, &eval_in(cmd, HOME), None);
+    }
+    for cmd in [
+        "find , / -print",
+        r"find / -ok echo {} + -maxdepth 1 \;",
+        r"find / -okdir echo {} + -maxdepth 1 \;",
+        r"find child -name -exec -o -exec find ~ -print \;",
+    ] {
+        logged_as(cmd, WT, DISK_WIDE_FIND, Decision::Deny);
+    }
+}
+
+#[test]
+fn disk_wide_find_resolves_parents_through_directory_links() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("loom-guard-find-{}", std::process::id()));
+    let real_home = base.join("home");
+    let home = base.join("home-link");
+    let work = base.join("work");
+    let child = real_home.join("child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("leaf"), "").unwrap();
+    symlink(&real_home, &home).unwrap();
+    fs::create_dir_all(work.join("project")).unwrap();
+    symlink(work.join("project"), home.join("project")).unwrap();
+    symlink(home.join("child"), work.join("child")).unwrap();
+    fs::write(home.join("file"), "").unwrap();
+    let cfg = Config::resolve(
+        |_| None,
+        Some(&serde_json::json!({
+            "guards": {"modes": {DISK_WIDE_FIND: "deny"}}
+        })),
+    );
+    for (cwd, command, expected) in [
+        (&home, r#"find -P "$HOME" -print"#, Decision::Allow),
+        (&home, r#"find "$HOME" -print"#, Decision::Allow),
+        (&home, r#"find -L -P "$HOME" -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && find . -print"#, Decision::Deny),
+        (&home, r#"find -H "$HOME" -print"#, Decision::Deny),
+        (&home, r#"find -P -L "$HOME" -print"#, Decision::Deny),
+        (&home, r#"find -P "$HOME/" -print"#, Decision::Deny),
+        (&home, r#"find -P "$HOME/." -print"#, Decision::Deny),
+        (&home, r#"find "$HOME" -print -follow"#, Decision::Deny),
+        (&home, r#"find "$HOME" -name -follow -print"#, Decision::Allow),
+        (&real_home, "find -print", Decision::Deny),
+        (&home, "find project/.. -print", Decision::Allow),
+        (&home, r#"find "$HOME/project/.." -print"#, Decision::Allow),
+        (&home, "find missing/.. -print", Decision::Allow),
+        (&home, "find file/.. -print", Decision::Allow),
+        (&home, "find child/.. -print", Decision::Deny),
+        (&work, "find child/.. -print", Decision::Deny),
+        (&home, "env -C project/.. find . -print", Decision::Allow),
+        (&home, "env --chdir=project/.. find . -print", Decision::Allow),
+        (&home, "env -Cproject/.. find . -print", Decision::Allow),
+        (&home, "env -iC project/.. find . -print", Decision::Allow),
+        (&home, "env -C project/.. sh -c 'find . -print'", Decision::Allow),
+        (&home, "env -C project/.. -C . find . -print", Decision::Deny),
+        (&home, "sudo -D project/.. find . -print", Decision::Allow),
+        (&home, "sudo --chdir=project/.. find . -print", Decision::Allow),
+        (&home, "sudo --chdir project/.. find . -print", Decision::Allow),
+        (&home, "cd -P project/.. && find . -print", Decision::Allow),
+        (&home, "cd -P project && cd .. && find . -print", Decision::Allow),
+        (&home, "cd -LP project/.. && find . -print", Decision::Allow),
+        (&home, "cd -PL project/.. && find . -print", Decision::Deny),
+        (&home, "cd project/.. && find . -print", Decision::Deny),
+        (&work, "env -C child/.. find . -print", Decision::Deny),
+        (&work, "sudo -D child/.. find . -print", Decision::Deny),
+        (&work, "cd -P child/.. && find . -print", Decision::Deny),
+        (&work, "cd child/.. && find . -print", Decision::Allow),
+        // `$PWD` keeps bash's spelling of a linked home.
+        (&home, r#"cd "$HOME" && find -P "$PWD" -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && find -P $PWD -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && d=$PWD && find -P "$d" -print"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && D="$PWD" sh -c 'find -P "$D"'"#, Decision::Allow),
+        (&home, r#"cd "$HOME" && env D="$PWD" sh -c 'find -P "$D"'"#, Decision::Allow),
+        (&home, r#"cd -P "$HOME" && find -P "$PWD" -print"#, Decision::Deny),
+        (&home, r#"cd "$HOME" && find -P "$PWD/" -print"#, Decision::Deny),
+        (&home, r#"cd "$HOME" && d=$PWD && find -P "$d/" -print"#, Decision::Deny),
+        (
+            &home,
+            r#"cd "$HOME" && d=$PWD && d=$HOME/child/.. && find "$d/" -print"#,
+            Decision::Deny,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && find child/leaf -exec find -P "$PWD" -print \;"#,
+            Decision::Allow,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && find child/leaf -exec find -P "$PWD/" -print \;"#,
+            Decision::Deny,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && export D="$PWD" && find -P "$D" -print"#,
+            Decision::Allow,
+        ),
+        (
+            &home,
+            r#"cd "$HOME" && export D="$PWD" && find -P "$D/" -print"#,
+            Decision::Deny,
+        ),
+        // A child shell expands its program in the environment it was given.
+        (
+            &home,
+            r#"export TREE="$HOME"; env -C child TREE=. sh -c 'find "$TREE" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &home,
+            r#"export TREE="$HOME"; env -C child sh -c 'find "$TREE/" -print'"#,
+            Decision::Deny,
+        ),
+        (&home, r#"env HOME="$HOME/child" sh -c 'find "$HOME" -print'"#, Decision::Allow),
+        (&home, r#"HOME="$HOME/child" bash -c 'find ~ -print'"#, Decision::Allow),
+        (&home, r#"sudo HOME="$HOME/child" sh -c 'find "$HOME" -print'"#, Decision::Allow),
+        (&home, r#"env TREE="$HOME/" sh -c 'find "$TREE" -print'"#, Decision::Deny),
+        (
+            &home,
+            r#"TREE=child; env TREE="$HOME/" true; sh -c 'find "$TREE" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &child,
+            r#"TREE="$HOME/" env -u TREE sh -c 'find "${TREE:-.}" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &child,
+            r#"TREE="$HOME/" env -i sh -c 'find "${TREE:-.}" -print'"#,
+            Decision::Allow,
+        ),
+        (&child, r#"TREE="$HOME/" env sh -c 'find "${TREE:-.}" -print'"#, Decision::Deny),
+        (
+            &child,
+            r#"export TREE="$HOME/"; env --unset=TREE sh -c 'find "$TREE" -print'"#,
+            Decision::Allow,
+        ),
+        (
+            &child,
+            r#"export TREE="$HOME/"; env -u OTHER sh -c 'find "$TREE" -print'"#,
+            Decision::Deny,
+        ),
+        (&child, r#"env -i TREE="$HOME/" sh -c 'find "$TREE" -print'"#, Decision::Deny),
+    ] {
+        let req = Request {
+            command: command.into(),
+            cwd: Some(cwd.to_str().unwrap().into()),
+            home: Some(home.to_str().unwrap().into()),
+            env: BTreeMap::new(),
+        };
+        let verdict = evaluate_with(&req, &Config::default(), &loom_guard::FsProbe);
+        assert_eq!(verdict.decision, Decision::Allow, "{cwd:?} {command}: {verdict:?}");
+        assert_eq!(
+            (verdict.rule, verdict.would),
+            if expected == Decision::Deny {
+                (Some(DISK_WIDE_FIND), Some(Decision::Deny))
+            } else {
+                (None, None)
+            },
+            "{cwd:?} {command}: {verdict:?}"
+        );
+        let verdict = evaluate_with(&req, &cfg, &loom_guard::FsProbe);
+        assert_eq!(verdict.decision, expected, "{cwd:?} {command}: {verdict:?}");
+    }
+    fs::remove_dir_all(base).unwrap();
+}

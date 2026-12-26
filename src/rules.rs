@@ -212,6 +212,9 @@ pub static RULES: &[Rule] = &[
         "Use ./.loom/scripts/merge-pr.sh instead of gh pr merge."),
     rule!("cargo-clean-scope-outside-repo", Standard, Log, Deny, Some(F::CargoClean),
         "cargo clean of a target-dir outside this repo clears every project's build."),
+    // --- disk-wide walk -----------------------------------------------------
+    rule!("loom:disk-wide-find", Standard, Log, Deny, None,
+        "find starts at / or the home directory with nothing to bound the walk. Start lower, or add -maxdepth 6 or less, or -prune."),
 ];
 
 /// Look a rule up by id.
@@ -430,6 +433,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         }
         "cargo" => cargo_clean(inv, ctx, h),
+        "find" => disk_wide_find(inv, ctx, h),
         n if disk_tool(n, args) => h.add("catastrophic:disk-wipe"),
         _ => {}
     }
@@ -1875,6 +1879,83 @@ fn cargo_clean(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     if !within_root(&dir, &s.primary, ctx) {
         h.add("cargo-clean-scope-outside-repo");
     }
+}
+
+// --- disk-wide walk ---------------------------------------------------------
+
+/// The deepest `-maxdepth` that counts as bounding a walk from `/` or home.
+const MAX_BOUNDED_DEPTH: u32 = 6;
+
+/// `find` that would walk the whole filesystem or the whole home directory
+/// with nothing to bound it (Loom's `loom:disk-wide-find`, carried for the
+/// consumers that do not run Loom's workflow hook). It guards against
+/// slowness, not damage, so a start path the walk cannot resolve is allowed.
+/// The start paths are judged like any other path operand, as the walk
+/// resolves them: `x=/; find "$x"` and `cd /; find .` are a walk from `/`.
+/// A command in an `ssh` remote shell walks another host's disk, and is
+/// left alone.
+fn disk_wide_find(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
+    if inv.via.contains(&"ssh") {
+        return;
+    }
+    let Some(crate::find::FindArgs {
+        starts,
+        expression,
+        mut follow_start_links,
+    }) = crate::find::split_args(inv.args())
+    else {
+        return;
+    };
+    for (term, operands) in crate::find::terms(expression) {
+        match term {
+            Some("-help" | "--help" | "-version" | "--version" | "-prune" | "-files0-from") => {
+                return;
+            }
+            // An unresolved depth counts as bounded.
+            Some("-maxdepth") if operands.first().is_none_or(|n| !deeper_than_bound(n)) => return,
+            Some("-follow") => follow_start_links = true,
+            _ => {}
+        }
+    }
+    let base = inv.cwd.as_deref().filter(|_| !inv.via.contains(&"execdir"));
+    let wide_start = |start| whole_tree(base, start, follow_start_links, ctx);
+    let wide = if starts.is_empty() {
+        wide_start(".")
+    } else {
+        starts.iter().filter_map(Arg::as_str).any(wide_start)
+    };
+    if wide {
+        h.add("loom:disk-wide-find");
+    }
+}
+
+/// Is this start a directory that resolves to root or home?
+fn whole_tree(base: Option<&str>, start: &str, follow: bool, ctx: &Ctx) -> bool {
+    let Some(absolute) = repo::absolute_operand(base, start) else {
+        return false;
+    };
+    let enterable = |p: &str| ctx.probe.enterable(p);
+    let physical = |p: &str| ctx.probe.physical(p);
+    let Some(path) = repo::resolve_parents(&absolute, enterable, physical) else {
+        return false;
+    };
+    // A trailing slash or dot requires directory lookup even under -P.
+    let names_link = !matches!(start.rsplit('/').next(), Some("" | "." | ".."));
+    if (!follow && names_link && ctx.probe.is_symlink(&path)) || !enterable(&path) {
+        return false;
+    }
+    let path = physical(&path);
+    path == "/"
+        || ctx
+            .home
+            .and_then(|home| repo::resolve_parents(home, enterable, physical))
+            .is_some_and(|home| enterable(&home) && path == physical(&home))
+}
+
+fn deeper_than_bound(a: &Arg) -> bool {
+    a.as_str()
+        .and_then(|t| t.parse::<u32>().ok())
+        .is_some_and(|d| d > MAX_BOUNDED_DEPTH)
 }
 
 #[cfg(test)]
