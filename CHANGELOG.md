@@ -17,6 +17,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Added
 
+- Regression coverage for the stdin a shell function receives from its call,
+  including which input a reachable body reads after a short-circuit or
+  conditional join and which input the caller sees afterward.
+  ([#75](https://github.com/2AMLogic/loom-guard/issues/75))
+
 - `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
   `tests/corpus/REPORT.md` a disposition and a reason
   ([#130](https://github.com/2AMLogic/loom-guard/issues/130)). Of the 165
