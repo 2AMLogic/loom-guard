@@ -14,6 +14,15 @@ its GitHub Release notes, so a tag cannot be released without one.
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
   wins) given to `gh pr checkout`
   ([#126](https://github.com/2AMLogic/loom-guard/issues/126)).
+- README "Rules": the `Toggle` column named `sql` for `sql-ddl` and
+  `sql-delete-no-where`, and `cargoClean` for
+  `cargo-clean-scope-outside-repo`. Neither key is read, so setting either
+  to `false` in `.loom/config.json` switched nothing off. The keys are
+  `sqlDdl` and `cargoCleanScope`. A test now runs a sample command for
+  every rule with its family on and off under the name the README gives
+  that family, so a name that reaches no family, a rule in no family that a
+  family switches off, and a rules table without one row per rule each fail
+  it ([#159](https://github.com/2AMLogic/loom-guard/issues/159)).
 
 ### Added
 

@@ -132,8 +132,8 @@ category names as prefixes.
 | `cloud-cli:docker` | standard | log | ask | cloudCli |
 | `cloud-delete-ask` | standard | log | ask | — |
 | `lifecycle` | standard | log | deny | — |
-| `sql-ddl` | standard | log | deny | sql |
-| `sql-delete-no-where` | standard | log | deny | sql |
+| `sql-ddl` | standard | log | deny | sqlDdl |
+| `sql-delete-no-where` | standard | log | deny | sqlDdl |
 | `reversible-gh:pr-close` | standard | log | ask | reversibleGh |
 | `reversible-gh:issue-close` | standard | log | ask | reversibleGh |
 | `reversible-gh:label-delete` | standard | log | ask | reversibleGh |
@@ -141,7 +141,7 @@ category names as prefixes.
 | `gh-edit-body-literal-at` | standard | log | deny | — |
 | `gh-api-rawfield-body-literal-at` | standard | log | deny | — |
 | `loom:gh-pr-merge-redirect` | standard | log | deny | — |
-| `cargo-clean-scope-outside-repo` | standard | log | deny | cargoClean |
+| `cargo-clean-scope-outside-repo` | standard | log | deny | cargoCleanScope |
 
 ## Install
 
