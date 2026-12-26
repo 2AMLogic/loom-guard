@@ -7,7 +7,7 @@
 //! how the tests run without a disk fixture.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The checkout a path lies in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +70,11 @@ pub trait RepoProbe {
     /// that is not a directory (`/dev/null`) or cannot be searched.
     fn enterable(&self, path: &str) -> bool {
         fs::metadata(Path::new(path).join(".")).is_ok()
+    }
+
+    /// Whether the final component names a symlink, without following it.
+    fn is_symlink(&self, path: &str) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink())
     }
 }
 
@@ -197,6 +202,45 @@ pub fn join(base: &str, rel: &str) -> String {
     } else {
         normalize(&format!("{base}/{rel}"))
     }
+}
+
+/// Join a path to its base while retaining components the kernel must resolve.
+pub(crate) fn absolute_operand(base: Option<&str>, path: &str) -> Option<String> {
+    if path.is_empty() {
+        None
+    } else if path.starts_with('/') {
+        Some(path.to_owned())
+    } else {
+        Some(format!("{}/{path}", base?.trim_end_matches('/')))
+    }
+}
+
+/// Resolve each `..` from the directory it leaves, following links in that
+/// prefix. The final component is left for the caller to inspect or follow.
+pub(crate) fn resolve_parents(
+    path: &str,
+    enterable: impl Fn(&str) -> bool,
+    physical: impl Fn(&str) -> String,
+) -> Option<String> {
+    let root = Path::new("/");
+    let mut resolved = PathBuf::from(root);
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if resolved != root {
+                    let dir = resolved.to_str()?;
+                    if !enterable(dir) {
+                        return None;
+                    }
+                    resolved = physical(dir).into();
+                    resolved.pop();
+                }
+            }
+            name => resolved.push(name),
+        }
+    }
+    resolved.into_os_string().into_string().ok()
 }
 
 /// `path` is `dir` or below it.

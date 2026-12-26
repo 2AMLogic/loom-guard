@@ -20,7 +20,7 @@ Five composable tools for agent-driven software and hardware engineering — **[
 | **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
 | **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
 | **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
-| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** *(this repo)* | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 62 rules) |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** *(this repo)* | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 63 rules) |
 | **[`repo`](https://github.com/2AMLogic/repo)** | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
 
 ## Design
@@ -142,6 +142,7 @@ category names as prefixes.
 | `gh-api-rawfield-body-literal-at` | standard | log | deny | — |
 | `loom:gh-pr-merge-redirect` | standard | log | deny | — |
 | `cargo-clean-scope-outside-repo` | standard | log | deny | cargoClean |
+| `loom:disk-wide-find` | standard | log | deny | — |
 
 ## Install
 
