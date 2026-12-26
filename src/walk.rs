@@ -86,14 +86,6 @@ impl Arg {
     }
 }
 
-/// A file the command writes, from a redirect or a writing command's operand.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    /// Absolute normalized path, or `None` when unresolved.
-    pub path: Option<String>,
-    pub raw: String,
-}
-
 /// Text fed to a command's stdin that the guard can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stdin {
@@ -236,8 +228,9 @@ pub struct Invocation {
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
     pub cwd: Option<String>,
-    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`).
-    pub writes: Vec<Target>,
+    /// Write-redirect targets (`>`, `>>`, `&>`, `<>`, `>&file`): each one's
+    /// absolute normalized path, or `None` when unresolved.
+    pub writes: Vec<Option<String>>,
     pub stdin: Option<Stdin>,
     /// The previous pipeline stage's command name, if this command runs in a
     /// later stage: as that stage itself, or inside a compound stage or a
@@ -1272,19 +1265,6 @@ impl Walker<'_> {
                     }
                 }
                 Redirect::FdDup {
-                    to: 0,
-                    from: Some(0),
-                    close_from: false,
-                } if var.is_none() => {
-                    // `0<&0` leaves fd 0 as it was: the command still reads it,
-                    // but nothing arranges to restore it afterwards, so it is
-                    // not recorded as a binding of its own.
-                    if !r.fds.contains_key(&0) {
-                        r.inherited = Some(r.held(0, sc, stdin));
-                    }
-                    continue;
-                }
-                Redirect::FdDup {
                     to,
                     from,
                     close_from,
@@ -1345,10 +1325,12 @@ impl Walker<'_> {
             if let Some((from, close_from)) = dup {
                 if let Some(from) = from {
                     if var.is_none() && to == 0 && from == 0 {
-                        // `0<&0-`, or a copy whose source expands to 0: Bash
-                        // makes no change to fd 0 (the move closes nothing),
-                        // so it is not a binding to restore. Keep any binding
-                        // an earlier redirect in the list set.
+                        // `0<&0`, `0<&0-`, or a copy whose source expands to
+                        // 0: Bash makes no change to fd 0 (the move closes
+                        // nothing). The command still reads it, but nothing
+                        // arranges to restore it afterwards, so it is not a
+                        // binding of its own. Keep any binding an earlier
+                        // redirect in the list set.
                         if !r.fds.contains_key(&0) {
                             r.inherited = Some(r.held(0, sc, stdin));
                         }
@@ -1405,10 +1387,7 @@ impl Walker<'_> {
                 r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
             }
         }
-        r.writes.push(Target {
-            path,
-            raw: target.raw.clone(),
-        });
+        r.writes.push(path);
     }
 
     /// Walk one simple command. Returns what it feeds a following pipeline
@@ -1588,10 +1567,8 @@ impl Walker<'_> {
         }
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
-            for w in &inv.writes {
-                if let Some(p) = &w.path {
-                    sc.files.insert(p.clone(), t.clone());
-                }
+            for p in inv.writes.iter().flatten() {
+                sc.files.insert(p.clone(), t.clone());
             }
         }
         if name.as_deref() == Some("tee") {
@@ -2552,7 +2529,7 @@ impl Walker<'_> {
 
 #[derive(Default)]
 struct Redirs {
-    writes: Vec<Target>,
+    writes: Vec<Option<String>>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output.
@@ -2933,7 +2910,7 @@ mod tests {
         let w = run("cd ~/x && rm -rf $HOME/y", "/s");
         assert_eq!(cwd_of(&w, "rm -rf /home/u/y").as_deref(), Some("/home/u/x"));
         let w = run("HOME=/r; echo hi > ~/f", "/s");
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/r/f"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/r/f"));
     }
 
     #[test]
@@ -3206,7 +3183,7 @@ mod tests {
         assert!(rm.assign("X").is_some_and(|a| a.is("1")));
         // The write target is still the command's.
         let w = run("{fd}>/s/o cmd", "/s");
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/s/o"));
     }
 
     #[test]
@@ -3515,7 +3492,7 @@ mod tests {
         // Inside the group, `$f` is already the fd number.
         let w = run("f=/tmp/a; { rm -rf \"$f\"; } {f}>/s/o", "/s");
         assert_eq!(names(&w), ["rm -rf ?"]);
-        assert_eq!(w.invocations[0].writes[0].path.as_deref(), Some("/s/o"));
+        assert_eq!(w.invocations[0].writes[0].as_deref(), Some("/s/o"));
         // After it.
         let w = run("f=/tmp/a; { :; } {f}>/s/o; rm -rf \"$f\"", "/s");
         assert_eq!(names(&w), [":", "rm -rf ?"]);
@@ -3558,7 +3535,7 @@ mod tests {
             let w = run(src, "/s");
             let writes = &w.invocations[0].writes;
             assert_eq!(writes.len(), 1, "{src}");
-            assert_eq!(writes[0].path.as_deref(), Some("/s/2-"), "{src}");
+            assert_eq!(writes[0].as_deref(), Some("/s/2-"), "{src}");
         }
     }
 
@@ -3863,6 +3840,32 @@ mod tests {
                 assert_eq!(cat.stdin, Some(Stdin::Text(expected.into())), "{src}");
             }
         }
+    }
+
+    #[test]
+    fn a_literal_fd_0_self_copy_leaves_the_command_reading_what_fd_0_already_held() {
+        let stdin_of = |src: &str| {
+            run(src, "/s")
+                .invocations
+                .into_iter()
+                .find(|i| i.name() == Some("bash"))
+                .unwrap()
+                .stdin
+        };
+        for redirect in ["0<&0", "<&0", "0<&0-", "<&0-"] {
+            assert_eq!(stdin_of(&format!("bash {redirect}")), Some(Stdin::Unknown), "{redirect}");
+        }
+        assert_eq!(run("bash 0<&0", "/s").unresolved, ["shell-stdin"]);
+        for src in [
+            "bash 0<&0 <<<'text'",
+            "bash <<<'text' 0<&0",
+            "exec <<<'text'; bash 0<&0",
+        ] {
+            assert_eq!(stdin_of(src), Some(Stdin::Text("text".into())), "{src}");
+        }
+        assert_eq!(stdin_of("bash {f}<&0"), None);
+        assert_eq!(stdin_of("bash {f}<&0 0<&$f"), Some(Stdin::Unknown));
+        assert_eq!(stdin_of("bash"), None);
     }
 
     #[test]

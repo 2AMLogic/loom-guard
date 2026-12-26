@@ -21,7 +21,9 @@ use crate::rules::Mode;
 pub enum ForceScope {
     /// Every force op is flagged (the bash default).
     All,
-    /// Only force ops on main/master or a detached/unknown branch.
+    /// Only force ops on a protected branch (`main`, `master`, the
+    /// repository's default branch or `LOOM_DEFAULT_BRANCH`) or on a
+    /// detached/unknown target.
     Protected,
     Off,
 }

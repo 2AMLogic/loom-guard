@@ -4832,3 +4832,28 @@ allow	stash-scope	git --help stash		worktree			loom-guard#102	global help dispat
 allow	stash-scope	git --version stash		worktree			loom-guard#102	global version dispatches to Git version
 allow	stash-scope	git --exec-path stash		worktree			loom-guard#102	global exec-path query prints a path and exits
 allow	stash-scope	git --list-cmds=main stash		worktree			loom-guard#102	global command listing exits before stash dispatch
+ask	heredoc-subst	(( n = 1 << 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic shift before a quoted delimiter and a read-only rule marker
+ask	heredoc-subst	(( n = 1 + 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic command control
+ask	heredoc-subst	for (( i = 1 << 2; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic for header before a quoted delimiter and a read-only rule marker
+ask	heredoc-subst	for (( i = 1; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic for header control
+deny	heredoc-subst	(( n = 1 << 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic shift before a quoted delimiter and the catastrophic command
+deny	heredoc-subst	(( n = 1 + 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic command control with the catastrophic command
+deny	heredoc-subst	for (( i = 1 << 2; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic for header before a quoted delimiter and the catastrophic command
+deny	heredoc-subst	for (( i = 1; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic for header control with the catastrophic command
+# --- loom-guard#129: an @value on a gh --body or -f body= fires only when it names a file or stdin, never a mention (source = loom-guard#129) ---
+allow	core	gh issue comment 7 --body "@octocat the fix looks right; the new test covers it"					loom-guard#129	a mention and then prose on gh issue comment: not a file reference
+allow	core	gh pr comment 7 --body @octocat					loom-guard#129	a bare handle passed directly: not a file reference
+allow	core	gh pr comment 7 --body @notes.d/review					loom-guard#129	a dot in a directory name and none on the file
+allow	core	gh pr comment 7 --body @review.md/notes					loom-guard#129	a text-file extension on a directory name and none on the file: the extension must be on the last component
+allow	core	gh pr comment 7 --body "@/tmp/my review.md"					loom-guard#129	a quoted path with a space is more than one word, so it is not a file reference; the bash guard denies it
+deny	core	gh pr comment 7 --body @review.md					loom-guard#129	a bare name with a text-file extension passed directly; the bash guard sees this shape only through a variable
+deny	core	gh pr comment 7 --body @/tmp/pr-7-comment					loom-guard#129	a leading / and no text-file extension
+deny	core	gh pr comment 7 --body @../drafts/review					loom-guard#129	a leading ../ and no text-file extension
+allow	core	gh pr edit 7 --body "@octocat the body is rewritten as asked"					loom-guard#129	a mention and then prose on gh pr edit: not a file reference
+allow	core	gh issue edit 7 --body "@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh issue edit; the bash guard denies it
+deny	core	gh issue edit 7 --body @~/drafts/pr-body					loom-guard#129	a leading ~/ and no text-file extension
+deny	core	gh issue edit 7 --body @./team/notes.md					loom-guard#129	a leading ./: a file in the team directory, where @org/team is a mention
+allow	core	gh api repos/o/r/issues/7/comments -f body="@octocat/team the notes are inline"					loom-guard#129	an organization and team mention, then prose
+allow	core	gh api repos/o/r/issues/7/comments -f body="@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh api; the bash guard denies it
+deny	core	gh api repos/o/r/issues/7/comments --raw-field body=@./notes					loom-guard#129	a leading ./ and no text-file extension, through --raw-field
+deny	core	gh api repos/o/r/issues/7/comments -f body=@notes.md					loom-guard#129	a bare name with a text-file extension on gh api

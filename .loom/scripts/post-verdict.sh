@@ -129,7 +129,10 @@
 # timeout must stay >= the ~10 s settle window; 0 would read as TIMEOUT);
 # RED (any failing check, required or not; cancelled, timed_out,
 # action_required, stale and startup_failure count as failing; success,
-# neutral and skipped count as green) refuses with exit 6; TIMEOUT (pending,
+# neutral and skipped count as green; no check is exempt by name — a
+# `(warn-only)` ci-daily job counts like any other, which is why that
+# workflow tolerates the job's measurement at step level and reports it as a
+# warning, ci-principles.md #17812) refuses with exit 6; TIMEOUT (pending,
 # or empty with required contexts, e.g. approval-required workflows), ERROR,
 # HEAD-MOVED, a head other than <sha>, no sentinel (older/missing daemon) or a
 # failed head read all refuse with exit 5. Immediately before either verdict
@@ -218,6 +221,10 @@
 #       (loom-daemon lease pr check, #13055): its reclaim was refused, it was
 #       displaced, or the state is unreadable. Stand down: do NOT retry, release
 #       the lease; nothing was posted. This lease check applies only to approvals.
+#  75 - DEFERRED (#17578): the fleet captain's content-creation budget said to
+#       wait for the writer identity's permit and none came within the bounded
+#       wait (`loom-daemon forge comment` exits 75). Nothing was posted and no
+#       verdict labels were applied; retry on a later pass.
 #
 #   A resolved loom-daemon without the #10581 verdict verbs (a capability
 #   probe, not a version guess) takes the legacy path for either verdict: the
@@ -622,6 +629,11 @@ if [[ "$VERDICT" == "approved" && "$REPAIR" != true ]]; then
       LEASE_CLAIM_HINT=""
       if [[ "$LEASE_STATE" == "free" ]]; then
         LEASE_CLAIM_HINT=" (if no lease was claimed before reviewing, a Judge session must claim one first: loom-daemon lease pr claim $PR --role judge --watch-pid \"\${LOOM_AGENT_SESSION_PID:-\${CLAUDE_PID:-\$PPID}}\")"
+      elif [[ "$LEASE_STATE" == "deferred" ]]; then
+        # #17576: a dispatched step that started on the captain's grant; its
+        # lease comment is the daemon's to write, once the fleet's write gate
+        # admits it. Nothing for this session to claim: wait for the record.
+        LEASE_CLAIM_HINT=" (#17576: this step's lease comment is still waiting at the fleet captain's write gate and the daemon writes it; retry once 'loom-daemon lease pr check $PR --role judge' reports held-self)"
       fi
       echo "post-verdict.sh: REFUSING to post an approval on PR #$PR — the caller does not hold a live Judge lease (PR_LEASE_STATE=${LEASE_STATE:-unknown}, exit $LEASE_RC) (#13055)${LEASE_CLAIM_HINT}. Nothing was posted. Stand down: do NOT retry; release the lease with the gate-refused reason so the no-verdict backstop holds the PR only briefly (loom-daemon lease pr release $PR --role judge --watch-pid ... --skip-reason gate-refused:lease)." >&2
       exit 10
@@ -747,7 +759,10 @@ elif [[ -n "$NONCE" ]]; then
 <!-- loom:verdict-nonce=$NONCE -->
 $POSTED_RUNTIME_MARKER
 <!-- loom:verdict-sha sha=$SHA verdict=$VERDICT -->"
-  forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || exit 1
+  _pv_rc=0; forge_gh_comment_rl_safe "$REPO" "$PR" "$FULL_BODY" 1 || _pv_rc=$?
+  # 75 (#17578): the captain said to wait; nothing was posted. Retryable.
+  [[ "$_pv_rc" -ne 75 ]] || { echo "post-verdict.sh: DEFERRED — the fleet captain's content-creation budget said to wait; no verdict was posted on PR #$PR. Retry on a later pass." >&2; exit 75; }
+  [[ "$_pv_rc" -eq 0 ]] || exit 1
 else
   echo "post-verdict.sh: not posting a duplicate verdict on PR #$PR (applying its labels only): $VG_OUT" >&2
 fi

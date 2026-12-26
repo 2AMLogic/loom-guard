@@ -32,6 +32,85 @@ its GitHub Release notes, so a tag cannot be released without one.
   the caller's input when the function succeeds. An optional launcher keeps
   both possible pipeline producer names alongside the joined input. No rule
   id, mode or tier change. 23 corpus rows.
+
+- The `primary-checkout-mutation:*` rules no longer fire on help requests:
+  `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
+  outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
+  wins) given to `gh pr checkout`
+  ([#126](https://github.com/2AMLogic/loom-guard/issues/126)).
+
+### Added
+
+- `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
+  `tests/corpus/REPORT.md` a disposition and a reason
+  ([#130](https://github.com/2AMLogic/loom-guard/issues/130)). Of the 165
+  rows, 58 are `inert-data` (text the bash guard flagged that no shell or
+  interpreter is handed), 12 are `real-miss` (a command substitution inside an
+  array subscript, `lastpipe`, the operand of `mapfile -t`, an empty word
+  before a `cd` target, a loop variable rebound inside its own loop) and 95
+  are `undecided`. The report counts and lists the gaps under each
+  disposition.
+  `corpus_agreement` fails on a gap row without an entry, naming the row and
+  the line to add, and on an entry that matches no gap row, so a change that
+  closes a gap removes its entry. An entry identifies its row by the source,
+  command, mounts, cwd, env and config columns (a long config as an FNV-1a
+  digest), never by its line. No `expect` value and no class changes, and the
+  agreement figure stays at 4305 of 4606 judged rows (93%). The
+  literal-spelling check reads the new file too, reasons included.
+
+### Removed
+
+- `parse::parse_program` is no longer part of the public API; it is compiled
+  for tests only. It read here-document delimiters under the UTF-8 locale
+  alone, while evaluation judges every reading
+  ([#136](https://github.com/2AMLogic/loom-guard/issues/136)). No verdict,
+  rule id or config key changes.
+
+### Fixed
+
+- `force-op:protected` judges a force push by the branches its refspecs name,
+  not by the branch checked out
+  ([#127](https://github.com/2AMLogic/loom-guard/issues/127)). Under
+  `forceScope: protected`, a push naming working branches recorded
+  `force-op:protected` from `main`, and a push naming the default branch
+  recorded nothing from a worktree. The check now takes each refspec's
+  destination: a protected branch records `force-op:protected`; a destination
+  that names no single branch records `force-op:detached` (a word the walk
+  cannot resolve, a pattern, or the matching refspec `:`); anything else
+  records nothing. `heads/main` reads as `main`. A push with no refspec and
+  `git reset --hard` still take the checked-out branch. `LOOM_DEFAULT_BRANCH`
+  joins `REQUEST_ENV` and names one more protected branch for this check, and
+  the branch `origin/HEAD` names is protected too. The catastrophic tier reads
+  the same destinations as before, so no row that reached it changes its
+  decision, and `forceScope: all` and `off` are unchanged. The rule stays in
+  log mode. 8 corpus rows leave "would fire" and 1 leaves "Real gaps".
+
+- `gh-comment-body-literal-at`, `gh-edit-body-literal-at` and
+  `gh-api-rawfield-body-literal-at` fire only when the value after `@` names
+  a file, or is `-` for stdin, and stay quiet on a mention
+  ([#129](https://github.com/2AMLogic/loom-guard/issues/129)). Each fired on
+  any `--body`, `-b` or `-f body=` value that began with `@`, so
+  `gh pr comment 1 --body "@reviewer this looks good"` was logged
+  `would = deny`. A file reference is now one word: `-`, a leading `/`, `~/`,
+  `./` or `../`, or a text-file extension on its last component, which is the
+  bash guard's `GH_AT_PATHISH` line. The seven corpus rows that carried the
+  false positive now agree with no rule firing, and every deny row for the
+  three rules still fires. One deliberate difference from the bash guard: a
+  quoted path with a space in it (`--body "@/tmp/my review.md"`) is more than
+  one word, so it is quiet, where it fired before and the bash guard denies
+  it. No corpus row covered that case before; three `allow` rows record the
+  choice. No rule id, mode or message change; all three rules stay in log
+  mode. 16 corpus rows.
+
+## [0.2.0] - 2026-12-24
+
+### Fixed
+
+- The nesting scanner recognizes left shifts in Bash arithmetic commands and
+  arithmetic `for` headers. It preserves the boundaries of later commands and
+  here-documents, including when a later command exceeds the nesting limit.
+  ([#117](https://github.com/2AMLogic/loom-guard/issues/117))
+
 - `ask:ssh-key-read` asks for any file directly under `.ssh/` that is not on
   the allowlist, and `ask:printenv-secret` matches a `KEY` inside a variable
   name and spares a `*_MODE` pointer

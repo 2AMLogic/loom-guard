@@ -609,7 +609,11 @@ an array of classes, read from the **resolved effective config**
 (`loom-daemon config get champion.standingAuthorizations --json`, #12591), so a
 class declared only in the fleet / repo-class tier is honoured and a class in the
 committed `.loom/config.json` still works; if the verb is missing or fails the
-committed file is read directly:
+committed file is read directly. In a private-clone seat (`LOOM_PRIVATE_WORKSPACE=1`,
+#17695) the clone lacks the fleet tiers, so only the set the dispatching host passed
+counts (`"tier": "dispatcher"`). Without it the set is **unresolved**: no class
+waives a criterion in this run, the committed file is not read, the loader prints
+why, and a hold records no `auth=` digest:
 
 ```json
 {
@@ -835,12 +839,24 @@ CONFIG_FILE=".loom/config.json"
 # unchanged. Verb missing, exit != 0/1, or unparseable output -> keep the
 # committed file (today's behavior). Verb succeeds but the value is not an
 # array -> an empty class list (fail closed: nothing is authorized).
+# Private-clone seat (#17695): the committed file may name classes the fleet
+# replaced, so any answer but the dispatching host's is unresolved and
+# CONFIG_FILE names no file, which standing_auth_eval reads as not eligible.
 standing_auth_load_config() {
-  local out
-  CONFIG_FILE=".loom/config.json"
-  command -v loom-daemon >/dev/null 2>&1 || return 0
-  out=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null)
-  case $? in 0) ;; 1) return 0 ;; *) return 0 ;; esac
+  local out="" rc=127 tier
+  CONFIG_FILE=".loom/config.json"; STANDING_AUTH_UNRESOLVED=""
+  if command -v loom-daemon >/dev/null 2>&1; then
+    out=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null); rc=$?
+  fi
+  tier=$(printf '%s' "$out" | jq -r '.tier // ""' 2>/dev/null)
+  if [ "$tier" = unresolved ] || { [ "${LOOM_PRIVATE_WORKSPACE:-}" = 1 ] && [ "$tier" != dispatcher ]; }; then
+    STANDING_AUTH_UNRESOLVED=$(printf '%s' "$out" | jq -r '.reason // empty' 2>/dev/null)
+    STANDING_AUTH_UNRESOLVED="${STANDING_AUTH_UNRESOLVED:-the loom-daemon in this seat did not report the set its dispatching host resolved}"
+    CONFIG_FILE=/dev/null
+    echo "Standing authorizations UNRESOLVED (#17695): $STANDING_AUTH_UNRESOLVED. No class waives a criterion in this run."
+    return 0
+  fi
+  [ "$rc" -eq 0 ] || return 0
   printf '%s' "$out" | jq -e '.found == true' >/dev/null 2>&1 || return 0
   CONFIG_FILE=$(mktemp) || { CONFIG_FILE=".loom/config.json"; return 0; }
   printf '%s' "$out" | jq '{champion: {standingAuthorizations: (if (.value | type) == "array" then .value else [] end)}}' >"$CONFIG_FILE" 2>/dev/null \
@@ -1024,6 +1040,7 @@ standing_auth_eval() {
   STANDING_AUTH_RESULT="NOT ELIGIBLE"
   STANDING_AUTH_ID=""
   STANDING_AUTH_WHY=""
+  [ -z "${STANDING_AUTH_UNRESOLVED:-}" ] || STANDING_AUTH_WHY="the effective set is unresolved (#17695): $STANDING_AUTH_UNRESOLVED"$'\n'
   STANDING_AUTH_SCOPE=""
   STANDING_AUTH_COVERED=""
   DIFF_JSON=""
@@ -1406,16 +1423,21 @@ It is eligible only when **all** hold, each read live in this pass:
 
 - the PR title is `chore(loom): resync installed Loom to v<X.Y.Z>`, or, for the Repo Skills
   variant (#13435, operator ruling 2026-11-01), `Bump Repo Skills <from> -> <X.Y.Z>` /
-  `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against
-  `rjwalters/repo`: install set `.claude/skills/repo/`, `.claude/commands/repo/`,
-  `.agents/skills/repo*`, `.claude/settings.json`, `.gitignore`, `CLAUDE.md`; metadata
+  `chore(repo-skills): ... v<X.Y.Z>`. The Repo Skills variant runs the same rule against the
+  canonical Repo Skills release source `2AMLogic/repo` (#17470). The proof source is fixed by
+  the PR's kind: nothing the PR itself carries — its title, its files, its install metadata —
+  can name another, and a rollout whose base still links the previous owner's name is read
+  from `2AMLogic/repo` alone, its tag and its file evidence alike. Its install set is
+  `.claude/skills/repo/`, `.claude/commands/repo/`, `.agents/skills/repo*`,
+  `.claude/settings.json`, `.gitignore`, `CLAUDE.md`; metadata
   `.claude/skills/repo/install-metadata.json` `version`; tag `refs/tags/v<X.Y.Z>` in
-  `rjwalters/repo`; kept-set files map through `install.sh`'s copy lines
+  `2AMLogic/repo`; kept-set files map through `install.sh`'s copy lines
   (`.claude/skills/repo/hooks/X` <- `hooks/repo/X`, `.claude/skills/repo/scripts/X` <-
-  `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`). A file the installer
+  `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`) and, for the reference
+  guides, the fenced lines after this list (#17467). A file the installer
   renders (a `{{PLACEHOLDER}}` substituted on copy) never byte-matches and holds.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
-  keeps the rjwalters/repo#733 guard-wiring PRs held;
+  keeps the Repo Skills guard-wiring PRs held;
 - every changed file is under `.loom/`, `.claude/` or `.agents/skills/`, or is one of the two
   co-owned files a resync rewrites through a managed block, `.github/labels.yml` and `.gitignore`,
   which the next bullet proves on their diff instead (#16325). A merge-gate path (the
@@ -1458,8 +1480,36 @@ It is eligible only when **all** hold, each read live in this pass:
   head blob SHA equals that counterpart's blob SHA at the tag;
 - the PR head did not move while it was read.
 
+The Repo Skills reference guides (#17467) map through the same installer's own lines, which
+name no other `.agents/skills/repo*` destination:
+
+```text
+.claude/skills/repo/SKILL.md       <- skills/repo/SKILL.md
+.claude/skills/repo/references/X   <- skills/repo/references/X
+.agents/skills/repo/references/X   <- skills/repo/references/X
+```
+
+The lines are fenced rather than backticked in prose because a fresh Loom install ships none
+of these paths. Upstream has no `.agents/` tree: `install.sh` renders that one directory from
+the source of its `.claude` twin. Everything else it writes there it generates — the Codex
+entry points `.agents/skills/repo/SKILL.md` and `.agents/skills/repo-<verb>/SKILL.md`, and that
+surface's `install-metadata.json` — so no upstream blob can vouch for it: it holds as
+generated, not as a missing counterpart. A legacy `.agents/` mirror of the `.claude/` tree has
+no copy line and holds as unmapped. A guide is compared like any kept-set file, so one that
+differs from the tag holds on its bytes; one that is byte-identical holds as well, by the
+operator ruling on #17479 (2026-12-18): a new reference mapping may be waived only through a
+merge that enforces the base as well as the head, and until a merge does, such a bump keeps the
+protected review. The reason names the tag path the guide matched; cite it as is.
+
 A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
 `NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
+
+Champion reports `tag vX.Y.Z not found upstream` when the release source returns a complete
+list of matching refs that omits the exact tag (#17470). This includes an empty list and a list
+containing only longer tag names with the same prefix. A shed reader (`loom-shed`), a refused
+credential, a transport failure, or an incomplete or malformed listing produces
+`tag vX.Y.Z lookup unresolved upstream` with a sanitized failure summary,
+such as `HTTP 503` or `incomplete response (more pages)`. Both outcomes hold the PR.
 
 ```bash
 # resync_waiver_eval: sets RESYNC_WAIVER_RESULT (ELIGIBLE|NOT ELIGIBLE), RESYNC_WAIVER_TAG,
@@ -1468,18 +1518,22 @@ A differing byte, a local-only file, a missing or unparsable tag, or any failed 
 # (`fleet_sync/workspace_resync/waiver.rs`), which also runs them when the daemon lands its own
 # resync PR (#13487). Exit 0 plus RESYNC_WAIVER=ELIGIBLE is the only eligible answer; a missing or
 # older binary, any other exit, or any other output is NOT ELIGIBLE (fail closed).
-# #15867: on a refusal the proof prints WHY on stderr (`not a resync PR`, a file outside the
-# install set, an unreadable tag); the first line of it is kept in RESYNC_WAIVER_REASON for the
-# hold bullet. Before, stderr went to /dev/null and every held PR read "exit 1", so an operator
-# could not tell an ineligible title from an off-surface file. The proof's output is unchanged.
+# #15867, #17470: on a refusal the proof emits a public RESYNC_WAIVER_REASON= line on
+# stdout (an ineligible title, an off-surface file, a confirmed missing tag, or a sanitized
+# summary of an incomplete read). Only that field goes into the hold bullet; stderr may
+# contain credentials or local diagnostics. Older or unavailable binaries get a fixed
+# fallback reason.
 resync_waiver_eval() {
-  local out rc=0 line errf why
+  local out rc=0 line why=""
   RESYNC_WAIVER_RESULT="NOT ELIGIBLE"; RESYNC_WAIVER_TAG=""; RESYNC_WAIVER_RECORD=""; RESYNC_WAIVER_REASON=""
-  errf=$(mktemp)
-  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>"$errf") || rc=$?
-  why=$(grep -m1 . "$errf" 2>/dev/null | head -c 300); rm -f "$errf"
-  if [ "$rc" -ne 0 ]; then RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0; fi
-  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer${why:+: $why}"; return 0; }
+  out=$("${LOOM_DAEMON_BIN:-loom-daemon}" forge resync-waiver "$PR_NUMBER" 2>/dev/null) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=NOT_ELIGIBLE'; then
+      why=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_REASON=//p' | head -n1 | head -c 300)
+    fi
+    RESYNC_WAIVER_REASON="waiver proof did not hold (exit $rc)${why:+: $why}"; return 0
+  fi
+  printf '%s\n' "$out" | grep -qx 'RESYNC_WAIVER=ELIGIBLE' || { RESYNC_WAIVER_REASON="no ELIGIBLE answer"; return 0; }
   RESYNC_WAIVER_TAG=$(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_TAG=//p' | head -n1)
   while IFS= read -r line; do RESYNC_WAIVER_RECORD="${RESYNC_WAIVER_RECORD}${line}"$'\n'; done \
     < <(printf '%s\n' "$out" | sed -n 's/^RESYNC_WAIVER_RECORD=//p')
@@ -1496,10 +1550,11 @@ Run it once per pass, when `merge-risk` reads a kept-set path as red (`PR_NUMBER
 above). On `ELIGIBLE`, the kept-set entries for these files are not red: judge the remaining axes
 as usual, and name the tag in the pre-merge comment (Step 2 renders `$RESYNC_BULLET` from
 `RESYNC_WAIVER_TAG` and `RESYNC_WAIVER_RECORD`). On `NOT ELIGIBLE`, hold under the kept set and cite
-`$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's own reason (for
+`$RESYNC_WAIVER_REASON` verbatim in the hold bullet — it carries the proof's public reason (for
 example `not a resync PR` for a versionless `chore: resync installed Loom surfaces` PR, or the
 file the proof found outside the install set), which is what tells an operator whether the fix is
-a producer change or a file to move. Never restate it as only "waiver proof did not hold".
+a producer change or a file to move. Use only this summary for an incomplete read; never
+quote raw stderr, response details or local diagnostics in the consumer PR.
 
 **Vetted CI-workflow change (#12677, operator ruling 2026-10-17).** A change
 to a CI workflow is not red on blast radius *because it is a workflow* when
@@ -1983,8 +2038,9 @@ else
   #     when (a)-(d) fired.
   HOLD_LABEL_NOW=$(jq -r '[.labels[].name] | any(. == "loom:blocked")' <<<"$PR_JSON")
   # A `loom:operator` removal after the capped-hold recommendation (#11905) clears
-  # the inbox item, never the hold: only earlier removals can be a release.
-  REC_AT=$(jq -r '[.comments[] | select(.body | startswith("<!-- champion:capped-hold-recommendation -->"))] | last | .createdAt // ""' <<<"$PR_JSON")
+  # the inbox item, never the hold: only earlier removals can be a release. The
+  # FIRST recommendation bounds them: a re-capped PR carries several (#17616).
+  REC_AT=$(jq -r '[.comments[] | select(.body | startswith("<!-- champion:capped-hold-recommendation -->"))] | first | .createdAt // ""' <<<"$PR_JSON")
   MANUAL_RELEASE_SINCE_HOLD=false; LABEL_REPAIR=false
   if [ "$HOLD_LABEL_NOW" = false ]; then
     if REMOVED_BY=$(gh api "repos/{owner}/{repo}/issues/$PR_NUMBER/events" --paginate --jq \
@@ -2214,6 +2270,24 @@ CONCERN_BULLET="- **<AXIS>**: <SPECIFIC_CONCERN — name the file/function and w
 BLOCKER_NUMBERS=""   # #10937: open issue/PR numbers the concern names (e.g. "pending verification in #N"); empty if none
 PRIOR_CONCERN_BULLET=$(printf '%s\n' "$HOLD_BODY" | grep -m1 -E '^- \*\*.+\*\*:')
 
+# Digest of the effective standing authorizations, for the hold marker (#12933). A
+# private-clone seat knows the set only if its dispatching host passed it (#17695); otherwise its
+# own daemon would digest the committed set, so the hold is marked unresolved instead and the
+# daemon re-reads it until a run that knows the set records a digest.
+hold_auth_read() {
+  local tier
+  HOLD_AUTH=""; HOLD_AUTH_FIELD=""; HOLD_AUTH_UNRESOLVED=""
+  tier=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null | jq -r '.tier // ""' 2>/dev/null)
+  if [ "$tier" = unresolved ] || { [ "${LOOM_PRIVATE_WORKSPACE:-}" = 1 ] && [ "$tier" != dispatcher ]; }; then
+    echo "Standing authorizations unresolved in this seat (#17695): no auth= digest recorded"
+    HOLD_AUTH_UNRESOLVED="
+<!-- champion:standing-auth state=unresolved -->"
+    return 0
+  fi
+  HOLD_AUTH=$(loom-daemon config get champion.standingAuthorizations --digest 2>/dev/null)
+  [ -z "$HOLD_AUTH" ] || HOLD_AUTH_FIELD=" auth=$HOLD_AUTH"
+}
+
 # Live, uncached re-read of the PR's state immediately before anything is posted
 # (#13534): `$PR_JSON` was read earlier in the pass and the assessment can outlast
 # a concurrent merge (human `merge-pr.sh`, a second Champion pass), which left
@@ -2271,7 +2345,7 @@ else
     # `champion:hold-state` record — or every later tick redraws it, the no-op
     # loop #12901 removed. Not a notice (no $HOLD_MARKER) and not a release
     # phrase, so the hold on record and the state machine are unchanged.
-    HOLD_AUTH=$(loom-daemon config get champion.standingAuthorizations --digest 2>/dev/null)
+    hold_auth_read
     RECORDED_AUTH=$(jq -r '[.comments[].body | capture("<!-- champion:hold-state head=[0-9a-f]+(?: auth=(?<a>[0-9a-f]+))?")] | last | .a // ""' <<<"$PR_JSON")
     if [ -n "$HOLD_AUTH" ] && [ "$RECORDED_AUTH" != "$HOLD_AUTH" ]; then
       ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "<!-- champion:hold-state head=$HEAD_SHA auth=$HOLD_AUTH -->
@@ -2280,10 +2354,9 @@ else
   else
     # Standing-authorization digest (#12933): a later change to
     # `champion.standingAuthorizations` differs from it and re-reads this hold once.
-    HOLD_AUTH=$(loom-daemon config get champion.standingAuthorizations --digest 2>/dev/null)
-    HOLD_AUTH_FIELD=""; [ -n "$HOLD_AUTH" ] && HOLD_AUTH_FIELD=" auth=$HOLD_AUTH"
+    hold_auth_read
     ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$HOLD_MARKER
-<!-- champion:hold-state head=$HEAD_SHA${HOLD_AUTH_FIELD} -->
+<!-- champion:hold-state head=$HEAD_SHA${HOLD_AUTH_FIELD} -->${HOLD_AUTH_UNRESOLVED}
 **Champion: Holding for Human Merge**
 
 Judge-approved and passing the mechanical safety criteria, but not
@@ -3604,10 +3677,17 @@ if [ -z "$DIGEST_ISSUE" ]; then
     --jq "([.[] | select(.body | startswith(\"$DIGEST_MARKER\"))] as \$tagged | if (\$tagged | length) > 0 then (\$tagged | min_by(.number)) else min_by(.number) end) | .number // empty")
 fi
 if [ -z "$DIGEST_ISSUE" ]; then
-  # loom:blocked keeps this out of every role's work queue (Curator's
-  # Priority 2 fallback excludes it outright, and no `loom:issue` /
-  # `loom:curated` / `loom:pr` search can ever match it) while it stays a
-  # normal, findable OPEN issue for a human or Guide to read directly.
+  # Creation-time label only: it marks the new issue as not-work for anyone
+  # reading labels, and no `loom:issue` / `loom:curated` / `loom:pr` search
+  # can ever match it, while it stays a normal, findable OPEN issue for a
+  # human or Guide to read directly. It is NOT what keeps roles off the
+  # digest. The daemon knows the digest by identity (this exact title, or a
+  # body starting with the marker, from an author its comment-trust rules
+  # believe: a fleet App, a repo insider), and for that issue it dispatches
+  # no step and intake adds no `loom:triage`, with or without the label
+  # (#17660). So a maintainer may remove `loom:blocked` (the digest is
+  # informational, not a hold), and a refresh never puts it back: the edit
+  # branch below writes the body, and the pin is the only other write.
   DIGEST_URL=$(./.loom/scripts/create-issue.sh --title "$DIGEST_TITLE" --body "$DIGEST_BODY" --label "loom:blocked")
   DIGEST_ISSUE="${DIGEST_URL##*/}"
 else
@@ -4081,10 +4161,15 @@ items (exit `10`) and the issue is handled exactly as it was before this gate ex
 
 **2. Classifying each item — a fixed phrase vocabulary, not judgment.** An item
 requires **out-of-band verification** when it contains one of these
-instruction-shaped fragments (case-insensitive, anchored with a leading word
-boundary inside the joined criterion — `Production run:` matches but
-`reproduction run` does not, #13900; the script's `OUT_OF_BAND_PHRASES` array,
-matched in declared order so the
+instruction-shaped fragments (case-insensitive, with a word boundary on **both**
+sides inside the joined criterion — `Production run:` and `(production run)`
+match but `reproduction run`, `Production runtime` and `the real runner` do
+not, #13900/#17510; a listed inflection keeps matching and reports the
+vocabulary phrase: a plural `s` (`on the next real runs` reports `real run`),
+`running` for the `… run` phrases (`live running`, never `live runner`), and
+the verb forms of `manually confirm`, `manually verify`, `verify manually` and
+`observe over` (`manually confirmed`, `manually verifying`); the script's
+`OUT_OF_BAND_PHRASES` array, matched in declared order so the
 reported phrase is deterministic). Everything else is CI-checkable.
 
 | Failure shape | Phrases |
@@ -4103,40 +4188,67 @@ would flag essentially every issue and train its readers to ignore the gate —
 the same instruction-shaped-fragment discipline `warn-operator-gated.sh` applies
 to its own `PHRASES` (see [Operator-gate advisory scan](sweep-scheduling-signals.md#operator-gate-advisory-scan-body-phrase--title-prefix-detection-5137-extended-6391)).
 
-**One whole-item exemption: the `out-of-band: none` declaration (#16385, #16871).**
-An item whose *entire* text is the bare `out-of-band: none` or the sentence
-`out-of-band: none; all criteria are ci-checkable` **declares the absence of
-out-of-band checks and is classified CI-checkable** — it does not match the
-group-4 phrase `out-of-band`. Without the exemption Champion held the close on
-fully CI-verified issues that merely stated they needed no live check: the
-sentence form (kicad-tools #10971), and the bare form, which sent sixteen merged
-klayout-tools issues to `loom:operator`. The script applies it to the item
-after the task-list prefix is stripped, wrapped continuation lines are joined and
-whitespace-collapsed, the text is case-folded, and `` ` `` / `*` / `_` emphasis
-characters are removed; the matches themselves are the script's
-`OUT_OF_BAND_NONE_BARE_RE`, `^out-of-band:[[:space:]]*none[,.;]?$`, and
-`OUT_OF_BAND_NONE_RE`,
-`^out-of-band:[[:space:]]*none([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable\.?$`.
-The bare form is `out-of-band: none` with optional whitespace after the colon and
-one optional trailing `,` / `.` / `;` — `Out-of-band: none`, `Out-of-band: none.`
-and `**Out-of-band: none**` all match. The sentence form takes, after `none`, `,`
-/ `.` / `;` (optionally followed by whitespace) or plain whitespace, keeps
-`ci-checkable` hyphenated, and allows one trailing `.` —
+**Contextual exemptions for run mentions (#17510).** The classifier scans the
+rest of the criterion after removing the recognized wording or run phrase. A
+match elsewhere still holds and the report quotes the full criterion.
+
+- *Documentation wording.* After `the README is updated to say` or the
+  equivalent documentation or workflow header comment change, a pair of
+  double quotes or backticks delimits the exempt wording. An instruction
+  following the closing delimiter is scanned even if it follows without
+  punctuation. The unquoted form is limited to a complete description of a
+  scheduled run proposing or opening a PR, including the wording about manifest
+  changes and human review from klayout-tools #7882. Additional unquoted prose
+  keeps the criterion eligible for a hold.
+- *Merge audit comment.* The complete assertion `posts the audit comment on
+  real runs` can appear on its own, describe the merge path, or follow the
+  Rust source file's flag and output clauses from #17273. Here `real runs`
+  denotes non-dry-run execution. Human evidence collection, waiting
+  instructions, and additional requirements remain eligible for a hold.
+
+**Whole-item exemptions: the `out-of-band` absence declarations (#16385,
+#16871, #17510).** An item whose *entire* text is an `out-of-band: <nothing>`
+declaration — the bare `out-of-band: none`, `out-of-band: n/a` or
+`out-of-band: not applicable`, or the sentence `out-of-band: none; all
+criteria are ci-checkable`, optionally extended by `or reproducible with the
+command in the issue` — **declares the absence of out-of-band checks and is
+classified CI-checkable** — it does not match the group-4 phrase `out-of-band`.
+Without the exemption Champion held the close on fully CI-verified issues that
+merely stated they needed no live check: the sentence form (kicad-tools
+#10971), the bare form, which sent sixteen merged klayout-tools issues to
+`loom:operator` (#9102), and — until #17510 — the extended sentence
+(sg13g2-serdes #411) and the `n/a` / `not applicable` spellings. The script
+applies it to the item after the task-list prefix is stripped, wrapped
+continuation lines are joined and whitespace-collapsed, the text is case-folded,
+and `` ` `` / `*` / `_` emphasis characters are removed; the matches themselves
+are the script's `OUT_OF_BAND_NONE_BARE_RE`,
+`^out-of-band:[[:space:]]*(none|n/a|not applicable)[,.;]?$`, and
+`OUT_OF_BAND_NONE_RE` (same absence term),
+`^out-of-band:[[:space:]]*<term>([,.;][[:space:]]*|[[:space:]]+)all[[:space:]]+criteria[[:space:]]+are[[:space:]]+ci-checkable([[:space:]]+or[[:space:]]+reproducible[[:space:]]+with[[:space:]]+the[[:space:]]+command[[:space:]]+in[[:space:]]+the[[:space:]]+issue)?\.?$`.
+The bare form takes optional whitespace after the colon and one optional
+trailing `,` / `.` / `;` — `Out-of-band: none`, `Out-of-band: n/a.` and
+`**Out-of-band: not applicable**` all match. The sentence form takes, after the
+term, `,` / `.` / `;` (optionally followed by whitespace) or plain whitespace,
+keeps `ci-checkable` hyphenated, allows the one optional `or reproducible with
+the command in the issue` clause and one trailing `.` —
 `Out-of-band: none; all criteria are CI-checkable.`,
 `Out-of-band: none, all criteria are CI-checkable`,
-`Out-of-band: none. All criteria are CI-checkable` and
-`**Out-of-band: none; all criteria are CI-checkable.**` all match. Both are
-anchored `^…$` and whole-item **on purpose**: any additional text in the same
-item (`Out-of-band: none; all criteria are CI-checkable, except as noted below`,
-`Out-of-band: none (all criteria are CI-checkable)`), a qualifier on the bare
-form (`Out-of-band: none yet`), a changed word (`some criteria are CI-checkable`),
-a missing separator (`noneall criteria are CI-checkable`), and any other phrasing
-of "none" — including the spaced siblings `out of band: none` and
+`Out-of-band: none. All criteria are CI-checkable`,
+`**Out-of-band: none; all criteria are CI-checkable.**` and
+`Out-of-band: none; all criteria are CI-checkable or reproducible with the
+command in the issue.` all match. Both are anchored `^…$` and whole-item **on
+purpose**: any additional text in the same item (`Out-of-band: none; all
+criteria are CI-checkable, except as noted below`, `Out-of-band: n/a to this
+item`), a qualifier on the bare form (`Out-of-band: none yet`,
+`Out-of-band: none needed`, `Out-of-band: not applicable yet`), a changed word
+(`some criteria are CI-checkable`, `… or reproducible with a command in the
+PR`), a missing separator (`noneall criteria are CI-checkable`), and any other
+phrasing of "none" — including the spaced siblings `out of band: none` and
 `out of band: none; all criteria are CI-checkable`, which the regexes do not
-match — still go through `OUT_OF_BAND_PHRASES` unchanged and hold like any other
-group-4 criterion. The declaration covers only its own item: a sibling bullet
-that does match (`- [ ] Confirm delivery on the next scheduled run.`) is still
-reported.
+match — still go through `OUT_OF_BAND_PHRASES` unchanged and hold like any
+other group-4 criterion. The declaration covers only its own item: a sibling
+bullet that does match (`- [ ] Confirm delivery on the next scheduled run.`) is
+still reported.
 
 **This phrasing is close-blocking, not advisory.** An issue author or Curator who
 writes one of those fragments into an acceptance criterion is not adding
@@ -4211,8 +4323,8 @@ abbreviation of the merged head), and close the issue. If the criterion was neve
 actually out-of-band, reword it so it no longer reads as live/scheduled/over-time.
 
 **5. Exit `1` (ERROR) is no verdict — leave the issue as found and retry.**
-A missing classifier script, one that could not spawn, or a usage /
-precondition failure is a **host fault, not evidence about the issue**, so the
+A missing classifier script, one that could not spawn, or a usage,
+precondition, or processing failure indicates a host fault, so the
 daemon neither holds nor closes on it: the issue stays exactly as found (not
 reopened, not labeled, not closed), a WARNING naming the issue and PR is
 recorded, and the close check is left unmarked so a later tick retries it,
@@ -4927,25 +5039,69 @@ OP_HOLDS=$(loom-daemon labels list --property operator_gate --with-retired 2>/de
 human's**: only a human releases its `loom:blocked`. If it also hit the
 Doctor-cycle cap (a trusted `<!-- loom:doctor-cycle-cap -->` comment, or a
 legacy `doctor cycle exhausted` line, after the hold), Doctor no longer works
-it. Route it to the operator inbox once (#11905); never remove
+it. Route it to the operator inbox once per cap episode (#11905, #17616); never remove
 `loom:blocked`, never grant a cycle, skip the steps below:
 
 ```bash
-REC="<!-- champion:capped-hold-recommendation -->"  # once: a human may remove loom:operator
-if [ "$("$GH_READ" pr view "$PR_NUMBER" --json comments --jq "[.comments[].body] | any(startswith(\"$REC\"))")" != true ]; then
-  # Label first: a failed label write leaves no marker, so the next pass retries.
-  gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
-  ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
+REC="<!-- champion:capped-hold-recommendation -->"  # a human may remove loom:operator
+# Once per cap episode, read off the trusted thread (#17616): `route` on a
+# first cap, and again when Doctor was admitted since the last routing (an
+# operator grant, a fresh hold notice) and the PR is capped again. The verb
+# re-reads the live PR, so one released, frozen, closed or routed since
+# discovery answers `ineligible`. Any other answer, an unread thread or an
+# older loom-daemon writes nothing.
+#
+# One pass at a time (#17616): interval passes overlap, and two can read
+# `route` before either writes. The PR's Champion lease covers the decision,
+# both writes and the recovery: the answer is read again under it, a refused
+# claim (a peer holds it, or the leases were unreadable) writes nothing, and
+# the lease is released on every path. `--step` makes the claim verified: one
+# whose order cannot be read back after its POST is withdrawn and refused.
+WATCH="${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"
+if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ] &&
+  loom-daemon lease pr claim "$PR_NUMBER" --role champion --step champion_merge --watch-pid "$WATCH" >/dev/null; then
+  ROUTING_RC=0
+  if [ "$(loom-daemon champion-hold capped-routing --pr "$PR_NUMBER")" = route ]; then
+    # Label first: a failed label write leaves no marker, so the next pass
+    # retries. A comment that fails or is deferred (exit 75) may still have
+    # landed (a lost response), so the label is never taken back blind. The
+    # daemon re-reads the thread and the label's events: only `stray-operator`
+    # (the fleet applied it and no routing answers this episode) takes it off,
+    # so the query above selects the PR again. Any other answer, a failed read
+    # included, leaves the label alone.
+    gh pr edit "$PR_NUMBER" --add-label "loom:operator" &&
+    { ./.loom/scripts/post-comment.sh "$PR_NUMBER" --pr --body "$REC
 **Champion: Held PR at the Doctor-cycle cap**
 
 <WHY_DOCTOR_CANNOT_FINISH_IT> A human should review it, close it, remove both \`loom:blocked\` and \`loom:operator\` to release the hold, or grant **one scoped Doctor cycle**: comment \`<!-- loom:doctor-cycle-grant head=<sha> -->\` (the PR's current head) followed by the scope, and the daemon admits exactly one Doctor pass at that head (\`label-state-machine.md\` → \"The operator's one-cycle Doctor grant\"). Removing only \`loom:operator\` clears the inbox item and releases nothing.
 
 ---
-*Automated by Champion role*"
+*Automated by Champion role*" || {
+      case "$(loom-daemon champion-hold classify --pr "$PR_NUMBER" 2>/dev/null)" in
+        *" state=stray-operator "*) gh pr edit "$PR_NUMBER" --remove-label "loom:operator" ;;
+      esac
+      false; }; }
+    ROUTING_RC=$?
+  fi
+  loom-daemon lease pr release "$PR_NUMBER" --role champion --watch-pid "$WATCH" >/dev/null
+  [ "$ROUTING_RC" -eq 0 ]
 fi
 ```
 
 **The query skips any PR with an operator hold**: it is already routed to a human. Process the rest oldest first.
+
+**Why a held PR is routed again.** An operator's grant or a fresh hold notice
+admits Doctor once more, and a blocking review then parks the PR under a new
+cap record. That is a new episode and gets one routing: the grant close puts
+`loom:operator` back when the consumption took it off (the receipt reads
+`routing=removed`, then `routing=restored`), and this pass routes it when the
+label was already off (`routing=kept`). On a re-route,
+`<WHY_DOCTOR_CANNOT_FINISH_IT>` names what capped the PR this time (the
+blocking review that ended the granted cycle, or the cap under the new hold).
+A second cap record for the same park, and a human's removal of
+`loom:operator`, never cause another routing. Neither does a second pass that
+read `route` at the same moment: the block holds the PR's Champion lease from
+its second read to its last write, so the later pass finds the episode routed.
 
 **The one-cycle grant is a human's to give** (#17447). On a held capped PR the
 recommendation above names it beside release and closure: an operator comments

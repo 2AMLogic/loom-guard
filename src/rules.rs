@@ -137,7 +137,7 @@ pub static RULES: &[Rule] = &[
     rule!("force-op:all", Standard, Log, Ask, None,
         "Force operation (git push --force, git reset --hard)."),
     rule!("force-op:protected", Standard, Log, Ask, None,
-        "Force operation on main/master."),
+        "Force operation on a protected branch (main, master, the repository's default branch or LOOM_DEFAULT_BRANCH)."),
     rule!("force-op:detached", Standard, Log, Ask, None,
         "Force operation on a detached or unresolved branch."),
     rule!("ask:git-clean", Standard, Log, Ask, None,
@@ -282,6 +282,15 @@ impl<'a> Ctx<'a> {
             .iter()
             .any(|k| self.env.get(*k).is_some_and(|v| !v.is_empty()))
     }
+
+    /// `b` is a protected branch of the checkout `info` describes: `main`,
+    /// `master`, the one `origin/HEAD` names, or the one
+    /// `LOOM_DEFAULT_BRANCH` names. Read by the `protected` force scope only.
+    fn protected(&self, b: &str, info: Option<&RepoInfo>) -> bool {
+        matches!(b, "main" | "master")
+            || info.is_some_and(|r| r.is_default(b))
+            || self.env.get("LOOM_DEFAULT_BRANCH").is_some_and(|d| d == b)
+    }
 }
 
 /// One rule firing.
@@ -351,7 +360,7 @@ impl Hits {
 
 fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     for w in &inv.writes {
-        write_target(inv, w.path.as_deref(), ctx, h);
+        write_target(inv, w.as_deref(), ctx, h);
     }
     let Some(name) = inv.name() else { return };
     let args = inv.args();
@@ -598,30 +607,31 @@ fn disk_tool(name: &str, args: &[Arg]) -> bool {
     }
 }
 
-/// Non-option words, skipping the operand of each option in `with_arg`.
+/// Non-option words, skipping the operand of each option in `with_arg`. A
+/// word the walk cannot resolve comes back as `""`.
 fn positionals<'a>(args: &'a [Arg], with_arg: &[&str]) -> Vec<&'a str> {
+    positional_args(args, with_arg)
+        .iter()
+        .map(|a| a.as_str().unwrap_or(""))
+        .collect()
+}
+
+/// The operands [`positionals`] returns, with their words: an unresolved one
+/// still has `text: None`.
+fn positional_args<'a>(args: &'a [Arg], with_arg: &[&str]) -> Vec<&'a Arg> {
     let mut out = Vec::new();
     let mut skip = false;
     for a in args {
-        let Some(t) = a.as_str() else {
-            if skip {
-                skip = false;
-            } else if !a.is_option() {
-                out.push("");
-            }
-            continue;
-        };
         if skip {
             skip = false;
             continue;
         }
-        if t.starts_with('-') && t.len() > 1 {
-            if with_arg.contains(&t) {
-                skip = true;
-            }
-            continue;
+        match a.as_str() {
+            Some(t) if t.starts_with('-') && t.len() > 1 => skip = with_arg.contains(&t),
+            Some(_) => out.push(a),
+            None if !a.is_option() => out.push(a),
+            None => {}
         }
-        out.push(t);
     }
     out
 }
@@ -1092,15 +1102,18 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                     || t == "--force-if-includes"
                     || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
             });
-            let pos =
-                positionals(rest, &["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
-            let refspecs = pos.get(1..).unwrap_or(&[]);
-            let force = force_flag || refspecs.iter().any(|r| r.starts_with('+'));
+            let operands = positional_args(
+                rest,
+                &["-o", "--push-option", "--repo", "--receive-pack", "--exec"],
+            );
+            let refspecs = operands.get(1..).unwrap_or(&[]);
+            let words: Vec<&str> = refspecs.iter().map(|a| a.as_str().unwrap_or("")).collect();
+            let force = force_flag || words.iter().any(|r| r.starts_with('+'));
             if !force {
                 return;
             }
             let current = repo_info.as_ref().and_then(|r| r.branch.clone());
-            let dests: Vec<Option<String>> = refspecs
+            let dests: Vec<Option<String>> = words
                 .iter()
                 .map(|r| {
                     let r = r.trim_start_matches('+');
@@ -1117,7 +1130,7 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 b.as_deref()
                     .is_some_and(|b| default_branch(repo_info.as_ref(), b))
             };
-            let explicit_default = refspecs
+            let explicit_default = words
                 .iter()
                 .zip(&dests)
                 .any(|(r, d)| !r.trim_start_matches('+').ends_with("HEAD") && is_default(d));
@@ -1125,15 +1138,21 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("catastrophic:force-push-default");
                 return;
             }
-            if dests.iter().any(is_default) || (refspecs.is_empty() && is_default(&current)) {
+            if dests.iter().any(is_default) || (words.is_empty() && is_default(&current)) {
                 h.add("catastrophic:force-push-default-implicit");
                 return;
             }
-            force_op(ctx, h, current.as_deref(), cwd.is_none());
+            // The refspecs name the destination; with none, git pushes the
+            // checked-out branch.
+            if refspecs.is_empty() {
+                force_op(ctx, h, &[Target::Current], repo_info.as_ref(), cwd.is_none());
+            } else {
+                let targets: Vec<Target> = refspecs.iter().map(|a| refspec_target(a)).collect();
+                force_op(ctx, h, &targets, repo_info.as_ref(), cwd.is_none());
+            }
         }
         "reset" if has("--hard") => {
-            let current = repo_info.as_ref().and_then(|r| r.branch.clone());
-            force_op(ctx, h, current.as_deref(), cwd.is_none());
+            force_op(ctx, h, &[Target::Current], repo_info.as_ref(), cwd.is_none());
         }
         "clean" => {
             let force = has("--force") || short_has('f');
@@ -1148,11 +1167,11 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("ask:git-checkout-dot");
                 return;
             }
-            if pcm {
+            if pcm && !help_requested(rest, &CHECKOUT_OPTS) {
                 pcm_checkout(rest, creates, cwd.as_deref(), ctx, h);
             }
         }
-        "switch" if pcm => {
+        "switch" if pcm && !help_requested(rest, &SWITCH_OPTS) => {
             let creates = has("-c") || has("-C") || has("--create") || has("--orphan");
             let pos = positionals(rest, &[]);
             let target_default = pos
@@ -1162,7 +1181,9 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 h.add("primary-checkout-mutation:switch");
             }
         }
-        "commit" if pcm => h.add("primary-checkout-mutation:commit"),
+        "commit" if pcm && !help_requested(rest, &COMMIT_OPTS) => {
+            h.add("primary-checkout-mutation:commit")
+        }
         "restore" => {
             let staged_only = has("--staged") && !(has("--worktree") || has("-W"));
             if !staged_only && pathspec_all(rest) {
@@ -1268,6 +1289,128 @@ fn stash_subcommand_and_help(rest: &[Arg]) -> (Option<&str>, bool) {
     (subcommand, help)
 }
 
+/// The options of one command that take a value, as far as finding a help
+/// flag among them needs.
+struct ValueOpts {
+    /// Short flags whose value is the rest of the group, or the next word.
+    short: &'static str,
+    /// Short flags whose value is optional, and so only ever the rest of the
+    /// group.
+    short_optional: &'static str,
+    /// Long flags that take the next word when written without `=`.
+    long: &'static [&'static str],
+}
+
+const COMMIT_OPTS: ValueOpts = ValueOpts {
+    short: "mFCctU",
+    short_optional: "Su",
+    long: &[
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--fixup",
+        "--squash",
+        "--author",
+        "--date",
+        "--template",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
+    ],
+};
+
+const SWITCH_OPTS: ValueOpts = ValueOpts {
+    short: "cC",
+    short_optional: "t",
+    long: &["--create", "--force-create", "--orphan", "--conflict"],
+};
+
+const CHECKOUT_OPTS: ValueOpts = ValueOpts {
+    short: "bBU",
+    short_optional: "t",
+    long: &[
+        "--orphan",
+        "--conflict",
+        "--pathspec-from-file",
+        "--unified",
+        "--inter-hunk-context",
+    ],
+};
+
+const GH_CHECKOUT_OPTS: ValueOpts = ValueOpts {
+    short: "bR",
+    short_optional: "",
+    long: &["--branch", "--repo"],
+};
+
+/// Whether `args` ask for help: `-h` (alone or in a group of short flags),
+/// `--help` or `--help=<bool>`, outside an option's value and before `--`.
+/// The last one wins. A value the walk cannot resolve is not a request.
+fn help_requested(args: &[Arg], opts: &ValueOpts) -> bool {
+    // Consume an option's value. An unquoted expansion may leave no word, and
+    // then the option takes the one after it.
+    fn skip_value(it: &mut std::slice::Iter<Arg>) {
+        while it
+            .next()
+            .is_some_and(|v| v.text.is_none() && !v.raw.starts_with('"'))
+        {}
+    }
+    let truthy = |v: &str| matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True");
+    let mut it = args.iter();
+    let mut help = false;
+    while let Some(arg) = it.next() {
+        // Of an unresolved word, only what precedes the expansion is known.
+        let (word, known) = match arg.as_str() {
+            Some(t) => (t, true),
+            None => {
+                let raw = arg.raw.trim_start_matches(['"', '\'']);
+                let end = raw.find(['$', '`', '"', '\'', '\\']);
+                (&raw[..end.unwrap_or(raw.len())], false)
+            }
+        };
+        if word == "--" && known {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if let Some(value) = long.strip_prefix("help=") {
+                help = known && truthy(value);
+            } else if !known {
+            } else if matches!(
+                long,
+                "help" | "help-all" | "git-completion-helper" | "git-completion-helper-all"
+            ) {
+                help = true;
+            } else if opts.long.iter().any(|l| l.starts_with(word)) {
+                // Git accepts an abbreviated long option.
+                skip_value(&mut it);
+            }
+        } else if let Some(flags) = word.strip_prefix('-') {
+            for (i, c) in flags.char_indices() {
+                let rest = &flags[i + c.len_utf8()..];
+                if c == 'h' {
+                    if let Some(value) = rest.strip_prefix('=') {
+                        help = known && truthy(value);
+                        break;
+                    }
+                    help = true;
+                } else if opts.short.contains(c) {
+                    // Nothing attached, or only an expansion that may be empty.
+                    if rest.is_empty() {
+                        skip_value(&mut it);
+                    }
+                    break;
+                } else if opts.short_optional.contains(c) {
+                    break;
+                }
+            }
+        }
+    }
+    help
+}
+
 /// Whether `r` is the linked worktree `worktree.sh` made for a numbered issue
 /// (`.loom/worktrees/issue-<N>`), the one `stash-push <N>` replaces.
 fn issue_worktree(r: &RepoInfo) -> bool {
@@ -1279,20 +1422,74 @@ fn issue_worktree(r: &RepoInfo) -> bool {
         })
 }
 
-fn force_op(ctx: &Ctx, h: &mut Hits, branch: Option<&str>, cwd_unknown: bool) {
+/// What a force operation acts on, for `forceScope: protected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target<'a> {
+    /// A branch, spelled without `refs/heads/`.
+    Branch(&'a str),
+    /// The checked-out branch.
+    Current,
+    /// Something that names no single branch: a word the walk could not
+    /// resolve, a pattern, or the matching refspec `:`.
+    Unresolved,
+}
+
+/// What a push refspec names as its destination.
+fn refspec_target(a: &Arg) -> Target<'_> {
+    let Some(r) = a.as_str() else {
+        return Target::Unresolved;
+    };
+    let r = r.strip_prefix('+').unwrap_or(r);
+    // `:` pushes every local branch the remote already has.
+    if r == ":" {
+        return Target::Unresolved;
+    }
+    let (src, dst) = r.rsplit_once(':').unwrap_or((r, r));
+    // One left out is the source's own ref: `HEAD:` is `HEAD`.
+    let dst = if dst.is_empty() { src } else { dst };
+    if dst == "HEAD" || dst == "@" {
+        return Target::Current;
+    }
+    let name = dst.strip_prefix("refs/heads/").unwrap_or(dst);
+    let name = name.strip_prefix("heads/").unwrap_or(name);
+    // No branch name holds a glob character: a pattern matches branches.
+    if name.is_empty() || name.contains(['*', '?', '[']) {
+        Target::Unresolved
+    } else {
+        Target::Branch(name)
+    }
+}
+
+/// Record the force op on `targets` of the checkout `info` describes.
+fn force_op(
+    ctx: &Ctx,
+    h: &mut Hits,
+    targets: &[Target],
+    info: Option<&RepoInfo>,
+    cwd_unknown: bool,
+) {
     match ctx.cfg.force_scope {
         ForceScope::Off => {}
         ForceScope::All => h.add("force-op:all"),
-        ForceScope::Protected => match branch {
-            Some("main" | "master") => h.add("force-op:protected"),
-            None => {
+        ForceScope::Protected => {
+            let current = info.and_then(|r| r.branch.as_deref());
+            let protected = |t: &Target| match t {
+                Target::Branch(b) => ctx.protected(b, info),
+                Target::Current => current.is_some_and(|b| ctx.protected(b, info)),
+                Target::Unresolved => false,
+            };
+            let unresolved = |t: &Target| {
+                matches!(t, Target::Unresolved) || (*t == Target::Current && current.is_none())
+            };
+            if targets.iter().any(protected) {
+                h.add("force-op:protected");
+            } else if targets.iter().any(unresolved) {
                 if cwd_unknown {
                     h.unresolved("force-op-cwd");
                 }
-                h.add("force-op:detached")
+                h.add("force-op:detached");
             }
-            Some(_) => {}
-        },
+        }
     }
 }
 
@@ -1330,6 +1527,30 @@ fn pcm_checkout(rest: &[Arg], creates: bool, cwd: Option<&str>, ctx: &Ctx, h: &m
 }
 
 // --- gh -----------------------------------------------------------------
+
+/// The extensions the bash guard's `GH_AT_PATHISH` reads as a text file.
+const TEXT_FILE_EXTS: &[&str] = &[
+    "md", "markdown", "txt", "text", "log", "json", "yaml", "yml", "diff", "patch", "out",
+];
+
+/// Whether the value after `@` names a file, or stdin as `-`, and so is not
+/// a mention: the bash guard's `GH_AT_PATHISH` line. A file reference is one
+/// word, so a value with whitespace in it is prose.
+fn at_file_ref(value: &str) -> bool {
+    if value == "-" {
+        return true;
+    }
+    if value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let last = value.rsplit_once('/').map_or(value, |(_, last)| last);
+    ["/", "~/", "./", "../"]
+        .iter()
+        .any(|p| value.starts_with(p))
+        || last
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| TEXT_FILE_EXTS.contains(&ext))
+}
 
 fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
     let args = inv.args();
@@ -1400,6 +1621,8 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
                 if _ctx.on(Family::PrimaryCheckoutMutation)
                     && _ctx.agent_step()
                     && _ctx.repo_of(c).is_some_and(|r| r.is_primary)
+                    // `--help` is one flag on `gh` and on the subcommand.
+                    && !help_requested(args, &GH_CHECKOUT_OPTS)
                 {
                     h.add("primary-checkout-mutation:gh-pr-checkout");
                 }
@@ -1416,7 +1639,7 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
         ["pr" | "issue", verb @ ("comment" | "edit"), ..] => {
             if flag_value(&["--body", "-b"])
                 .iter()
-                .any(|b| b.starts_with('@'))
+                .any(|b| b.strip_prefix('@').is_some_and(at_file_ref))
             {
                 h.add(if *verb == "comment" {
                     "gh-comment-body-literal-at"
@@ -1428,7 +1651,7 @@ fn gh(inv: &Invocation, _ctx: &Ctx, h: &mut Hits) {
         ["api", endpoint, ..] => {
             if flag_value(&["-f", "--raw-field"])
                 .iter()
-                .any(|f| f.starts_with("body=@"))
+                .any(|f| f.strip_prefix("body=@").is_some_and(at_file_ref))
             {
                 h.add("gh-api-rawfield-body-literal-at");
             }
@@ -1712,6 +1935,33 @@ mod tests {
             }
             assert_ne!(r.action, Decision::Allow, "{}", r.id);
         }
+    }
+
+    /// The README's one-line description of this tool, the `loom-guard` row
+    /// of "The 2AM Logic Rig" table, states how many rules there are.
+    #[test]
+    fn readme_rig_row_states_the_rule_count() {
+        let readme = include_str!("../README.md");
+        let (_, rig) = readme
+            .split_once("### The 2AM Logic Rig")
+            .expect("README.md has no \"The 2AM Logic Rig\" section");
+        // The section runs to the next heading.
+        let rig = rig.split("\n#").next().unwrap();
+        let rows: Vec<&str> = rig
+            .lines()
+            .filter(|l| l.starts_with("| **[`loom-guard`]"))
+            .collect();
+        assert_eq!(rows.len(), 1, "want one loom-guard row in the rig table, found {rows:?}");
+        let row = rows[0];
+        // The count is the whole word before " rules": "1,062 rules" is not 62.
+        let (before, _) = row
+            .split_once(" rules")
+            .unwrap_or_else(|| panic!("no \"<count> rules\" in the rig row: {row}"));
+        let word = before.rsplit(' ').next().unwrap();
+        let stated: usize = word
+            .parse()
+            .unwrap_or_else(|_| panic!("no count before \" rules\" in the rig row: {row}"));
+        assert_eq!(stated, RULES.len(), "the README rig row's rule count against RULES.len()");
     }
 
     #[test]

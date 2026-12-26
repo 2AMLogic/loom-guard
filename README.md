@@ -20,7 +20,7 @@ Five composable tools for agent-driven software and hardware engineering — **[
 | **[`loom`](https://github.com/2AMLogic/loom)** | Forge loop — Rust-daemon worktree isolation, 4-lane label state machine, and adversarial PR review |
 | **[`anvil`](https://github.com/2AMLogic/anvil)** | Artifact convergence — filesystem-versioned multi-critic drafting and audit across 24 document skills |
 | **[`squad`](https://github.com/2AMLogic/squad)** | Cross-harness room — zero-daemon SQLite WAL chat, shared goals, and evidence-gated Science Cards |
-| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** *(this repo)* | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 58 rules) |
+| **[`loom-guard`](https://github.com/2AMLogic/loom-guard)** *(this repo)* | Shell referee — stateless Rust `PreToolUse` destructive-command guard (`brush-parser` AST, 62 rules) |
 | **[`repo`](https://github.com/2AMLogic/repo)** | Repository hygiene — audit, public-surface scrub, CI optimization, and release skills |
 
 ## Design
@@ -61,6 +61,15 @@ Five composable tools for agent-driven software and hardware engineering — **[
   mode can be set with `guards.modes.<rule-id>` or
   `LOOM_GUARD_MODE_<RULE_ID>` (non-alphanumerics become `_`). The catastrophic
   tier is never weakened by configuration.
+- `guards.forceScope` (`LOOM_FORCE_SCOPE`, `REPO_FORCE_SCOPE`) scopes the
+  force-op rules: `all`, the shipped default, records every force operation
+  as `force-op:all`; `off` records none; `protected` records one only when it
+  targets a protected branch (`force-op:protected`) or a target that names no
+  single branch (`force-op:detached`). A push with refspecs is judged by the
+  branches they name, `git push --force` with no refspec and `git reset
+  --hard` by the checked-out branch. Protected branches are `main`, `master`,
+  the branch `origin/HEAD` names and the one `LOOM_DEFAULT_BRANCH` names. The
+  scope does not reach the catastrophic tier.
 
 ## Rules
 
