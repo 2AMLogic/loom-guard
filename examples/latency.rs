@@ -54,7 +54,10 @@ fn build_fixture(fx: &Path) -> std::io::Result<()> {
         std::fs::write(gd.join("HEAD"), format!("ref: refs/heads/feature/{wt}\n"))?;
         std::fs::write(dir.join(".git"), format!("gitdir: {}\n", gd.display()))?;
     }
-    std::fs::create_dir_all(fx.join("out"))?;
+    let mirror = fx.join("out/mirror.git");
+    std::fs::create_dir_all(mirror.join("objects"))?;
+    std::fs::create_dir_all(mirror.join("refs"))?;
+    std::fs::write(mirror.join("HEAD"), "ref: refs/heads/topic\n")?;
     Ok(())
 }
 

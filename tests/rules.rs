@@ -306,7 +306,7 @@ fn force_push_uses_effective_flags() {
         ("--no-all --branches --force", Ask),
         ("--force --mirror --no-mirror origin main", Allow),
         ("--mirror --no-mirror --force origin main", Deny),
-        ("--mirror --no-force", Allow),
+        ("--mirror --no-force", Ask),
         ("--no-force --mirror", Ask),
         ("--force-if-includes origin main", Allow),
         ("--push-option --no-force --force origin main", Deny),
@@ -316,6 +316,139 @@ fn force_push_uses_effective_flags() {
     }
     check_push("--force --tags", REPO, &Probe, Allow);
     check_push("origin main +HEAD:refs/tags/latest", REPO, &Probe, Allow);
+}
+
+#[test]
+fn force_push_help_exits_before_selecting_refs() {
+    use Decision::{Allow, Ask};
+    for (args, decision) in [
+        ("--mirror -h", Allow),
+        ("-vh --mirror", Allow),
+        ("--mirror --help", Allow),
+        ("--mirror -o -h", Ask),
+        ("--mirror -oh", Ask),
+        ("--mirror -- -h", Ask), // The operand names the remote.
+    ] {
+        check_push(args, WT, &Probe, decision);
+    }
+}
+
+#[test]
+fn force_push_uses_the_selected_refspec() {
+    use Decision::{Allow, Ask, Deny};
+    let all = "'refs/heads/*:refs/heads/*'";
+    let forced_all = "'+refs/heads/*:refs/heads/*'";
+    let narrow = "'refs/heads/mai*:refs/heads/mai*'";
+    for (specs, decision) in [
+        (format!("{narrow} {forced_all}"), Allow),
+        (format!("{forced_all} {narrow}"), Ask),
+        (format!("main {forced_all}"), Allow),
+        (format!("{forced_all} HEAD:refs/heads/main"), Allow),
+        (format!("{all} +HEAD:refs/heads/main"), Deny),
+        (format!("+: {narrow}"), Allow),
+        (format!("{narrow} +:"), Allow),
+        (format!("{forced_all} :"), Ask),
+        // Git chooses the first pattern matching each local source, even
+        // when that pattern sends it to a different remote destination.
+        (format!("'refs/heads/mai*:refs/heads/archive*' {forced_all}"), Allow),
+        ("'refs/heads/mai*:refs/heads/archive*' +:".to_owned(), Allow),
+        (format!("'refs/tags/*:refs/tags/*' {forced_all}"), Ask),
+    ] {
+        check_push(&format!("origin {specs}"), WT, &OriginHead("main"), decision);
+    }
+}
+
+fn fixture_git(cwd: &std::path::Path, args: &[&str]) {
+    // A caller's Git directory, index, hooks or signing config must not reach the fixture.
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn force_push_from_a_bare_mirror() {
+    use loom_guard::FsProbe;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("loom-guard-mirror-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fixture_git(&dir, &["init", "--quiet", "source"]);
+    fixture_git(&dir, &["clone", "--quiet", "--mirror", "source", "mirror.git"]);
+
+    // Isolate the command-line flags from the clone's remote configuration.
+    fixture_git(&dir.join("mirror.git"), &["config", "--unset", "remote.origin.mirror"]);
+
+    // Similar directory names alone do not establish a repository.
+    fs::create_dir_all(dir.join("objects")).unwrap();
+    fs::create_dir_all(dir.join("refs")).unwrap();
+    fs::write(dir.join("HEAD"), "notes about refs/heads/main").unwrap();
+    check_push("--mirror", dir.to_str().unwrap(), &FsProbe, Decision::Allow);
+    for path in [dir.join("mirror.git"), dir.join("mirror.git/objects")] {
+        check_push("--mirror", path.to_str().unwrap(), &FsProbe, Decision::Ask);
+        check_push("--mirror --no-force", path.to_str().unwrap(), &FsProbe, Decision::Ask);
+        check_push("--mirror --no-mirror", path.to_str().unwrap(), &FsProbe, Decision::Allow);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn force_push_null_lease_uses_repository_object_format() {
+    use loom_guard::FsProbe;
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("loom-guard-lease-{}", std::process::id()));
+    for (format, width, other_width) in [("sha1", 40, 64), ("sha256", 64, 40)] {
+        let cwd = dir.join(format);
+        fs::create_dir_all(&cwd).unwrap();
+        fixture_git(
+            &cwd,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={format}"),
+            ],
+        );
+        fixture_git(&cwd, &["commit", "-q", "--allow-empty", "-m", "fixture"]);
+        // The other width can name a real branch and serve as its non-null expectation.
+        let refname = "0".repeat(other_width);
+        fixture_git(&cwd, &["branch", &refname]);
+        fixture_git(&cwd, &["worktree", "add", "-q", "--detach", "linked", "HEAD"]);
+        for checkout in [&cwd, &cwd.join("linked")] {
+            let path = checkout.to_str().unwrap();
+            for (expect, decision) in [
+                (String::new(), Decision::Allow),
+                ("0".repeat(width), Decision::Allow),
+                (refname.clone(), Decision::Deny),
+                ("HEAD".to_owned(), Decision::Deny),
+            ] {
+                check_push(
+                    &format!("--force-with-lease=main:{expect} origin main"),
+                    path,
+                    &FsProbe,
+                    decision,
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -32,7 +32,12 @@ its GitHub Release notes, so a tag cannot be released without one.
   negations. `-o --mirror` sends `--mirror` as a push option. A scoped
   lease and a leading `+` each apply to their own destination, and
   `--force-if-includes` requires a lease to affect the push. Negative
-  refspecs exclude remote refs even when a wildcard renames them.
+  refspecs exclude remote refs even when a wildcard renames them. The
+  guard recognizes a bare mirror clone and asks while mirror pruning can
+  still delete a remote-only branch. Exact mappings take precedence over
+  wildcards. The first wildcard matching each source determines its
+  destination and force setting. A lease expecting the full null object ID
+  can only create a ref, and push help exits before selecting refs.
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one

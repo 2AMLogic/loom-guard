@@ -25,7 +25,7 @@ pub mod rules;
 pub mod walk;
 
 pub use config::Config;
-pub use repo::{FsProbe, RepoInfo, RepoProbe};
+pub use repo::{FsProbe, PushRepo, RepoInfo, RepoProbe};
 pub use rules::{Mode, Rule, Tier, RULES};
 
 /// What the guard decided.

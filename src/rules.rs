@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Family, ForceScope};
-use crate::repo::{self, RepoInfo, RepoProbe};
+use crate::repo::{self, PushRepo, RepoInfo, RepoProbe};
 use crate::walk::{is_interpreter, Arg, Invocation, Stdin, Walk};
 use crate::Decision;
 
@@ -108,7 +108,7 @@ pub static RULES: &[Rule] = &[
     rule!("catastrophic:force-push-default", Catastrophic, Deny, Deny, None,
         "Force push to the default branch (main/master)."),
     rule!("catastrophic:force-push-default-implicit", Catastrophic, Ask, Ask, None,
-        "Force push that includes the default branch implicitly through the checked-out branch, --mirror, --all/--branches, the matching refspec `:` or a wildcard refspec."),
+        "Mirror push that can prune the default branch, or a force push that includes it implicitly through the checked-out branch, --all/--branches, the matching refspec `:` or a wildcard refspec."),
     rule!("catastrophic:gh-repo-delete", Catastrophic, Deny, Deny, None,
         "Deletes a GitHub repository."),
     // --- bash catastrophic-pattern lineage, now log ------------------------
@@ -286,9 +286,9 @@ impl<'a> Ctx<'a> {
     /// `b` is a protected branch of the checkout `info` describes: `main`,
     /// `master`, the one `origin/HEAD` names, or the one
     /// `LOOM_DEFAULT_BRANCH` names. Read by the `protected` force scope only.
-    fn protected(&self, b: &str, info: Option<&RepoInfo>) -> bool {
+    fn protected(&self, b: &str, default: Option<&str>) -> bool {
         matches!(b, "main" | "master")
-            || info.is_some_and(|r| r.is_default(b))
+            || default == Some(b)
             || self.env.get("LOOM_DEFAULT_BRANCH").is_some_and(|d| d == b)
     }
 }
@@ -1074,6 +1074,10 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         return;
     };
     let rest = &args[i + 1..];
+    if sub == "push" {
+        git_push(rest, cwd.as_deref(), ctx, h);
+        return;
+    }
     let has = |f: &str| rest.iter().any(|a| a.is(f));
     let short_has = |c: char| {
         rest.iter()
@@ -1094,54 +1098,10 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             }
         };
     match sub {
-        "push" => {
-            let (options, operands) = push_args(rest);
-            let refspecs = operands.get(1..).unwrap_or_default();
-            let requests_force = options.force
-                || options.lease_all
-                || !options.leases.is_empty()
-                || refspecs
-                    .iter()
-                    .filter_map(|a| a.as_str())
-                    .any(|s| s.starts_with('+'));
-            if !requests_force {
-                return;
-            }
-            // Git rejects these combinations before selecting any remote ref.
-            if (options.mirror || options.all)
-                && (!refspecs.is_empty() || options.tags || (options.mirror && options.all))
-            {
-                return;
-            }
-
-            let info = repo_info.as_ref();
-            let default_push = |branch: &str| options.default_push(branch, refspecs, info);
-            let decision = match info.and_then(|r| r.default_branch.as_deref()) {
-                Some(branch) => default_push(branch),
-                None => default_push("main").max(default_push("master")),
-            };
-            match decision {
-                Decision::Deny => {
-                    h.add("catastrophic:force-push-default");
-                    return;
-                }
-                Decision::Ask => {
-                    h.add("catastrophic:force-push-default-implicit");
-                    return;
-                }
-                Decision::Allow => {}
-            }
-            // The refspecs name the destination; with none, git pushes the
-            // checked-out branch.
-            if refspecs.is_empty() {
-                force_op(ctx, h, &[Target::Current], info, cwd.is_none());
-            } else {
-                let targets: Vec<Target> = refspecs.iter().map(|a| refspec_target(a)).collect();
-                force_op(ctx, h, &targets, info, cwd.is_none());
-            }
-        }
         "reset" if has("--hard") => {
-            force_op(ctx, h, &[Target::Current], repo_info.as_ref(), cwd.is_none());
+            let current = repo_info.as_ref().and_then(|r| r.branch.as_deref());
+            let default = repo_info.as_ref().and_then(|r| r.default_branch.as_deref());
+            force_op(ctx, h, &[Target::Current], current, default, cwd.is_none());
         }
         "clean" => {
             let force = has("--force") || short_has('f');
@@ -1241,6 +1201,55 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
     }
 }
 
+fn git_push(rest: &[Arg], cwd: Option<&str>, ctx: &Ctx, h: &mut Hits) {
+    let Some((options, operands)) = push_args(rest) else {
+        return;
+    };
+    let refspecs = operands.get(1..).unwrap_or_default();
+    let requests_force = options.mirror
+        || options.force
+        || options.lease_all
+        || !options.leases.is_empty()
+        || refspecs
+            .iter()
+            .filter_map(|a| a.as_str())
+            .any(|s| s.starts_with('+'));
+    if !requests_force {
+        return;
+    }
+    // Git rejects these combinations before selecting any remote ref.
+    if (options.mirror || options.all)
+        && (!refspecs.is_empty() || options.tags || (options.mirror && options.all))
+    {
+        return;
+    }
+    let need_oid_width = options
+        .leases
+        .iter()
+        .any(|(_, expect)| expect.is_some_and(possible_null_oid));
+    let repo = cwd.and_then(|path| ctx.probe.push_repo(path, need_oid_width));
+    let default = repo.as_ref().and_then(|r| r.default_branch.as_deref());
+    let decide = |branch: &str| options.default_push(branch, refspecs, repo.as_ref());
+    let decision = match default {
+        Some(branch) => decide(branch),
+        None => decide("main").max(decide("master")),
+    };
+    match decision {
+        Decision::Deny => h.add("catastrophic:force-push-default"),
+        Decision::Ask => h.add("catastrophic:force-push-default-implicit"),
+        Decision::Allow => {
+            let current = repo.as_ref().and_then(|r| r.branch.as_deref());
+            let targets: Vec<_> = refspecs.iter().map(|a| refspec_target(a)).collect();
+            let targets = if targets.is_empty() {
+                &[Target::Current]
+            } else {
+                targets.as_slice()
+            };
+            force_op(ctx, h, targets, current, default, cwd.is_none());
+        }
+    }
+}
+
 #[derive(Default)]
 struct PushOptions<'a> {
     force: bool,
@@ -1250,11 +1259,11 @@ struct PushOptions<'a> {
     lease_all: bool,
     // Named leases precede the blanket lease. An empty expectation permits
     // creating a missing ref, but cannot replace an existing one.
-    leases: Vec<(&'a str, bool)>,
+    leases: Vec<(&'a str, Option<&'a str>)>,
 }
 
 /// Parse options in order, consuming values even when they look like options.
-fn push_args(rest: &[Arg]) -> (PushOptions<'_>, Vec<&Arg>) {
+fn push_args(rest: &[Arg]) -> Option<(PushOptions<'_>, Vec<&Arg>)> {
     let mut options = PushOptions::default();
     let mut operands = Vec::new();
     let mut args = rest.iter();
@@ -1264,6 +1273,9 @@ fn push_args(rest: &[Arg]) -> (PushOptions<'_>, Vec<&Arg>) {
                 operands.extend(args);
                 break;
             }
+            Some(
+                "--help" | "--help-all" | "--git-completion-helper" | "--git-completion-helper-all",
+            ) => return None,
             Some("--mirror" | "--no-mirror") => {
                 // Git sets (or clears) the mirror and force bits together.
                 options.mirror = arg.is("--mirror");
@@ -1285,10 +1297,10 @@ fn push_args(rest: &[Arg]) -> (PushOptions<'_>, Vec<&Arg>) {
             }
             Some(long) if long.starts_with("--") => {
                 if let Some(lease) = long.strip_prefix("--force-with-lease=") {
-                    let (name, can_replace) = lease
+                    let named = lease
                         .split_once(':')
-                        .map_or((lease, true), |(name, expect)| (name, !expect.is_empty()));
-                    options.leases.push((name, can_replace));
+                        .map_or((lease, None), |(name, expect)| (name, Some(expect)));
+                    options.leases.push(named);
                 }
             }
             Some(short) if arg.is_option() => {
@@ -1301,40 +1313,52 @@ fn push_args(rest: &[Arg]) -> (PushOptions<'_>, Vec<&Arg>) {
                 } else {
                     short
                 };
+                if flags.contains('h') {
+                    return None;
+                }
                 options.force |= flags.contains('f');
             }
             _ if !arg.is_option() => operands.push(arg),
             _ => {}
         }
     }
-    (options, operands)
+    Some((options, operands))
+}
+
+fn possible_null_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b == b'0')
 }
 
 impl PushOptions<'_> {
     /// Git accepts a lease on a branch as main, heads/main or refs/heads/main.
-    fn forces_branch(&self, branch: &str, full_ref: &str) -> bool {
-        self.force
-            || self
-                .leases
-                .iter()
-                .find(|(name, _)| {
-                    *name == branch
-                        || *name == full_ref
-                        || name.strip_prefix("heads/") == Some(branch)
-                })
-                .map_or(self.lease_all, |(_, can_replace)| *can_replace)
+    fn forces_branch(&self, branch: &str, full_ref: &str, oid_hex_len: Option<usize>) -> bool {
+        if self.force {
+            return true;
+        }
+        let named = self.leases.iter().find(|(name, _)| {
+            *name == branch || *name == full_ref || name.strip_prefix("heads/") == Some(branch)
+        });
+        match named {
+            None => self.lease_all,
+            Some((_, None)) => true,
+            Some((_, Some(""))) => false,
+            Some((_, Some(oid))) if possible_null_oid(oid) => {
+                // At the repository's full width this expects an absent ref.
+                oid_hex_len.is_some_and(|width| width != oid.len())
+            }
+            Some(_) => true,
+        }
     }
 
     /// The strongest enforced decision for one possible default destination.
-    fn default_push(&self, branch: &str, refspecs: &[&Arg], info: Option<&RepoInfo>) -> Decision {
+    fn default_push(&self, branch: &str, refspecs: &[&Arg], repo: Option<&PushRepo>) -> Decision {
         let full_ref = format!("refs/heads/{branch}");
-        let forced = self.forces_branch(branch, &full_ref);
-        let checked_out = info.and_then(|r| r.branch.as_deref()) == Some(branch);
+        let forced = self.forces_branch(branch, &full_ref, repo.and_then(|r| r.oid_hex_len));
+        let checked_out = repo.and_then(|r| r.branch.as_deref()) == Some(branch);
         if refspecs.is_empty() {
-            return if forced
-                && info.is_some()
-                && !self.tags
-                && (self.mirror || self.all || checked_out)
+            // Mirror pruning can remove a remote-only branch even after --no-force.
+            return if repo.is_some()
+                && (self.mirror || (forced && !self.tags && (self.all || checked_out)))
             {
                 Decision::Ask
             } else {
@@ -1342,46 +1366,93 @@ impl PushOptions<'_> {
             };
         }
 
-        // For push, Git filters the remote ref list. This applies even when
-        // the positive refspec maps differently named source and destination refs.
-        if refspecs
-            .iter()
-            .filter_map(|a| a.as_str()?.strip_prefix('^'))
-            .any(|negative| ref_matches(negative, &full_ref))
+        let words = || refspecs.iter().filter_map(|a| a.as_str());
+        if words()
+            .filter_map(|s| s.strip_prefix('^'))
+            .any(|pat| ref_matches(pat, &full_ref))
         {
             return Decision::Allow;
         }
-        let mut decision = Decision::Allow;
-        for arg in refspecs {
-            let word = arg.as_str().unwrap_or_default();
-            if word.starts_with('^') || !(forced || word.starts_with('+')) {
+
+        // Preserve the current-branch rule for an unresolved destination.
+        if checked_out && forced && refspecs.iter().any(|a| a.as_str().is_none()) {
+            return Decision::Deny;
+        }
+
+        // Git reserves exact destinations first, then picks the first wildcard
+        // matching each source. The matching refspec (:) is the fallback.
+        let mut exact = None;
+        let mut prior_patterns: Vec<&str> = Vec::new();
+        let mut wildcard = Decision::Allow;
+        let mut matching_forced = false;
+        for word in words().filter(|s| !s.starts_with('^')) {
+            let force = forced || word.starts_with('+');
+            let spec = word.strip_prefix('+').unwrap_or(word);
+            if spec == ":" {
+                matching_forced |= force;
                 continue;
             }
-            let spec = word.strip_prefix('+').unwrap_or(word);
-            let dst = spec.split_once(':').map_or(spec, |(_, dst)| dst);
-            // Keep the existing explicit deny for `:` or an unresolved
-            // destination on the checked-out default branch.
-            if dst == branch || dst == full_ref || (dst.is_empty() && checked_out) {
-                return Decision::Deny;
+            let (src, dst) = spec.split_once(':').unwrap_or((spec, spec));
+            if src.contains('*') {
+                if force
+                    && repo.is_some()
+                    && selects_destination(src, dst, &full_ref, &prior_patterns)
+                {
+                    wildcard = Decision::Ask;
+                }
+                prior_patterns.push(src);
+                continue;
             }
-            if (dst == "HEAD" && checked_out)
-                || (info.is_some() && (spec == ":" || ref_matches(dst, &full_ref)))
-            {
-                decision = Decision::Ask;
+            let strength = if dst == branch || dst == full_ref || (dst.is_empty() && checked_out) {
+                Decision::Deny
+            } else if dst == "HEAD" && checked_out {
+                Decision::Ask
+            } else {
+                continue;
+            };
+            if exact.is_some() {
+                // Git rejects a second explicit source for the same destination.
+                return Decision::Allow;
             }
+            exact = Some(if force { strength } else { Decision::Allow });
         }
-        decision
+        if let Some(decision) = exact {
+            return decision;
+        }
+        if matching_forced
+            && repo.is_some()
+            && !prior_patterns.iter().any(|p| ref_matches(p, &full_ref))
+        {
+            // Preserve the explicit deny for a forced ':' from the default branch.
+            if checked_out {
+                Decision::Deny
+            } else {
+                Decision::Ask
+            }
+        } else {
+            wildcard
+        }
     }
 }
 
-/// A refspec names a ref literally or with one `*`, which can span slashes.
+/// Invert the destination pattern to find the source. Git only uses this
+/// mapping for that source if no earlier wildcard has already mapped it.
+fn selects_destination(src: &str, dst: &str, destination: &str, earlier: &[&str]) -> bool {
+    let Some(stem) = wildcard_capture(dst, destination) else {
+        return false;
+    };
+    let source = src.replacen('*', stem, 1);
+    !earlier.iter().any(|pat| ref_matches(pat, &source))
+}
+
+/// The part of a ref consumed by the single wildcard, including any slashes.
+fn wildcard_capture<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    let (before, after) = pattern.split_once('*')?;
+    name.strip_prefix(before)?.strip_suffix(after)
+}
+
 fn ref_matches(pattern: &str, name: &str) -> bool {
-    match pattern.split_once('*') {
-        Some((before, after)) => name
-            .strip_prefix(before)
-            .is_some_and(|rest| rest.ends_with(after)),
-        None => pattern == name,
-    }
+    pattern == name || wildcard_capture(pattern, name).is_some()
 }
 
 /// Find the first positional and any help flag before the pathspec separator,
@@ -1597,17 +1668,17 @@ fn force_op(
     ctx: &Ctx,
     h: &mut Hits,
     targets: &[Target],
-    info: Option<&RepoInfo>,
+    current: Option<&str>,
+    default: Option<&str>,
     cwd_unknown: bool,
 ) {
     match ctx.cfg.force_scope {
         ForceScope::Off => {}
         ForceScope::All => h.add("force-op:all"),
         ForceScope::Protected => {
-            let current = info.and_then(|r| r.branch.as_deref());
             let protected = |t: &Target| match t {
-                Target::Branch(b) => ctx.protected(b, info),
-                Target::Current => current.is_some_and(|b| ctx.protected(b, info)),
+                Target::Branch(b) => ctx.protected(b, default),
+                Target::Current => current.is_some_and(|b| ctx.protected(b, default)),
                 Target::Unresolved => false,
             };
             let unresolved = |t: &Target| {

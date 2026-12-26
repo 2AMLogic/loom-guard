@@ -1,13 +1,14 @@
 //! What the guard needs to know about the git checkout a path is in.
 //!
 //! This is the only filesystem access evaluation makes: a few `stat`s walking
-//! up from a path, and reading the small `.git` / `HEAD` files. No `git`
-//! process is spawned (the bash guard's `git rev-parse` calls were a large
+//! up from a path and reading local Git metadata. A lease that might expect
+//! a null object ID also needs the object format from the common Git config.
+//! No `git` process is spawned (the bash guard's `git rev-parse` calls were a large
 //! share of its latency). Callers can supply their own [`RepoProbe`], which is
 //! how the tests run without a disk fixture.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The checkout a path lies in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,12 +42,37 @@ impl RepoInfo {
     }
 }
 
+/// Ref metadata for a push, which can run with or without a worktree.
+pub struct PushRepo {
+    pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    /// Full object ID width in hex digits, when the format is known.
+    pub oid_hex_len: Option<usize>,
+}
+
+impl From<RepoInfo> for PushRepo {
+    fn from(info: RepoInfo) -> Self {
+        Self {
+            branch: info.branch,
+            default_branch: info.default_branch,
+            oid_hex_len: Some(40),
+        }
+    }
+}
+
 /// Answers "which checkout is this path in?".
 pub trait RepoProbe {
     /// `path` is absolute and lexically normalized; it need not exist. The
     /// returned `toplevel` and `primary` are physical paths, whatever way
     /// `path` is spelled.
     fn repo_of(&self, path: &str) -> Option<RepoInfo>;
+
+    /// Ref metadata for the repository Git discovers at `path`. Checkout-only
+    /// probes model a SHA-1 repository unless they supply another format.
+    /// The caller only requests an OID width for a possible null lease expectation.
+    fn push_repo(&self, path: &str, _read_oid_width: bool) -> Option<PushRepo> {
+        self.repo_of(path).map(Into::into)
+    }
 
     /// Whether `path` exists (used to tell `git checkout <path>` from
     /// `git checkout <branch>`, and a file operand of `sed -i ''` from a
@@ -105,46 +131,156 @@ impl RepoProbe for FsProbe {
     }
 
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {
-        let physical = self.physical(path);
-        let mut cur = Path::new(&physical);
-        loop {
-            let dotgit = cur.join(".git");
+        let git = GitDir::discover(&self.physical(path), false)?;
+        let top = git.root.to_string_lossy().into_owned();
+        // <primary>/.git/worktrees/<name> → <primary>
+        let primary = if git.linked {
+            git.dir.parent()?.parent()?.parent()?
+        } else {
+            &git.root
+        };
+        Some(RepoInfo {
+            branch: read_branch(&git.dir.join("HEAD")),
+            default_branch: read_default_branch(&primary.join(".git")),
+            primary: primary.to_string_lossy().into_owned(),
+            managed_worktrees: has_managed_worktrees(primary),
+            is_primary: !git.linked,
+            toplevel: top,
+        })
+    }
+
+    fn push_repo(&self, path: &str, read_oid_width: bool) -> Option<PushRepo> {
+        let git = GitDir::discover(&self.physical(path), true)?;
+        let commondir = git.dir.join("commondir");
+        let common = if git.linked && commondir.is_file() {
+            git.dir.join(fs::read_to_string(commondir).ok()?.trim_end())
+        } else {
+            git.dir.clone()
+        };
+        Some(PushRepo {
+            branch: read_branch(&git.dir.join("HEAD")),
+            default_branch: read_default_branch(&common),
+            oid_hex_len: if read_oid_width {
+                oid_hex_len(&common)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+struct GitDir {
+    root: PathBuf,
+    dir: PathBuf,
+    linked: bool,
+}
+
+impl GitDir {
+    fn discover(physical: &str, include_bare: bool) -> Option<Self> {
+        for root in Path::new(physical).ancestors() {
+            let dotgit = root.join(".git");
             if let Ok(meta) = fs::symlink_metadata(&dotgit) {
-                let top = cur.to_string_lossy().into_owned();
-                if meta.is_dir() {
-                    return Some(RepoInfo {
-                        branch: read_branch(&dotgit.join("HEAD")),
-                        managed_worktrees: has_managed_worktrees(cur),
-                        default_branch: read_default_branch(&dotgit),
-                        primary: top.clone(),
-                        is_primary: true,
-                        toplevel: top,
-                    });
-                }
-                // A linked worktree: `.git` is a file `gitdir: <common>/worktrees/<name>`.
-                let gitdir = fs::read_to_string(&dotgit).ok()?;
-                let gitdir = gitdir.strip_prefix("gitdir:")?.trim();
-                let gitdir = if Path::new(gitdir).is_absolute() {
-                    Path::new(gitdir).to_path_buf()
+                let linked = !meta.is_dir();
+                let dir = if linked {
+                    let pointer = fs::read_to_string(dotgit).ok()?;
+                    root.join(pointer.strip_prefix("gitdir:")?.trim())
                 } else {
-                    cur.join(gitdir)
+                    dotgit
                 };
-                let branch = read_branch(&gitdir.join("HEAD"));
-                // <primary>/.git/worktrees/<name> → <primary>
-                let primary_path = gitdir.parent()?.parent()?.parent()?;
-                let primary = primary_path.to_string_lossy().into_owned();
-                return Some(RepoInfo {
-                    toplevel: top,
-                    managed_worktrees: has_managed_worktrees(primary_path),
-                    default_branch: read_default_branch(&primary_path.join(".git")),
-                    primary,
-                    is_primary: false,
-                    branch,
+                return Some(Self {
+                    root: root.into(),
+                    dir,
+                    linked,
                 });
             }
-            cur = cur.parent()?;
+            if include_bare
+                && root.join("objects").is_dir()
+                && root.join("refs").is_dir()
+                && valid_head(&root.join("HEAD"))
+            {
+                return Some(Self {
+                    root: root.into(),
+                    dir: root.into(),
+                    linked: false,
+                });
+            }
         }
+        None
     }
+}
+
+fn valid_head(path: &Path) -> bool {
+    path.is_file()
+        && fs::read_to_string(path).is_ok_and(|s| {
+            let head = s.trim_end();
+            head.strip_prefix("ref:")
+                .is_some_and(|r| r.trim_start().starts_with("refs/"))
+                || (matches!(head.len(), 40 | 64) && head.bytes().all(|c| c.is_ascii_hexdigit()))
+        })
+}
+
+fn oid_hex_len(common: &Path) -> Option<usize> {
+    // Git reads the repository format from the common config itself, without
+    // following includes. SHA-1 is the default when no format is declared.
+    let path = common.join("config");
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(40),
+        _ => return None,
+    }
+    let bytes = fs::read(path).ok()?;
+    config_oid_hex_len(&String::from_utf8_lossy(&bytes))
+}
+
+fn config_oid_hex_len(config: &str) -> Option<usize> {
+    let mut extensions = false;
+    let mut width = Some(40);
+    let mut logical = String::new();
+    let mut quoted = false;
+    for part in config.trim_start_matches('\u{feff}').lines() {
+        // A trailing unescaped backslash continues a value across lines.
+        // Comments end a line even if the comment itself ends in a backslash.
+        let mut escaped = false;
+        for c in part.chars() {
+            if escaped {
+                logical.push('\\');
+                logical.push(c);
+                escaped = false;
+            } else {
+                match c {
+                    '\\' => escaped = true,
+                    '#' | ';' if !quoted => break,
+                    '"' => {
+                        quoted = !quoted;
+                        logical.push(c);
+                    }
+                    _ => logical.push(c),
+                }
+            }
+        }
+        if escaped {
+            continue;
+        }
+        let mut assignment = logical.trim_start();
+        if let Some(header) = assignment.strip_prefix('[') {
+            let (name, rest) = header.split_once(']')?;
+            extensions = name.eq_ignore_ascii_case("extensions");
+            assignment = rest.trim_start();
+        }
+        if extensions {
+            if let Some((key, value)) = assignment.split_once('=') {
+                if key.trim_end().eq_ignore_ascii_case("objectformat") {
+                    width = match value.trim().replace('"', "").as_str() {
+                        "sha1" => Some(40),
+                        "sha256" => Some(64),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        logical.clear();
+    }
+    width
 }
 
 fn read_branch(head: &Path) -> Option<String> {
@@ -208,6 +344,17 @@ pub fn is_within(path: &str, dir: &str) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn object_format_comes_from_the_extensions_section() {
+        assert_eq!(config_oid_hex_len("[remote \"extensions\"]\nobjectFormat = sha256"), Some(40));
+        assert_eq!(config_oid_hex_len("[EXTENSIONS] objectFormat = \"sha256\" # note"), Some(64));
+        assert_eq!(
+            config_oid_hex_len("# comment\\\n[extensions]\nobjectformat = sha\\\n256"),
+            Some(64)
+        );
+        assert_eq!(config_oid_hex_len("[extensions]\nobjectformat=unknown"), None);
+    }
 
     #[test]
     fn default_branch_comes_from_origin_head() {

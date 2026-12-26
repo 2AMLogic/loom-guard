@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 
 use loom_guard::config::Config;
 use loom_guard::{
-    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict,
+    evaluate_with, Decision, ParseStatus, PushRepo, RepoInfo, RepoProbe, Request, Tier, Verdict,
 };
 
 #[path = "support/corpus_decode.rs"]
@@ -98,6 +98,7 @@ impl Fixture {
             format!("{}/link-to-out", outside()),
             format!("{}/sub", repo()),
             format!("{}/d", outside()),
+            format!("{}/mirror.git", outside()),
         ] {
             exists.insert(p);
         }
@@ -157,6 +158,17 @@ impl RepoProbe for Fixture {
             }
         }
         None
+    }
+
+    fn push_repo(&self, path: &str, _read_oid_width: bool) -> Option<PushRepo> {
+        if path == format!("{}/mirror.git", outside()) {
+            return Some(PushRepo {
+                branch: Some("topic".into()),
+                default_branch: None,
+                oid_hex_len: Some(40),
+            });
+        }
+        self.repo_of(path).map(Into::into)
     }
 
     /// Fixture paths, plus the standard system directories every host has.
