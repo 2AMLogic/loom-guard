@@ -449,9 +449,8 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     if crate::walk::SHELLS.contains(&name)
         && inv
             .piped_from
-            .iter()
-            .chain(&inv.piped_from_alternatives)
-            .any(|f| f == "curl" || f == "wget")
+            .as_deref()
+            .is_some_and(|f| f == "curl" || f == "wget")
     {
         h.add("catastrophic:curl-pipe-shell");
     }
