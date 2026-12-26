@@ -598,7 +598,9 @@ fn force_push_resolves_local_source_ref_namespace() {
         &FsProbe,
         Deny,
     );
-    fixture_git(dir, &["tag", "HEAD", "refs/heads/topic"]);
+    // Newer Git rejects a tag command with the name HEAD. The ref itself
+    // remains valid, so construct the fully qualified test ref directly.
+    fixture_git(dir, &["update-ref", "refs/tags/HEAD", "refs/heads/topic"]);
     check_push("--force origin HEAD", dir.to_str().unwrap(), &FsProbe, Ask);
 }
 
