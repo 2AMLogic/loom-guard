@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T11:30:42Z (snapshot; compare against live labels)_
+_Generated: 2026-12-26T16:26:40Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#133**: fix: ask for a force push of every branch (--mirror, --all, refspecs) *(held: champion merge-risk hold)*
+- **#71**: fix: carry a here-string's fd and judge a here-document on any fd *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -24,13 +24,14 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#152**: Track function definitions separately on return and fallthrough by exit status
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#152**: Track function definitions separately on return and fallthrough by exit status
+- **#154**: A command substitution inside `$(( ))`, `[[ ]]` or `${x%…}` is never judged
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -46,6 +47,7 @@ Issues currently being built (`loom:building`).
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule
 - **#128**: A force push of all branches (--all, --mirror) reaches the default branch without a catastrophic-tier match
+- **#146**: Record Loom's disk-wide find deny rule (loom#17847) for the Rust guard
 
 ## PRs Awaiting Review
 
@@ -57,7 +59,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#133**: fix: ask for a force push of every branch (--mirror, --all, refspecs) — closes #128 *(held: champion merge-risk hold)*
+- **#71**: fix: carry a here-string's fd and judge a here-document on any fd — closes #67 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -67,6 +69,9 @@ Issues carrying `loom:curated`.
 - **#75**: A shell function's body is walked without the caller's stdin, so a shell inside it is never fed *(curated)*
 - **#91**: A download piped into a shell behind ssh does not fire the pipe-to-shell rule *(curated)*
 - **#128**: A force push of all branches (--all, --mirror) reaches the default branch without a catastrophic-tier match *(curated)*
+- **#146**: Record Loom's disk-wide find deny rule (loom#17847) for the Rust guard *(curated)*
+- **#152**: Track function definitions separately on return and fallthrough by exit status *(curated)*
+- **#154**: A command substitution inside `$(( ))`, `[[ ]]` or `${x%…}` is never judged *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -83,13 +88,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 1 |
 | Very important | 1 |
-| Important | 0 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 4 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 5 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 4 |
+| Curated | 7 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
