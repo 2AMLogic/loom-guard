@@ -56,7 +56,7 @@ has a left-shift case and a control. Four rows end in the encoded catastrophic
 command and expect its deny. The other four end in a read of a fixture
 variable, which records in log mode whether the walker reached the last line.
 
-The 24 `loom-guard#128` rows
+The 43 `loom-guard#128` rows
 ([loom-guard#128](https://github.com/2AMLogic/loom-guard/issues/128)) are
 `git push` forms that update the default branch without naming it. From a
 feature worktree, each asks: `--mirror` alone, with a force flag and with
@@ -71,7 +71,10 @@ force flag; the two `+` rows break inside the quotes, where a space leaves a
 destination no ref matches. Five more controls stay allowed: a `+` on another
 refspec leaves `:` and a wildcard unforced, `--force-if-includes` without a
 lease does not force `--all`, and the value of `--push-option` or `-o` is not
-an option.
+an option. The remaining rows cover flag order, leases scoped to a remote
+destination, and exclusions on matching or remapped destination names. The
+fixture has no `origin/HEAD`, so its exclusion controls account for both
+fallback names, `main` and `master`.
 
 The sixteen `loom-guard#129` rows hold the line between a file reference and
 a mention after `@` in a `gh` body (`--body`, `-b` and `-f body=`), for each

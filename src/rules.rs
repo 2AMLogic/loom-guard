@@ -108,7 +108,7 @@ pub static RULES: &[Rule] = &[
     rule!("catastrophic:force-push-default", Catastrophic, Deny, Deny, None,
         "Force push to the default branch (main/master)."),
     rule!("catastrophic:force-push-default-implicit", Catastrophic, Ask, Ask, None,
-        "Force push that updates the default branch (main/master) without naming it: no refspec while it is checked out, or every branch at once (--mirror, --all, --branches, the refspec `:` or a `*` pattern)."),
+        "Force push that includes the default branch implicitly through the checked-out branch, --mirror, --all/--branches, the matching refspec `:` or a wildcard refspec."),
     rule!("catastrophic:gh-repo-delete", Catastrophic, Deny, Deny, None,
         "Deletes a GitHub repository."),
     // --- bash catastrophic-pattern lineage, now log ------------------------
@@ -1096,76 +1096,48 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     match sub {
         "push" => {
             let (options, operands) = push_args(rest);
-            let given = |f: &str| options.contains(&f);
-            // `--mirror` force-updates every ref, force flag or not.
-            let mirror = given("--mirror");
-            // Whether the options alone let a push replace a remote branch.
-            let forces = mirror
-                || options.iter().any(|t| {
-                    *t == "--force"
-                        || t.starts_with("--force-with-lease")
-                        || (!t.starts_with("--") && t[1..].contains('f'))
-                });
-            // `--force-if-includes` forces nothing by itself, so it does not
-            // count for the refspecs that name no branch, below.
-            let force_flag = forces || given("--force-if-includes");
-            let refspecs = operands.get(1..).unwrap_or(&[]);
-            let words: Vec<&str> = refspecs.iter().map(|a| a.as_str().unwrap_or("")).collect();
-            let force = force_flag || words.iter().any(|r| r.starts_with('+'));
-            if !force {
+            let refspecs = operands.get(1..).unwrap_or_default();
+            let requests_force = options.force
+                || options.lease_all
+                || !options.leases.is_empty()
+                || refspecs
+                    .iter()
+                    .filter_map(|a| a.as_str())
+                    .any(|s| s.starts_with('+'));
+            if !requests_force {
                 return;
             }
-            let current = repo_info.as_ref().and_then(|r| r.branch.clone());
-            let dests: Vec<Option<String>> = words
-                .iter()
-                .map(|r| {
-                    let r = r.trim_start_matches('+');
-                    let dst = r.rsplit_once(':').map_or(r, |(_, d)| d);
-                    let dst = dst.strip_prefix("refs/heads/").unwrap_or(dst);
-                    if dst == "HEAD" || dst.is_empty() {
-                        current.clone()
-                    } else {
-                        Some(dst.to_owned())
-                    }
-                })
-                .collect();
-            let is_default = |b: &Option<String>| {
-                b.as_deref()
-                    .is_some_and(|b| default_branch(repo_info.as_ref(), b))
-            };
-            let explicit_default = words
-                .iter()
-                .zip(&dests)
-                .any(|(r, d)| !r.trim_start_matches('+').ends_with("HEAD") && is_default(d));
-            if explicit_default {
-                h.add("catastrophic:force-push-default");
-                return;
-            }
-            // A push of every branch updates the default branch without
-            // naming it, whatever is checked out. That is known only inside
-            // a repository; elsewhere git itself fails.
-            // A `+` forces its own refspec only.
-            let every_branch = repo_info.as_ref().is_some_and(|r| {
-                mirror
-                    || (forces && (given("--all") || given("--branches")))
-                    || words.iter().any(|refspec| {
-                        (forces || refspec.starts_with('+')) && reaches_default_branch(refspec, r)
-                    })
-            });
-            if dests.iter().any(is_default)
-                || every_branch
-                || (words.is_empty() && is_default(&current))
+            // Git rejects these combinations before selecting any remote ref.
+            if (options.mirror || options.all)
+                && (!refspecs.is_empty() || options.tags || (options.mirror && options.all))
             {
-                h.add("catastrophic:force-push-default-implicit");
                 return;
+            }
+
+            let info = repo_info.as_ref();
+            let default_push = |branch: &str| options.default_push(branch, refspecs, info);
+            let decision = match info.and_then(|r| r.default_branch.as_deref()) {
+                Some(branch) => default_push(branch),
+                None => default_push("main").max(default_push("master")),
+            };
+            match decision {
+                Decision::Deny => {
+                    h.add("catastrophic:force-push-default");
+                    return;
+                }
+                Decision::Ask => {
+                    h.add("catastrophic:force-push-default-implicit");
+                    return;
+                }
+                Decision::Allow => {}
             }
             // The refspecs name the destination; with none, git pushes the
             // checked-out branch.
             if refspecs.is_empty() {
-                force_op(ctx, h, &[Target::Current], repo_info.as_ref(), cwd.is_none());
+                force_op(ctx, h, &[Target::Current], info, cwd.is_none());
             } else {
                 let targets: Vec<Target> = refspecs.iter().map(|a| refspec_target(a)).collect();
-                force_op(ctx, h, &targets, repo_info.as_ref(), cwd.is_none());
+                force_op(ctx, h, &targets, info, cwd.is_none());
             }
         }
         "reset" if has("--hard") => {
@@ -1269,38 +1241,68 @@ fn default_branch(info: Option<&RepoInfo>, b: &str) -> bool {
     }
 }
 
-/// The options and operands of `git push`. An option's value is neither,
-/// however it is spelled: `-o --mirror` sends the push option `--mirror`.
-fn push_args(rest: &[Arg]) -> (Vec<&str>, Vec<&Arg>) {
-    let mut options = Vec::new();
+#[derive(Default)]
+struct PushOptions<'a> {
+    force: bool,
+    mirror: bool,
+    all: bool,
+    tags: bool,
+    lease_all: bool,
+    // Named leases precede the blanket lease. An empty expectation permits
+    // creating a missing ref, but cannot replace an existing one.
+    leases: Vec<(&'a str, bool)>,
+}
+
+/// Parse options in order, consuming values even when they look like options.
+fn push_args(rest: &[Arg]) -> (PushOptions<'_>, Vec<&Arg>) {
+    let mut options = PushOptions::default();
     let mut operands = Vec::new();
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            Some("--") => operands.extend(args.by_ref()),
+            Some("--") => {
+                operands.extend(args);
+                break;
+            }
+            Some("--mirror" | "--no-mirror") => {
+                // Git sets (or clears) the mirror and force bits together.
+                options.mirror = arg.is("--mirror");
+                options.force = options.mirror;
+            }
+            Some("--force" | "--no-force") => options.force = arg.is("--force"),
+            Some("--all" | "--branches") => options.all = true,
+            Some("--no-all" | "--no-branches") => options.all = false,
+            Some("--tags" | "--no-tags") => options.tags = arg.is("--tags"),
+            Some("--force-with-lease") => options.lease_all = true,
+            Some("--no-force-with-lease") => {
+                options.lease_all = false;
+                options.leases.clear();
+            }
+            Some(
+                "--push-option" | "--repo" | "--receive-pack" | "--exec" | "--recurse-submodules",
+            ) => {
+                args.next();
+            }
             Some(long) if long.starts_with("--") => {
-                options.push(long);
-                if matches!(
-                    long,
-                    "--push-option"
-                        | "--repo"
-                        | "--receive-pack"
-                        | "--exec"
-                        | "--recurse-submodules"
-                ) {
-                    args.next();
+                if let Some(lease) = long.strip_prefix("--force-with-lease=") {
+                    let (name, can_replace) = lease
+                        .split_once(':')
+                        .map_or((lease, true), |(name, expect)| (name, !expect.is_empty()));
+                    options.leases.push((name, can_replace));
                 }
             }
-            // `o` takes the rest of its group, or the next word if it is last.
-            Some(short) if arg.is_option() => match short.split_once('o') {
-                Some((flags, value)) => {
-                    options.push(flags);
+            Some(short) if arg.is_option() => {
+                // `o` takes the rest of its group, or the next word if last.
+                let flags = if let Some((flags, value)) = short.split_once('o') {
                     if value.is_empty() {
                         args.next();
                     }
-                }
-                None => options.push(short),
-            },
+                    flags
+                } else {
+                    short
+                };
+                options.force |= flags.contains('f');
+            }
             _ if !arg.is_option() => operands.push(arg),
             _ => {}
         }
@@ -1308,26 +1310,77 @@ fn push_args(rest: &[Arg]) -> (Vec<&str>, Vec<&Arg>) {
     (options, operands)
 }
 
-/// Whether a forced refspec updates the default branch without naming it:
-/// the matching refspec `:`, or a pattern whose destination covers
-/// `refs/heads/<default>`. Git's `*` matches anything, `/` included.
-fn reaches_default_branch(refspec: &str, info: &RepoInfo) -> bool {
-    let refspec = refspec.trim_start_matches('+');
-    if refspec == ":" {
-        return true;
+impl PushOptions<'_> {
+    /// Git accepts a lease on a branch as main, heads/main or refs/heads/main.
+    fn forces_branch(&self, branch: &str, full_ref: &str) -> bool {
+        self.force
+            || self
+                .leases
+                .iter()
+                .find(|(name, _)| {
+                    *name == branch
+                        || *name == full_ref
+                        || name.strip_prefix("heads/") == Some(branch)
+                })
+                .map_or(self.lease_all, |(_, can_replace)| *can_replace)
     }
-    let dst = refspec.rsplit_once(':').map_or(refspec, |(_, d)| d);
-    let Some((before, after)) = dst.split_once('*') else {
-        return false;
-    };
-    let covers = |default: &str| {
-        format!("refs/heads/{default}")
+
+    /// The strongest enforced decision for one possible default destination.
+    fn default_push(&self, branch: &str, refspecs: &[&Arg], info: Option<&RepoInfo>) -> Decision {
+        let full_ref = format!("refs/heads/{branch}");
+        let forced = self.forces_branch(branch, &full_ref);
+        let checked_out = info.and_then(|r| r.branch.as_deref()) == Some(branch);
+        if refspecs.is_empty() {
+            return if forced
+                && info.is_some()
+                && !self.tags
+                && (self.mirror || self.all || checked_out)
+            {
+                Decision::Ask
+            } else {
+                Decision::Allow
+            };
+        }
+
+        // For push, Git filters the remote ref list. This applies even when
+        // the positive refspec maps differently named source and destination refs.
+        if refspecs
+            .iter()
+            .filter_map(|a| a.as_str()?.strip_prefix('^'))
+            .any(|negative| ref_matches(negative, &full_ref))
+        {
+            return Decision::Allow;
+        }
+        let mut decision = Decision::Allow;
+        for arg in refspecs {
+            let word = arg.as_str().unwrap_or_default();
+            if word.starts_with('^') || !(forced || word.starts_with('+')) {
+                continue;
+            }
+            let spec = word.strip_prefix('+').unwrap_or(word);
+            let dst = spec.split_once(':').map_or(spec, |(_, dst)| dst);
+            // Keep the existing explicit deny for `:` or an unresolved
+            // destination on the checked-out default branch.
+            if dst == branch || dst == full_ref || (dst.is_empty() && checked_out) {
+                return Decision::Deny;
+            }
+            if (dst == "HEAD" && checked_out)
+                || (info.is_some() && (spec == ":" || ref_matches(dst, &full_ref)))
+            {
+                decision = Decision::Ask;
+            }
+        }
+        decision
+    }
+}
+
+/// A refspec names a ref literally or with one `*`, which can span slashes.
+fn ref_matches(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((before, after)) => name
             .strip_prefix(before)
-            .is_some_and(|rest| rest.ends_with(after))
-    };
-    match &info.default_branch {
-        Some(d) => covers(d),
-        None => covers("main") || covers("master"),
+            .is_some_and(|rest| rest.ends_with(after)),
+        None => pattern == name,
     }
 }
 

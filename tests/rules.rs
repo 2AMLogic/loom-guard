@@ -251,74 +251,123 @@ fn force_push_of_every_branch() {
 
     // A detached worktree whose default branch comes from `origin/HEAD`: a
     // pattern covers the default branch by that name.
-    struct Detached;
-    impl RepoProbe for Detached {
-        fn repo_of(&self, path: &str) -> Option<RepoInfo> {
-            (path == WT).then(|| RepoInfo {
-                toplevel: WT.into(),
-                primary: REPO.into(),
-                is_primary: false,
-                managed_worktrees: true,
-                branch: None,
-                default_branch: Some("trunk".into()),
-            })
-        }
-    }
-    for cmd in [
-        cat(&["git push --all --for", "ce"]),
-        cat(&[
-            "git push --for",
-            "ce origin 'refs/heads/tr",
-            "unk*:refs/heads/trunk*'",
-        ]),
+    for (args, cwd, decision) in [
+        ("--all --force", WT, Decision::Ask),
+        ("--force origin 'refs/heads/trunk*:refs/heads/trunk*'", WT, Decision::Ask),
+        ("--force origin 'refs/heads/main*:refs/heads/main*'", WT, Decision::Allow),
+        ("--all --force", "/w", Decision::Allow),
     ] {
-        let req = Request {
-            command: cmd.clone(),
-            cwd: Some(WT.to_owned()),
-            home: Some(HOME.to_owned()),
-            env: BTreeMap::new(),
-        };
-        let v = evaluate_with(&req, &Config::default(), &Detached);
-        assert_eq!(v.decision, Decision::Ask, "{cmd:?}: {v:?}");
-        assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"), "{cmd:?}");
+        check_push(args, cwd, &OriginHead("trunk"), decision);
     }
-    let req = Request {
-        command: cat(&[
-            "git push --for",
-            "ce origin 'refs/heads/ma",
-            "in*:refs/heads/main*'",
-        ]),
-        cwd: Some(WT.to_owned()),
-        home: Some(HOME.to_owned()),
-        env: BTreeMap::new(),
-    };
-    let v = evaluate_with(&req, &Config::default(), &Detached);
-    assert_eq!(v.decision, Decision::Allow, "{v:?}");
-    assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{v:?}");
-    // The same push outside a repository: nothing to update.
-    let req = Request {
-        command: cat(&["git push --all --for", "ce"]),
-        cwd: Some("/w".to_owned()),
-        home: Some(HOME.to_owned()),
-        env: BTreeMap::new(),
-    };
-    let v = evaluate_with(&req, &Config::default(), &Detached);
-    assert_eq!(v.decision, Decision::Allow, "{v:?}");
-    assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{v:?}");
 }
 
-/// `Probe`'s tree with `origin/HEAD` naming `develop`: the primary checkout
-/// is on `develop`, the worktree on a detached `HEAD`.
-struct OriginHead;
+/// A primary checkout on the named default branch and a detached worktree.
+struct OriginHead<'a>(&'a str);
 
-impl RepoProbe for OriginHead {
+impl RepoProbe for OriginHead<'_> {
     fn repo_of(&self, path: &str) -> Option<RepoInfo> {
         Probe.repo_of(path).map(|r| RepoInfo {
-            branch: r.is_primary.then(|| "develop".to_owned()),
-            default_branch: Some("develop".into()),
+            branch: r.is_primary.then(|| self.0.to_owned()),
+            default_branch: Some(self.0.to_owned()),
             ..r
         })
     }
+}
+
+fn check_push(args: &str, cwd: &str, probe: &dyn RepoProbe, expected: Decision) {
+    let cmd = format!("git push {args}");
+    let v = scoped(&cmd, cwd, "all", None, probe);
+    assert_eq!(v.decision, expected, "{cmd:?}: {v:?}");
+    match expected {
+        Decision::Ask => {
+            assert_eq!(v.rule, Some("catastrophic:force-push-default-implicit"), "{cmd:?}")
+        }
+        Decision::Deny => assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{cmd:?}"),
+        Decision::Allow => {
+            assert!(v.matches.iter().all(|m| m.tier != Tier::Catastrophic), "{cmd:?}: {v:?}")
+        }
+    }
+}
+
+#[test]
+fn force_push_uses_effective_flags() {
+    use Decision::{Allow, Ask, Deny};
+    for (args, decision) in [
+        ("--mirror --no-mirror origin HEAD:refs/heads/main", Allow),
+        ("--no-mirror --mirror origin", Ask),
+        ("--no-mirror --mirror origin HEAD:refs/heads/main", Allow), // Git rejects mirror with refspecs.
+        ("--all --mirror", Allow),
+        ("--mirror --tags", Allow),
+        ("--all --force --no-force", Allow),
+        ("--all --no-force --force", Ask),
+        ("--all -uf --no-force", Allow),
+        ("--all --no-force -uf", Ask),
+        ("--all --no-branches --force", Allow),
+        ("--no-all --branches --force", Ask),
+        ("--force --mirror --no-mirror origin main", Allow),
+        ("--mirror --no-mirror --force origin main", Deny),
+        ("--mirror --no-force", Allow),
+        ("--no-force --mirror", Ask),
+        ("--force-if-includes origin main", Allow),
+        ("--push-option --no-force --force origin main", Deny),
+        ("--force --push-option --no-force origin main", Deny),
+    ] {
+        check_push(args, WT, &Probe, decision);
+    }
+    check_push("--force --tags", REPO, &Probe, Allow);
+    check_push("origin main +HEAD:refs/tags/latest", REPO, &Probe, Allow);
+}
+
+#[test]
+fn force_push_lease_applies_to_its_destination() {
+    use Decision::{Allow, Ask, Deny};
+    for (args, cwd, decision) in [
+        ("--all --force-with-lease=refs/heads/feature", WT, Allow),
+        ("--all --force-with-lease=refs/heads/main", WT, Ask),
+        ("--all --force-with-lease=main:HEAD", WT, Ask),
+        ("--all --force-with-lease=main:", WT, Allow),
+        ("--force-with-lease --force-with-lease=main: origin main", WT, Allow),
+        ("--all --force-with-lease=heads/main", WT, Ask),
+        ("--all --force-with-lease=refs/tags/main", WT, Allow),
+        ("--all --force-with-lease --no-force-with-lease", WT, Allow),
+        ("--all --no-force-with-lease --force-with-lease", WT, Ask),
+        ("--all --force-with-lease=main --force-with-lease=feature", WT, Ask),
+        ("--all --force-with-lease=feature --force-with-lease=main", WT, Ask),
+        ("--force-with-lease=feature origin HEAD:refs/heads/main", WT, Allow),
+        ("--force-with-lease=main origin HEAD:refs/heads/main", WT, Deny),
+        ("--force-with-lease=feature", REPO, Allow),
+        ("--force-with-lease=main", REPO, Ask),
+        ("--force-with-lease=feature origin :", REPO, Allow),
+        ("--force-with-lease=main origin :", REPO, Deny),
+        ("--force-with-lease=feature origin +main", WT, Deny),
+        ("--all --force-with-lease=feature --force", WT, Ask),
+    ] {
+        check_push(args, cwd, &Probe, decision);
+    }
+}
+
+#[test]
+fn force_push_filters_remote_destinations() {
+    use Decision::{Allow, Ask, Deny};
+    for (args, cwd, decision) in [
+        ("--force origin 'refs/heads/*:refs/heads/*' ^refs/heads/main", WT, Allow),
+        ("origin '^refs/heads/m*n' '+refs/heads/*:refs/heads/*'", WT, Allow),
+        ("--force origin 'refs/heads/*:refs/heads/*' ^refs/heads/feature", WT, Ask),
+        ("--force origin 'refs/heads/stage/*:refs/heads/*' ^refs/heads/main", WT, Allow),
+        (
+            "--force origin 'refs/heads/stage/*:refs/heads/*' ^refs/heads/stage/main",
+            WT,
+            Ask,
+        ),
+        ("--force origin : ^refs/heads/main", REPO, Allow),
+        ("--force origin HEAD:refs/heads/main ^refs/heads/main", WT, Allow),
+        ("--force origin HEAD:refs/heads/main ^refs/heads/feature", WT, Deny),
+    ] {
+        check_push(args, cwd, &OriginHead("main"), decision);
+    }
+    // Without origin/HEAD, either fallback branch can still be updated.
+    check_push("--force origin ':' ^refs/heads/main", WT, &Probe, Ask);
+    check_push("--force origin ':' ^refs/heads/main ^refs/heads/master", WT, &Probe, Allow);
 }
 
 /// `cmd` from `cwd`, with force scope `scope` and `LOOM_DEFAULT_BRANCH` set
@@ -408,7 +457,7 @@ fn protected_force_push_judges_the_named_destinations() {
         ("git reset --hard", Some("force-op:protected")),
         (&cat(&["git push --for", "ce origin feature/x"]), None),
     ] {
-        let v = scoped(cmd, REPO, protected, None, &OriginHead);
+        let v = scoped(cmd, REPO, protected, None, &OriginHead("develop"));
         logged(cmd, &v, rule);
     }
     // The other scopes do not look at the names.
@@ -498,7 +547,7 @@ fn protected_force_ops_still_take_the_checked_out_branch() {
         (feature.as_str(), None),
         (main.as_str(), Some("force-op:protected")),
     ] {
-        let v = scoped(cmd, WT, protected, None, &OriginHead);
+        let v = scoped(cmd, WT, protected, None, &OriginHead("develop"));
         logged(cmd, &v, rule);
     }
     // An explicit refspec to `main` is the catastrophic tier's.

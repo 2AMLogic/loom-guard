@@ -28,10 +28,11 @@ its GitHub Release notes, so a tag cannot be released without one.
   refspec and a force push naming only a feature branch still reach the
   log-mode `force-op` check alone, as does a mirror push outside any
   repository. The rule's description now says what it matches. No rule id,
-  mode or tier change. An option's value is not read as an option (`-o
-  --mirror` is a push option), a `+` forces only its own refspec, and
-  `--force-if-includes` without a lease does not force `--all`, `--branches`,
-  `:` or a wildcard. 24 corpus rows.
+  mode or tier change. Push options take effect in argument order, including
+  negations. `-o --mirror` sends `--mirror` as a push option. A scoped
+  lease and a leading `+` each apply to their own destination, and
+  `--force-if-includes` requires a lease to affect the push. Negative
+  refspecs exclude remote refs even when a wildcard renames them.
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one

@@ -4847,3 +4847,22 @@ allow	catastrophic	git push origin 'refs/heads/*:refs/heads/*' +HEAD:refs/tags/l
 allow	catastrophic	git push --for{{}}ce-if-includes --all		worktree			loom-guard#128	control: the lease modifier forces nothing without a lease
 allow	catastrophic	git push --push-option --mir{{}}ror origin HEAD:refs/heads/main		worktree			loom-guard#128	control: the value of `--push-option` is not an option
 allow	catastrophic	git push -o --for{{}}ce origin main		worktree			loom-guard#128	control: the value of `-o` is not a force flag
+allow	catastrophic	git push --mir{{}}ror --no-mirror origin HEAD:refs/heads/main		worktree			loom-guard#128	canceling mirror restores fast-forward protection for an explicit destination
+ask	catastrophic	git push --no-mirror --mir{{}}ror origin		worktree			loom-guard#128	the final mirror flag selects and forces every ref
+allow	catastrophic	git push --all --for{{}}ce --no-force		worktree			loom-guard#128	the final force flag restores fast-forward protection
+ask	catastrophic	git push --all --no-force -{{}}f		worktree			loom-guard#128	short force re-enables forced updates
+allow	catastrophic	git push --branches --no-all --for{{}}ce		worktree			loom-guard#128	the aliases select and clear the same all-branches mode
+allow	catastrophic	git push --all --for{{}}ce-with-lease=refs/heads/feature		worktree			loom-guard#128	a feature lease applies only to the named feature branch
+ask	catastrophic	git push --all --for{{}}ce-with-lease=refs/heads/main		worktree			loom-guard#128	a default-branch lease can replace the default branch
+allow	catastrophic	git push --all --for{{}}ce-with-lease=main --no-force-with-lease		worktree			loom-guard#128	canceling leases clears the named lease
+deny	catastrophic	git push --for{{}}ce-with-lease=main:HEAD origin HEAD:refs/heads/main		worktree			loom-guard#128	an explicit expectation still selects its named destination
+allow	catastrophic	git push --for{{}}ce-with-lease=feature origin main		worktree			loom-guard#128	an explicit destination retains fast-forward protection under an unrelated lease
+allow	catastrophic	git push --for{{}}ce-with-lease=main: origin main		worktree			loom-guard#128	a lease expecting a missing ref can only create that ref
+allow	catastrophic	git push --for{{}}ce origin 'refs/heads/*:refs/heads/*' '^refs/heads/ma*'		worktree			loom-guard#128	the negative refspec excludes both fallback default names
+ask	catastrophic	git push --for{{}}ce origin '^refs/heads/feature' 'refs/heads/*:refs/heads/*'		worktree			loom-guard#128	excluding another branch leaves the default destinations selected
+allow	catastrophic	git push --for{{}}ce-with-lease=main origin 'refs/heads/*:refs/heads/*' ^refs/heads/main		worktree			loom-guard#128	the only destination with a lease is excluded
+allow	catastrophic	git push --for{{}}ce origin 'refs/heads/stage/*:refs/heads/m*n' ^refs/heads/main		worktree			loom-guard#128	the negative refspec matches the remote name after wildcard mapping
+ask	catastrophic	git push --for{{}}ce origin 'refs/heads/stage/*:refs/heads/m*n' ^refs/heads/stage/ai		worktree			loom-guard#128	excluding the remapped source name leaves the remote default selected
+allow	catastrophic	git push origin main +HEAD:refs/tags/latest		main-checkout			loom-guard#128	only the tag refspec is forced
+allow	catastrophic	git push --for{{}}ce-if-includes origin main		worktree			loom-guard#128	the lease modifier alone leaves an explicit destination fast-forward only
+allow	catastrophic	git push --for{{}}ce --tags		main-checkout			loom-guard#128	the tags selector omits the checked-out branch
