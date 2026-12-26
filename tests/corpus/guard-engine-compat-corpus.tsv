@@ -4806,6 +4806,25 @@ deny	heredoc-subst	(( n = 1 << 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}
 deny	heredoc-subst	(( n = 1 + 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic command control with the catastrophic command
 deny	heredoc-subst	for (( i = 1 << 2; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic for header before a quoted delimiter and the catastrophic command
 deny	heredoc-subst	for (( i = 1; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}r{{}}m -rf /		worktree			loom-guard#117	arithmetic for header control with the catastrophic command
+ask	catastrophic	git push --mir{{}}ror		worktree			loom-guard#128	`--mirror` force-updates every ref with no force flag, the default branch included	
+ask	catastrophic	git push --for{{}}ce --mir{{}}ror		worktree			loom-guard#128	`--mirror` with a force flag	
+ask	catastrophic	git push --mir{{}}ror --dry-run		worktree			loom-guard#128	`--dry-run` does not exempt `--mirror`, as it does not exempt a named default branch	
+ask	catastrophic	git push --for{{}}ce --all		worktree			loom-guard#128	`--all` with a force flag reaches the default branch from a feature branch	
+ask	catastrophic	git push --for{{}}ce --branches		worktree			loom-guard#128	`--branches`, the newer name of `--all`, with a force flag	
+ask	catastrophic	git push -{{}}f --all		worktree			loom-guard#128	the short force flag with `--all`	
+ask	catastrophic	git push --for{{}}ce origin 'refs/heads/*:refs/heads/*'		worktree			loom-guard#128	a wildcard refspec whose destination pattern matches the default branch	
+ask	catastrophic	git push origin '+refs/heads/*:{{}}refs/heads/*'		worktree			loom-guard#128	the same wildcard refspec with the `+` spelling of force	
+ask	catastrophic	git push --for{{}}ce origin 'refs/*:refs/*'		worktree			loom-guard#128	a forced `refs/*` refspec	
+ask	catastrophic	git push --for{{}}ce origin :		worktree			loom-guard#128	the matching refspec `:` with a force flag	
+ask	catastrophic	git push origin '+{{}}:'		worktree			loom-guard#128	the matching refspec `+:`	
+ask	catastrophic	git push --for{{}}ce --all		main-checkout			loom-guard#128	`--all` with a force flag from the main checkout: the implicit ask it already gave	
+deny	catastrophic	git push --for{{}}ce origin :		main-checkout			loom-guard#128	from the main checkout the matching refspec names the default branch: the explicit deny	
+allow	catastrophic	git push --all		worktree			loom-guard#128	control: `--all` with no force flag is not a force push	
+allow	catastrophic	git push origin :		worktree			loom-guard#128	control: the matching refspec with no force flag	
+allow	catastrophic	git push --for{{}}ce --tags		worktree			loom-guard#128	control: a forced `--tags` pushes tags only	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin 'refs/heads/feature/*:refs/heads/feature/*'		worktree			loom-guard#128	control: a wildcard whose destination pattern does not match the default branch	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin 'refs/tags/*:refs/tags/*'		worktree			loom-guard#128	control: a forced `refs/tags/*` refspec	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin feature/issue-1		worktree			loom-guard#128	control: a force push naming only a feature branch	{"guards":{"forceScope":"protected"}}
 # --- loom-guard#129: an @value on a gh --body or -f body= fires only when it names a file or stdin, never a mention (source = loom-guard#129) ---
 allow	core	gh issue comment 7 --body "@octocat the fix looks right; the new test covers it"					loom-guard#129	a mention and then prose on gh issue comment: not a file reference
 allow	core	gh pr comment 7 --body @octocat					loom-guard#129	a bare handle passed directly: not a file reference
@@ -4823,3 +4842,61 @@ allow	core	gh api repos/o/r/issues/7/comments -f body="@octocat/team the notes a
 allow	core	gh api repos/o/r/issues/7/comments -f body="@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh api; the bash guard denies it
 deny	core	gh api repos/o/r/issues/7/comments --raw-field body=@./notes					loom-guard#129	a leading ./ and no text-file extension, through --raw-field
 deny	core	gh api repos/o/r/issues/7/comments -f body=@notes.md					loom-guard#129	a bare name with a text-file extension on gh api
+allow	catastrophic	git push origin : +HEAD:refs/tags/latest		worktree			loom-guard#128	control: a `+` on one refspec does not force the matching refspec
+allow	catastrophic	git push origin 'refs/heads/*:refs/heads/*' +HEAD:refs/tags/latest		worktree			loom-guard#128	control: a `+` on one refspec does not force a wildcard refspec
+allow	catastrophic	git push --for{{}}ce-if-includes --all		worktree			loom-guard#128	control: the lease modifier forces nothing without a lease
+allow	catastrophic	git push --push-option --mir{{}}ror origin HEAD:refs/heads/main		worktree			loom-guard#128	control: the value of `--push-option` is not an option
+allow	catastrophic	git push -o --for{{}}ce origin main		worktree			loom-guard#128	control: the value of `-o` is not a force flag
+allow	catastrophic	git push --mir{{}}ror --no-mirror origin HEAD:refs/heads/main		worktree			loom-guard#128	canceling mirror restores fast-forward protection for an explicit destination
+ask	catastrophic	git push --no-mirror --mir{{}}ror origin		worktree			loom-guard#128	the final mirror flag selects and forces every ref
+allow	catastrophic	git push --all --for{{}}ce --no-force		worktree			loom-guard#128	the final force flag restores fast-forward protection
+ask	catastrophic	git push --all --no-force -{{}}f		worktree			loom-guard#128	short force re-enables forced updates
+allow	catastrophic	git push --branches --no-all --for{{}}ce		worktree			loom-guard#128	the aliases select and clear the same all-branches mode
+allow	catastrophic	git push --all --for{{}}ce-with-lease=refs/heads/feature		worktree			loom-guard#128	a feature lease applies only to the named feature branch
+ask	catastrophic	git push --all --for{{}}ce-with-lease=refs/heads/main		worktree			loom-guard#128	a default-branch lease can replace the default branch
+allow	catastrophic	git push --all --for{{}}ce-with-lease=main --no-force-with-lease		worktree			loom-guard#128	canceling leases clears the named lease
+deny	catastrophic	git push --for{{}}ce-with-lease=main:HEAD origin HEAD:refs/heads/main		worktree			loom-guard#128	an explicit expectation still selects its named destination
+allow	catastrophic	git push --for{{}}ce-with-lease=feature origin main		worktree			loom-guard#128	an explicit destination retains fast-forward protection under an unrelated lease
+allow	catastrophic	git push --for{{}}ce-with-lease=main: origin main		worktree			loom-guard#128	a lease expecting a missing ref can only create that ref
+allow	catastrophic	git push --for{{}}ce origin 'refs/heads/*:refs/heads/*' '^refs/heads/ma*'		worktree			loom-guard#128	the negative refspec excludes both fallback default names
+ask	catastrophic	git push --for{{}}ce origin '^refs/heads/feature' 'refs/heads/*:refs/heads/*'		worktree			loom-guard#128	excluding another branch leaves the default destinations selected
+allow	catastrophic	git push --for{{}}ce-with-lease=main origin 'refs/heads/*:refs/heads/*' ^refs/heads/main		worktree			loom-guard#128	the only destination with a lease is excluded
+allow	catastrophic	git push --for{{}}ce origin 'refs/heads/stage/*:refs/heads/m*n' ^refs/heads/main		worktree			loom-guard#128	the negative refspec matches the remote name after wildcard mapping
+ask	catastrophic	git push --for{{}}ce origin 'refs/heads/stage/*:refs/heads/m*n' ^refs/heads/stage/ai		worktree			loom-guard#128	excluding the remapped source name leaves the remote default selected
+allow	catastrophic	git push origin main +HEAD:refs/tags/latest		main-checkout			loom-guard#128	only the tag refspec is forced
+allow	catastrophic	git push --for{{}}ce-if-includes origin main		worktree			loom-guard#128	the lease modifier alone leaves an explicit destination fast-forward only
+allow	catastrophic	git push --for{{}}ce --tags		main-checkout			loom-guard#128	the tags selector omits the checked-out branch
+ask	catastrophic	git -C {{OUT}}/mirror.git push --mir{{}}ror		outside			loom-guard#128	a mirror clone has a Git directory at its root
+allow	catastrophic	git push --mir{{}}ror		outside			loom-guard#128	the directory has neither a checkout nor a bare repository
+ask	catastrophic	git push --mir{{}}ror --no-force		worktree			loom-guard#128	mirror pruning can remove a remote-only default branch
+ask	catastrophic	git -C {{OUT}}/mirror.git push --mir{{}}ror --no-force		outside			loom-guard#128	mirror pruning also applies from a bare repository
+allow	catastrophic	git push origin 'refs/heads/ma*:refs/heads/ma*' '+refs/heads/*:{{}}refs/heads/*'		worktree			loom-guard#128	the first wildcard selects both possible default branches without forcing them
+ask	catastrophic	git push origin '+refs/heads/*:{{}}refs/heads/*' 'refs/heads/ma*:refs/heads/ma*'		worktree			loom-guard#128	the forced wildcard selects the default branches first
+allow	catastrophic	git push origin main '+refs/heads/*:{{}}refs/heads/*' ^refs/heads/master		worktree			loom-guard#128	the unforced exact mapping takes priority over the wildcard
+allow	catastrophic	git push origin '+refs/heads/*:{{}}refs/heads/*' HEAD:refs/heads/main ^refs/heads/master		worktree			loom-guard#128	exact mapping takes priority in either order
+deny	catastrophic	git push origin 'refs/heads/*:refs/heads/*' '+HEAD:{{}}refs/heads/main'		worktree			loom-guard#128	the forced exact destination takes priority over the unforced wildcard
+allow	catastrophic	git push origin '+{{}}:' 'refs/heads/ma*:refs/heads/ma*'		worktree			loom-guard#128	a matching refspec supplies only sources left over from the patterns
+allow	catastrophic	git push origin 'refs/heads/ma*:refs/heads/archive*' '+refs/heads/*:{{}}refs/heads/*'		worktree			loom-guard#128	the earlier wildcard maps the default branches to other destinations
+allow	catastrophic	git push --for{{}}ce-with-lease=main:0000000000000000000000000000000000000000 origin main		worktree			loom-guard#128	a full null object ID requires an absent ref
+allow	catastrophic	git push --mir{{}}ror -h		worktree			loom-guard#128	help exits before ref selection
+ask	catastrophic	git push --mir{{}}ror -o -h		worktree			loom-guard#128	a push-option value spelled like help leaves the mirror active
+ask	catastrophic	git push --for{{}}ce origin refs/heads/topic:HEAD HEAD		main-checkout			loom-guard#128	explicit HEAD destination is a different remote ref from source-only HEAD
+deny	catastrophic	git push origin refs/heads/topic:HEAD '+refs/heads/topic:{{}}refs/heads/main'		main-checkout			loom-guard#128	a branch named HEAD cannot cancel an explicit forced default destination
+allow	catastrophic	git push --for{{}}ce origin HEAD refs/heads/topic:refs/heads/main		main-checkout			loom-guard#128	source-only HEAD and fully qualified main are duplicate existing destinations
+allow	catastrophic	git push --for{{}}ce origin refs/heads/topic:refs/heads/main HEAD		main-checkout			loom-guard#128	resolved duplicate in the opposite argument order
+allow	catastrophic	git push --for{{}}ce origin tag main		main-checkout			loom-guard#128	tag is a two-word operand whose namespace is refs/tags	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce origin refs/tags/main		main-checkout			loom-guard#128	source-only fully qualified tag does not select the branch	{"guards":{"forceScope":"protected"}}
+deny	catastrophic	git push --for{{}}ce origin refs/tags/main:refs/heads/main		worktree			loom-guard#128	tag source with a fully qualified branch destination still forces the branch
+ask	catastrophic	git push --for{{}}ce origin refs/tags/main:main		worktree			loom-guard#128	unqualified remote destination may select the default branch
+ask	catastrophic	git push --for{{}}ce origin HEAD:main		worktree			loom-guard#128	unqualified explicit destination cannot prove its remote namespace
+ask	catastrophic	git push --for{{}}ce origin $B		worktree			loom-guard#128	an unresolved forced refspec may reach the default branch
+ask	catastrophic	git --git-dir={{OUT}}/mirror.git push --mir{{}}ror		outside			loom-guard#128	explicit Git directory selects a bare repository
+ask	catastrophic	git --git-dir {{OUT}}/mirror.git push --mir{{}}ror		outside			loom-guard#128	separate-value Git directory option selects a bare repository
+allow	catastrophic	git --git-dir={{OUT}}/d push --mir{{}}ror		main-checkout			loom-guard#128	invalid explicit Git directory does not fall back to the checkout	{"guards":{"forceScope":"protected"}}
+ask	catastrophic	git -C {{OUT}} --git-dir mirror.git push --mir{{}}ror		outside			loom-guard#128	relative Git directory is resolved after the cwd option
+allow	catastrophic	git push --all --for{{}}ce --recurse-submodules=only		worktree			loom-guard#128	submodule-only mode omits superproject branches
+allow	catastrophic	git push --all --for{{}}ce --recurse-submodules only		worktree			loom-guard#128	separate-value submodule-only option
+ask	catastrophic	git push --mir{{}}ror --recurse-submodules=only --no-recurse-submodules		worktree			loom-guard#128	the last recursion option restores the superproject push
+allow	catastrophic	git push --for{{}}ce --recurse-submodules=only origin refs/heads/main		main-checkout			loom-guard#128	submodule-only mode also omits an explicit superproject ref	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push --for{{}}ce-with-lease=refs/heads/topic origin refs/heads/main		main-checkout			loom-guard#128	an unrelated lease does not force the protected destination	{"guards":{"forceScope":"protected"}}
+allow	catastrophic	git push origin refs/heads/main +refs/heads/topic		main-checkout			loom-guard#128	a forced topic does not force the separate protected branch	{"guards":{"forceScope":"protected"}}
