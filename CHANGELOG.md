@@ -9,6 +9,40 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- The walker tracks what a function leaves by the status it finished with,
+  and a `return` ends the function's invocation
+  ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
+  path through a function to its end: a `return` (or the last command of a
+  branch) ends it there, so a definition written after the return never
+  exists, and a caller joined by `&&`, by `||` or an `if` arm sees the
+  definitions of the status it runs with; a later command can see either.
+  The walk walked every element of a body, unioned the definitions of its
+  branches and let a later unconditional definition replace the union, so
+  with `report() { read -r before; }` and `setup() { return 0; report() {
+  read -r after; }; }`, `true && setup; report <<<marker` gave the marker to
+  both readers (bash: `before` only), and with one reader defined on each
+  exit of an `if`, `setup || report <<<failure` never reached the failure
+  one. Each command now reports where control goes (`Flow`: whether it goes
+  on, with what status, what each `return` left, and the scope on success
+  and on failure when they differ), a chain and an `if` select from it, and
+  the walker walks nothing after a `return` it knows runs: in a function or
+  a sourced file, on a reachable path, not in a subshell or a pipeline
+  stage, not shadowed by a function of that name, and not stopped by a
+  redirect that cannot be opened. Outside a function bash reports an error
+  and goes on, and so does the walk. The status of a `cd` that cannot be
+  entered is now its command's through a function, a group, a subshell and
+  a chain, so `! cd /unenterable && x` and `true || cd /unenterable && x`
+  judge `x` from where the shell is, not as if the cd had worked, and a
+  condition the walk knows (`if true`) no longer leaves the branch that
+  cannot run in what follows. Twenty-five `loom-guard#152` corpus rows hold
+  the line: eleven `allow` rows that the walk blocked before. Of the rows
+  that were there, one changes class label: 2045 (`f && { cd /tmp; } && true
+  || { :; cd /usr; } && g`) now records `rm-scope-unresolved-var` with
+  `rm-target` instead of `rm-scope-outside-repo` with `Understood`, because
+  the call runs after either side of the `||` and the walk now sees both
+  directories instead of the last one walked. It is still a log-mode `would`
+  on an allow row. Agreement is 4350 of 4651 judged rows (93%). No rule id
+  or config key changes.
 - The guard now judges command substitutions in arithmetic expansions,
   extended test operands, and the patterns, replacements, offsets, lengths
   and indirect defaults of parameter expansions
