@@ -41,8 +41,12 @@ its GitHub Release notes, so a tag cannot be released without one.
   `rm-target` instead of `rm-scope-outside-repo` with `Understood`, because
   the call runs after either side of the `||` and the walk now sees both
   directories instead of the last one walked. It is still a log-mode `would`
-  on an allow row. Agreement is 4346 of 4647 judged rows (93%). No rule id
+  on an allow row. Agreement is 4350 of 4651 judged rows (93%). No rule id
   or config key changes.
+- The guard now judges command substitutions in arithmetic expansions,
+  extended test operands, and the patterns, replacements, offsets, lengths
+  and indirect defaults of parameter expansions
+  ([#154](https://github.com/2AMLogic/loom-guard/issues/154)).
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
