@@ -102,6 +102,80 @@ fn logged_as(cmd: &str, cwd: &str, rule: &str, would: Decision) {
 }
 
 #[test]
+fn judges_substitutions_in_expansion_and_test_operands() {
+    // Use the same redirect in each position so its verdict isolates whether
+    // the walker reached the substitution. The probe does no shell or file I/O.
+    let redirect = r#"echo hi > "$1""#;
+    for template in [
+        r#"echo "$(( $(CMD) ))""#,
+        r#"if [[ -n "$(CMD)" ]]; then echo ok; fi"#,
+        r#"[[ "$(CMD)" == hi ]] && echo ok"#,
+        r#"while [[ -z "$(CMD)" ]]; do echo once; break; done"#,
+        r#"x=$(( $(CMD) + 1 ))"#,
+        r#"echo "${x%$(CMD)}""#,
+        r#"echo "${x#$(CMD)}""#,
+        r#"echo "${x/a/$(CMD)}""#,
+        r#"echo "${x/$(CMD)/a}""#,
+        r#"echo "${x:0:$(CMD)}""#,
+        r#"echo "${x:$(CMD)}""#,
+        r#"echo "${!y:-$(CMD)}""#,
+        // Compound test expressions, nested operands, and backticks.
+        r#"[[ -z "$x" && ( -n "$y" || ! "$z" == "$(CMD)" ) ]]"#,
+        r#"echo "${x%%$(( 1 + $(CMD) ))}""#,
+        r#"echo "${x#`CMD`}""#,
+        r#"echo "${x^^$(CMD)}""#,
+        r#"echo "${!y:-'$(CMD)'}""#,
+        r#"[[ -n "${x:-'$(CMD)'}" ]]"#,
+        // Existing behavior for ordinary substitutions and default values.
+        r#"echo "$(CMD)""#,
+        r#"(( x = $(CMD) ))"#,
+        r#"case "$(CMD)" in *) echo ok ;; esac"#,
+        r#"echo "${x:-$(CMD)}""#,
+        r#"echo "${x:=$(CMD)}""#,
+        r#"echo "${x:?$(CMD)}""#,
+        r#"echo "${x:+$(CMD)}""#,
+    ] {
+        let cmd = template.replace("CMD", redirect);
+        let v = eval(&cmd);
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd}: {v:?}");
+        assert!(v.unresolved.contains(&"redirect-target"), "{cmd}: {v:?}");
+        assert!(v.unresolved.contains(&"write-target"), "{cmd}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert_eq!(v.rule, Some("worktree-write-confinement-unresolved-var"), "{cmd}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Deny), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn literal_expansion_and_test_operands_are_inert() {
+    for cmd in [
+        r#"[[ -n '$(echo hi > "$1")' ]]"#,
+        r#"echo "$(( 1 + 2 ))""#,
+        r#"echo "${x%a}""#,
+        r#"echo "${x%'$(echo hi > "$1")'}""#,
+        r#"echo "${x/a/\$(echo hi > "$1")}""#,
+        r#"echo ${!y:-'$(echo hi > "$1")'}"#,
+        // Only the substitution is shell code. The rest is replacement text.
+        r#"echo "${x/a/$(printf x); echo hi > "$1"}""#,
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert!(v.matches.is_empty() && v.unresolved.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn a_named_default_with_a_substitution_still_resolves_a_known_variable() {
+    let direct = eval(&format!(r#"x={REPO}/a.md; echo hi > "$x""#));
+    assert_eq!(direct.rule, Some("worktree-write-confinement"));
+    for op in [":-", ":="] {
+        let cmd = format!(r#"x={REPO}/a.md; echo hi > "${{x{op}$(printf unused)}}""#);
+        assert_eq!(eval(&cmd), direct, "{cmd}");
+    }
+}
+
+#[test]
 fn catastrophic_rm_spellings() {
     let rf = "rm -r";
     for tail in [

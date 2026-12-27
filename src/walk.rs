@@ -939,18 +939,24 @@ impl Walker<'_> {
 
     fn parts_subs(&mut self, parts: &[Part], sc: &mut Scope) {
         for p in parts {
-            if let Part::CmdSub(src) = p {
-                self.payload(src, sc, false, "nested-parse-error");
-            }
-            if let Part::VarOr {
-                default: Some(d), ..
-            } = p
-            {
-                if d.contains("$(") || d.contains('`') {
+            match p {
+                Part::CmdSub(src) => {
+                    self.payload(src, sc, false, "nested-parse-error");
+                }
+                Part::Expansion { operands, .. } => {
+                    for word in operands {
+                        self.word_subs(word, sc);
+                    }
+                }
+                // Callers of walk can also supply a VarOr with a raw default.
+                Part::VarOr {
+                    default: Some(d), ..
+                } if d.contains("$(") || d.contains('`') => {
                     if let Some(parts) = parse::parse_word(d) {
                         self.parts_subs(&parts, sc);
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -999,7 +1005,11 @@ impl Walker<'_> {
                         v
                     }
                 }
-                Part::VarOr { name, .. } => sc.vars.get(name).map(String::as_str),
+                Part::VarOr { name, .. }
+                | Part::Expansion {
+                    value_from: Some(name),
+                    ..
+                } => sc.vars.get(name).map(String::as_str),
                 _ => None,
             };
             match piece {
