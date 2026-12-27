@@ -4823,3 +4823,7 @@ allow	core	gh api repos/o/r/issues/7/comments -f body="@octocat/team the notes a
 allow	core	gh api repos/o/r/issues/7/comments -f body="@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh api; the bash guard denies it
 deny	core	gh api repos/o/r/issues/7/comments --raw-field body=@./notes					loom-guard#129	a leading ./ and no text-file extension, through --raw-field
 deny	core	gh api repos/o/r/issues/7/comments -f body=@notes.md					loom-guard#129	a bare name with a text-file extension on gh api
+deny	write-confinement	echo "$(( $(echo hi > "$1") ))"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	arithmetic expansion visits the redirect in its command substitution
+deny	write-confinement	[[ -n "$(echo hi > "$1")" ]]		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	extended test visits the redirect in its operand
+deny	write-confinement	echo "${x%$(echo hi > "$1")}"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	suffix removal visits the redirect in its pattern
+allow	write-confinement	[[ -n '$(echo hi > "$1")' ]]		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	single-quoted test operand is literal data

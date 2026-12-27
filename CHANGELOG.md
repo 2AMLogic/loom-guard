@@ -9,6 +9,10 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- The guard now judges command substitutions in arithmetic expansions,
+  extended test operands, and the patterns, replacements, offsets, lengths
+  and indirect defaults of parameter expansions
+  ([#154](https://github.com/2AMLogic/loom-guard/issues/154)).
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
