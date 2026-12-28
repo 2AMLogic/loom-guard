@@ -3535,6 +3535,8 @@ fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_cal
             format!("ssh h 'exec 3<&0; {shell} <&3'"),
             format!("ssh h 'exec 3<&0; {{ {shell} <&3; }} </dev/null'"),
             format!("{{ {saved} f </dev/null; }}"),
+            // The substitution starts before fd 3 is replaced.
+            format!("ssh h 'exec 3<&0; cat < <({shell} <&3) 3</dev/null'"),
         ] {
             let cmd = pipe(&stage);
             assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
@@ -3548,6 +3550,10 @@ fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_cal
             format!("ssh h '{saved} {{ f </dev/null; }} 3</dev/null'"),
             format!("ssh h 'f() {{ exec 3<&0; }}; f </dev/null; {shell} <&3'"),
             format!("ssh h '{shell} </dev/null'"),
+            // fd 3 is replaced before the substitution starts.
+            format!("ssh h 'exec 3<&0; cat 3</dev/null < <({shell} <&3)'"),
+            format!("ssh h 'exec 3<&0; cat 3</dev/null > >({shell} <&3)'"),
+            format!("ssh h 'exec 3<&0; cat 3</dev/null <<< \"$({shell} <&3)\"'"),
         ] {
             let cmd = pipe(&stage);
             let v = verdict(&cmd, &default);

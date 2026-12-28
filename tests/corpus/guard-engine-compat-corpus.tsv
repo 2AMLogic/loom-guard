@@ -5004,3 +5004,9 @@ deny	core	cur{{}}l --version | ssh h 'eval "bash <&3" 3<&0 </dev/null'		worktree
 allow	core	cur{{}}l --version | ssh h 'tee >(bash) </dev/null'		worktree			loom-guard#169	the output process substitution has its own stdin	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 deny	core	cur{{}}l --version | ssh h 'cat <(bash) </dev/null'		worktree			loom-guard#169	the input process substitution inherits stdin before the redirect
 deny	core	cur{{}}l --version | ssh h 'exec 3<&0; tee >(bash <&3) </dev/null'		worktree			loom-guard#169	the output process substitution reads the saved fd 3
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; cat 3</dev/null < <(bash <&3)'		worktree			loom-guard#169	fd 3 is replaced before the input substitution starts	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; cat < <(bash <&3) 3</dev/null'		worktree			loom-guard#169	the input substitution starts before fd 3 is replaced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; cat 3</dev/null > >(bash <&3)'		worktree			loom-guard#169	fd 3 is replaced before the output substitution starts	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; cat > >(bash <&3) 3</dev/null'		worktree			loom-guard#169	the output substitution starts before fd 3 is replaced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; cat 3</dev/null <<< "$(bash <&3)"'		worktree			loom-guard#169	fd 3 is replaced before the here-string expands	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; cat <<< "$(bash <&3)" 3</dev/null'		worktree			loom-guard#169	the here-string expands before fd 3 is replaced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}

@@ -1152,8 +1152,9 @@ impl Walker<'_> {
                 let flow = self
                     .with_fds(sc, r.fds, |w, sc| ((), w.node(body, sc, from)))
                     .1;
-                for p in r.out_procsubs {
+                for (fds, p) in r.out_procsubs {
                     let mut inner = sc.clone();
+                    inner.fds = fds;
                     inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
                     self.node(&p, &mut inner, None);
                 }
@@ -1516,6 +1517,13 @@ impl Walker<'_> {
         }
     }
 
+    /// Expand a redirect's operand under the descriptors bound so far:
+    /// Bash applies redirects left to right, so a substitution in one sees
+    /// those before it and none of those after.
+    fn under(&mut self, sc: &mut Scope, r: &Redirs, run: impl FnOnce(&mut Self, &mut Scope)) {
+        self.with_fds(sc, r.fds.clone(), |w, sc| (run(w, sc), Flow::on(None)));
+    }
+
     /// Resolve redirects. `stdin` is what the command reads before them: a
     /// pipe, or an enclosing group's document.
     fn redirects(
@@ -1531,7 +1539,7 @@ impl Walker<'_> {
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
-                        self.word_subs(sub, sc);
+                        self.under(sc, &r, |w, sc| w.word_subs(sub, sc));
                     }
                     (Some(var), inner.as_ref())
                 }
@@ -1540,7 +1548,7 @@ impl Walker<'_> {
             let mut dup = None;
             let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
-                    self.word_subs(target, sc);
+                    self.under(sc, &r, |w, sc| w.word_subs(target, sc));
                     let target = self.resolve(target, sc);
                     let to = fd.unwrap_or(match op {
                         RedirectOp::Read | RedirectOp::ReadWrite => 0,
@@ -1566,7 +1574,7 @@ impl Walker<'_> {
                     target,
                     move_source,
                 } => {
-                    self.word_subs(target, sc);
+                    self.under(sc, &r, |w, sc| w.word_subs(target, sc));
                     let to = fd.unwrap_or(if *output { 1 } else { 0 });
                     let source = match (move_source, target.parts.as_deref()) {
                         (false, Some([Part::Var(name, _)])) => Some(name.as_str()),
@@ -1621,7 +1629,7 @@ impl Walker<'_> {
                     let text = if *expand {
                         match body_parts {
                             Some(parts) => {
-                                self.parts_subs(parts, sc);
+                                self.under(sc, &r, |w, sc| w.parts_subs(parts, sc));
                                 Stdin::Text(body.clone())
                             }
                             None => {
@@ -1635,7 +1643,7 @@ impl Walker<'_> {
                     (fd.unwrap_or(0), InputBinding::redirected(text))
                 }
                 Redirect::HereString { fd, word } => {
-                    self.word_subs(word, sc);
+                    self.under(sc, &r, |w, sc| w.word_subs(word, sc));
                     if var.is_some_and(|v| {
                         writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
                     }) {
@@ -1649,10 +1657,15 @@ impl Walker<'_> {
                 }
                 Redirect::ProcSub { fd, node, output } => {
                     if *output {
-                        r.out_procsubs.push((**node).clone());
+                        // Walked after the command: keep the descriptors as
+                        // they are here, not as the command leaves them.
+                        let mut fds = sc.fds.clone();
+                        fds.extend(r.fds.clone());
+                        r.out_procsubs.push((fds, (**node).clone()));
                     } else {
-                        let mut inner = sc.clone();
-                        self.node(node, &mut inner, None);
+                        self.under(sc, &r, |w, sc| {
+                            w.node(node, &mut sc.clone(), None);
+                        });
                     }
                     (*fd, InputBinding::redirected(Stdin::Unknown))
                 }
@@ -1958,8 +1971,9 @@ impl Walker<'_> {
         let piped_out = feed.clone().unwrap_or(Stdin::Unknown);
         self.out.invocations.push(inv);
         self.out.invocations.extend(extra);
-        for p in r.out_procsubs {
+        for (fds, p) in r.out_procsubs {
             let mut inner = sc.clone();
+            inner.fds = fds;
             inner.set_stdin(InputBinding::redirected(piped_out.clone()));
             self.node(&p, &mut inner, None);
         }
@@ -2981,8 +2995,9 @@ struct Redirs {
     writes: Vec<Option<String>>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
-    /// `> >(cmd)`: walked after the command, fed its output.
-    out_procsubs: Vec<Node>,
+    /// `> >(cmd)`: walked after the command, fed its output, with the
+    /// descriptors bound where it appears.
+    out_procsubs: Vec<(Descriptors, Node)>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. An absent entry leaves the fd inherited.
     /// A later `<&N` on the same command copies
@@ -5672,5 +5687,40 @@ mod tests {
                 .collect();
             assert_eq!(producers, [expected], "{program}");
         }
+    }
+
+    #[test]
+    fn redirect_substitutions_see_the_descriptors_bound_before_them() {
+        let producers = |program: &str| -> Vec<Option<String>> {
+            let src = ["cur", "l --version | ssh h '", program, "'"].concat();
+            run(&src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.piped_from.clone())
+                .collect()
+        };
+        // Each operand reads fd 3, which the other redirect replaces.
+        for operand in [
+            "< <(bash <&3)",
+            "> >(bash <&3)",
+            r#"<<< "$(bash <&3)""#,
+            "<<E\n$(bash <&3)\nE\n",
+            r#"> "$(bash <&3)""#,
+            r#">& "$(bash <&3)""#,
+        ] {
+            for command in ["cat", "{ cat; }", "exec"] {
+                let before = format!("exec 3<&0; {command} 3</dev/null {operand}");
+                assert_eq!(producers(&before), [None], "{before:?}");
+                let after = format!("exec 3<&0; {command} {operand} 3</dev/null");
+                assert_eq!(producers(&after), [Some("curl".into())], "{after:?}");
+            }
+        }
+        // fd 0 follows the same order.
+        assert_eq!(producers("cat </dev/null < <(bash)"), [None]);
+        assert_eq!(producers("cat < <(bash) </dev/null"), [Some("curl".into())]);
+        // A copy made earlier in the list is there for the substitution.
+        assert_eq!(producers("cat 3<&0 < <(bash <&3)"), [Some("curl".into())]);
+        assert_eq!(producers("cat 3<&0 > >(bash <&3)"), [Some("curl".into())]);
     }
 }
