@@ -4961,3 +4961,10 @@ allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#1
 allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+# PR #176 review coverage for the descriptors nested commands read.
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; eval "bash <&3" 3</dev/null'		worktree			loom-guard#169	eval reads fd 3 while the redirect holds	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; eval "cat <&3" 3</dev/null; bash <&3'		worktree			loom-guard#169	eval restores fd 3 for the next command
+deny	core	cur{{}}l --version | ssh h 'eval "bash <&3" 3<&0 </dev/null'		worktree			loom-guard#169	eval reads the pipe saved by its redirect
+allow	core	cur{{}}l --version | ssh h 'tee >(bash) </dev/null'		worktree			loom-guard#169	the output process substitution has its own stdin	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'cat <(bash) </dev/null'		worktree			loom-guard#169	the input process substitution inherits stdin before the redirect
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; tee >(bash <&3) </dev/null'		worktree			loom-guard#169	the output process substitution reads the saved fd 3

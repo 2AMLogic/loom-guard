@@ -5,9 +5,9 @@
 //! rewriting this file and nothing else.
 //!
 //! The model is the shell's own two levels: a program parses into commands
-//! whose words are raw text, and a word splits into [`Part`]s. A command or
-//! process substitution is kept as raw program text, which the walker parses
-//! again with `parse_program_raw`.
+//! whose words are raw text, and a word splits into [`Part`]s. A command
+//! substitution is kept as raw program text, which the walker parses with
+//! `parse_program_raw`. A process substitution keeps its parsed program.
 
 use std::ops::Range;
 
@@ -105,7 +105,14 @@ pub struct Simple {
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
     /// Process substitutions in argument position (`diff <(a) <(b)`).
-    pub procsubs: Vec<Node>,
+    pub procsubs: Vec<ProcessSubstitution>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessSubstitution {
+    pub node: Node,
+    /// `>(cmd)` gives the child a new stdin pipe. `<(cmd)` pipes its stdout.
+    pub output: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -664,8 +671,11 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
             }
         }
         Item::IoRedirect(io) => out.redirects.push(redirect(io, src, blanked)),
-        Item::ProcessSubstitution(_, sub) => {
-            out.procsubs.push(list(&sub.list, src, blanked));
+        Item::ProcessSubstitution(kind, sub) => {
+            out.procsubs.push(ProcessSubstitution {
+                node: list(&sub.list, src, blanked),
+                output: matches!(kind, ast::ProcessSubstitutionKind::Write),
+            });
             // Keep its place in argv: `cp <(cmd) dest` has two operands.
             out.words.push(Word {
                 raw: "<(…)".to_owned(),

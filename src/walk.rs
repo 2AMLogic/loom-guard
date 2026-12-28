@@ -1215,16 +1215,6 @@ impl Walker<'_> {
         Exits::either_all(by_status.into_iter()).into_flow()
     }
 
-    /// Walk `run` with `stdin` on fd 0 for its duration.
-    fn with_stdin<T>(
-        &mut self,
-        sc: &mut Scope,
-        stdin: InputBinding,
-        run: impl FnOnce(&mut Self, &mut Scope) -> (T, Flow),
-    ) -> (T, Flow) {
-        self.with_fds(sc, HashMap::from([(0, stdin)]), run)
-    }
-
     /// Walk `run` with these descriptors bound for its duration (one with no
     /// tracked input is closed). The enclosing bindings are back afterwards,
     /// where `run` goes on and at each exit it leaves by; changes to the rest
@@ -1235,6 +1225,9 @@ impl Walker<'_> {
         fds: Descriptors,
         run: impl FnOnce(&mut Self, &mut Scope) -> (T, Flow),
     ) -> (T, Flow) {
+        if fds.is_empty() {
+            return run(self, sc);
+        }
         let saved: Vec<_> = fds
             .into_iter()
             .map(|(fd, input)| {
@@ -1669,14 +1662,11 @@ impl Walker<'_> {
             let mut moved_from = None;
             if let Some((from, close_from)) = dup {
                 if let Some(from) = from {
-                    if var.is_none() && to == 0 && from == 0 {
-                        // `0<&0`, `0<&0-`, or a copy whose source expands to
-                        // 0: Bash makes no change to fd 0 (the move closes
-                        // nothing). The command still reads it, but nothing
-                        // arranges to restore it afterwards, so it is not a
-                        // binding of its own. Keep any binding an earlier
-                        // redirect in the list set.
-                        if !r.fds.contains_key(&0) {
+                    if var.is_none() && from == to {
+                        // Duplicating an fd onto itself leaves it alone, even
+                        // with a trailing dash. Keep any earlier binding and
+                        // account for inherited stdin when fd 0 is the target.
+                        if to == 0 && !r.fds.contains_key(&0) {
                             r.inherited = Some(r.held(0, sc, stdin));
                         }
                         continue;
@@ -1785,7 +1775,14 @@ impl Walker<'_> {
         }
         for p in &s.procsubs {
             let mut inner = sc.clone();
-            self.node(p, &mut inner, None);
+            // Expansions see the incoming pipe before the command's redirects.
+            // An output substitution instead reads its own pipe.
+            if p.output {
+                inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
+            } else if let Some(input) = &piped {
+                inner.set_stdin(input.clone());
+            }
+            self.node(&p.node, &mut inner, None);
         }
         let assigns: Vec<(String, Arg)> = s
             .assigns
@@ -1898,7 +1895,19 @@ impl Walker<'_> {
         } else {
             None
         };
-        let run = |w: &mut Self, sc: &mut Scope| -> (Option<Stdin>, Flow) {
+        // All programs this command runs see its redirects. Install a
+        // pipeline stage's fd 0 too, or remove the stdin consumed by xargs.
+        let mut fds = r.fds;
+        if local_stdin || (sc.fds.contains_key(&0) && consumes_stdin) {
+            fds.insert(
+                0,
+                InputBinding {
+                    value: inv.stdin.clone(),
+                    piped_from: piped,
+                },
+            );
+        }
+        let (feed, flow) = self.with_fds(sc, fds, |w, sc| {
             if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
                 // A redirect that cannot be opened stops the command, if the
                 // filesystem is as it looks now: the cwd is uncertain.
@@ -1906,12 +1915,7 @@ impl Walker<'_> {
                 sc.cwd = None;
                 (None, Flow::on(None))
             } else if let Some(bodies) = func {
-                // The call's redirects hold while the body runs.
-                let from = inv.piped_from.as_deref();
-                let flow = w
-                    .with_fds(sc, r.fds.clone(), |w, sc| ((), w.call(&bodies, sc, from)))
-                    .1;
-                (None, flow)
+                (None, w.call(&bodies, sc, inv.piped_from.as_deref()))
             } else {
                 // SSH forwards the effective input, including redirects on
                 // an enclosing local group or function call.
@@ -1935,23 +1939,7 @@ impl Walker<'_> {
                 }
                 (feed, flow)
             }
-        };
-        // A command with stdin of its own, a pipe or a redirect on it, runs
-        // what it walks (a child shell's program, `eval`, a function body, a
-        // script it wrote) on that input, whether or not the caller tracks
-        // fd 0: the caller's own is back when the command returns. Any other
-        // command shadows tracked stdin only when it replaces it. A peeled
-        // xargs has already taken stdin for its arguments.
-        let shadows_stdin = local_stdin || (sc.fds.contains_key(&0) && consumes_stdin);
-        let (feed, flow) = if shadows_stdin {
-            let stdin = InputBinding {
-                value: inv.stdin.clone(),
-                piped_from: piped,
-            };
-            self.with_stdin(sc, stdin, run)
-        } else {
-            run(self, sc)
-        };
+        });
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
             for p in inv.writes.iter().flatten() {
@@ -5522,5 +5510,47 @@ mod tests {
             assert_eq!(producers(&curl(stage)), [Some("curl".into())], "{stage}");
         }
         assert_eq!(producers(&curl(r#"ssh h "eval 'bash </dev/null'""#)), [None]);
+    }
+
+    #[test]
+    fn eval_applies_and_restores_redirected_descriptors() {
+        for (program, expected) in [
+            (
+                r#"exec 3<&0; eval "bash <&3; exec 3<&-" 3</dev/null; bash <&3"#,
+                vec![None, Some("curl")],
+            ),
+            (r#"eval "bash <&3" 3<&0 </dev/null"#, vec![Some("curl")]),
+            (r#"exec 3<&0; eval "exec 3</dev/null" 3<&3; bash <&3"#, vec![None]),
+        ] {
+            let src = ["cur", "l --version | ssh h '", program, "'"].concat();
+            let walk = run(&src, "/s");
+            let producers: Vec<_> = walk
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.piped_from.as_deref())
+                .collect();
+            assert_eq!(producers, expected, "{program}");
+        }
+    }
+
+    #[test]
+    fn argument_process_substitution_stdin_depends_on_its_direction() {
+        for (program, expected) in [
+            ("tee >(bash) </dev/null", None),
+            ("cat <(bash) </dev/null", Some("curl")),
+            ("exec 3<&0; tee >(bash <&3) </dev/null", Some("curl")),
+            (r#"printf "" | cat <(bash) </dev/null"#, Some("printf")),
+        ] {
+            let src = ["cur", "l --version | ssh h '", program, "'"].concat();
+            let walk = run(&src, "/s");
+            let producers: Vec<_> = walk
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.piped_from.as_deref())
+                .collect();
+            assert_eq!(producers, [expected], "{program}");
+        }
     }
 }
