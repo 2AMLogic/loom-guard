@@ -9,6 +9,12 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- Here-strings and here-documents on numbered file descriptors keep their
+  input available to commands inside a redirected group. A command reads
+  that input when it copies the descriptor to stdin. Substitutions in a
+  here-string or an unquoted here-document are checked on every descriptor.
+  Each redirection is expanded with the descriptor bindings set to its left.
+  [#67](https://github.com/2AMLogic/loom-guard/issues/67)
 - A download piped into an ssh login shell (`curl … | ssh host`,
   `wget -O - … | ssh -p 2222 host`) no longer escapes the pipe-to-shell rule
   ([#171](https://github.com/2AMLogic/loom-guard/issues/171)). With no remote
