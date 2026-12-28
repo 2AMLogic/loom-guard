@@ -85,6 +85,7 @@ pub struct Request {
 /// `LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH` and `LOOM_WORKSPACE` mark an agent
 /// step: the primary-checkout rules apply only inside one.
 /// `LOOM_DEFAULT_BRANCH` names a branch `force-op:protected` protects.
+/// `SHELL` is the executable `su -p` starts.
 pub const REQUEST_ENV: &[&str] = &[
     "TMPDIR",
     "LOOM_WORKTREE_PATH",
@@ -93,6 +94,7 @@ pub const REQUEST_ENV: &[&str] = &[
     "CARGO_TARGET_DIR",
     "GIT_INDEX_FILE",
     "LOOM_DEFAULT_BRANCH",
+    "SHELL",
 ];
 
 /// One rule that fired.
@@ -153,18 +155,20 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     }
     let cwd = req.cwd.as_deref().filter(|c| c.starts_with('/'));
     let home = req.home.as_deref().filter(|h| h.starts_with('/'));
+    let shell = req.env.get("SHELL").map(String::as_str);
     let exists = |p: &str| probe.exists(p);
     let enterable = |p: &str| probe.enterable(p);
     let physical = |p: &str| probe.physical(p);
     let (mut walked, failed) = match normalize_heredoc_delimiters_all(&req.command) {
         NormalizedHeredocs::Single(norm) => {
-            walk_normalized(&norm, cwd, home, &exists, &enterable, &physical)
+            walk_normalized(&norm, cwd, home, shell, &exists, &enterable, &physical)
         }
         NormalizedHeredocs::Ambiguous(candidates) => {
             let mut merged = walk::Walk::default();
             let mut all_failed = true;
             for cand in &candidates {
-                let (w, f) = walk_normalized(cand, cwd, home, &exists, &enterable, &physical);
+                let (w, f) =
+                    walk_normalized(cand, cwd, home, shell, &exists, &enterable, &physical);
                 all_failed &= f;
                 merged.extend(w);
             }
@@ -1530,6 +1534,7 @@ fn walk_normalized(
     norm: &str,
     cwd: Option<&str>,
     home: Option<&str>,
+    shell: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
@@ -1541,15 +1546,17 @@ fn walk_normalized(
                 parse::parse_program_raw(&bare)
             });
             let mut w = match parsed {
-                Ok(node) => walk::walk(&node, cwd, home, exists, enterable, physical),
-                Err(_) => fallback_walk_raw(&rest, cwd, home, exists, enterable, physical),
+                Ok(node) => walk::walk(&node, cwd, home, shell, exists, enterable, physical),
+                Err(_) => fallback_walk_raw(&rest, cwd, home, shell, exists, enterable, physical),
             };
             w.note("nesting-depth");
             (w, true)
         }
         None => match parse::parse_program_raw(norm) {
-            Ok(node) => (walk::walk(&node, cwd, home, exists, enterable, physical), false),
-            Err(_) => (fallback_walk_raw(norm, cwd, home, exists, enterable, physical), true),
+            Ok(node) => (walk::walk(&node, cwd, home, shell, exists, enterable, physical), false),
+            Err(_) => {
+                (fallback_walk_raw(norm, cwd, home, shell, exists, enterable, physical), true)
+            }
         },
     }
 }
@@ -1570,6 +1577,7 @@ fn fallback_walk_raw(
     src: &str,
     cwd: Option<&str>,
     home: Option<&str>,
+    shell: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
@@ -1580,13 +1588,13 @@ fn fallback_walk_raw(
     }
     if let Some(closed) = close_heredocs_raw(src) {
         if let Ok(node) = parse::parse_program_raw(&closed) {
-            return walk::walk(&node, cwd, home, exists, enterable, physical);
+            return walk::walk(&node, cwd, home, shell, exists, enterable, physical);
         }
     }
     for k in (1..lines.len()).rev() {
         let prefix: String = lines[..k].concat();
         if let Ok(node) = parse::parse_program_raw(&prefix) {
-            return walk::walk(&node, cwd, home, exists, enterable, physical);
+            return walk::walk(&node, cwd, home, shell, exists, enterable, physical);
         }
     }
     walk::Walk::default()
