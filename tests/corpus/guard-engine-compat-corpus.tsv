@@ -4933,3 +4933,39 @@ deny	write-confinement	return 0; echo x > out.txt		main-checkout			loom-guard#15
 deny	write-confinement	bash -c 'return 0; echo x > out.txt'		main-checkout			loom-guard#152	a child shell is in no function of this one	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	return() { :; }; f() { return; echo x > out.txt; }; f		main-checkout			loom-guard#152	a function named return is called like any other	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	f() { return 0 </nonexistent-xyz; echo x > out.txt; }; f		main-checkout			loom-guard#152	a redirect that cannot be opened stops the return first	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+# --- loom-guard#171: the pipe-to-shell rule through an ssh login shell (source = loom-guard#171) ---
+# With no remote command, ssh runs no program on the remote host: sshd starts the user's login
+# shell, which reads the forwarded stdin as its program (sshd(8)). So `curl … | ssh h` pipes the
+# download into a shell, as `curl … | bash` does. Since loom-guard#91 the producer reached the
+# commands of a remote program, but the login shell itself was walked without being recorded: the
+# verdict was a plain allow with `shell-stdin`. The walk now records the login shell on the input
+# ssh forwards, from the stage before the ssh command. It follows what ssh forwards: `-n`, and
+# `-f` which implies it, forward nothing, and a redirect on the ssh command, on a group or on a
+# function call around it, replaces the pipe. The bash guard's pattern takes the shell word
+# directly after the pipe, so it allows every form here: these rows state the requirement. The
+# controls carry the rule promoted, so a false firing blocks them.
+deny	core	cur{{}}l --version | ssh h		worktree			loom-guard#171	no remote command: the login shell reads the download	
+deny	core	wg{{}}et --version | ssh -p 2222 h		worktree			loom-guard#171	wget as the producer, options before the host	
+deny	core	cur{{}}l --version | sudo ssh h		worktree			loom-guard#171	behind a launcher	
+deny	core	cur{{}}l --version | { ssh h; }		worktree			loom-guard#171	the ssh command inside a compound stage	
+deny	core	f() { ssh h; }; cur{{}}l --version | f		worktree			loom-guard#171	the ssh command inside a function called as the stage	
+deny	core	cur{{}}l --version | ssh h "ssh h2"		worktree			loom-guard#171	through a second hop	
+deny	core	cur{{}}l --version | ssh -o StdinNull=no h		worktree			loom-guard#171	the configuration option leaves forwarding on	
+deny	core	cur{{}}l --version | ssh -- h		worktree			loom-guard#171	the host after the option terminator	
+deny	core	cur{{}}l --version | ssh h		worktree			loom-guard#171	the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	wg{{}}et --version | ssh -p 2222 h		worktree			loom-guard#171	the rule enforced: wget with options before the host	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | { ssh h; }		worktree			loom-guard#171	the rule enforced: inside a compound stage	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh -n h		worktree			loom-guard#171	control: `-n` reads /dev/null, so the pipe is not forwarded	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh -f h		worktree			loom-guard#171	control: `-f` implies `-n`	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh -o StdinNull=yes h		worktree			loom-guard#171	control: StdinNull is -n	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh -N h		worktree			loom-guard#171	control: a sessionless connection starts no shell	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh -G h		worktree			loom-guard#171	control: configuration inspection starts no shell	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h </dev/null		worktree			loom-guard#171	control: a redirect on the ssh command replaces the pipe it forwards	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h <<< 'echo safe'		worktree			loom-guard#171	control: a here-string on the ssh command replaces the pipe it forwards	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | { ssh h; } </dev/null		worktree			loom-guard#171	control: a redirect on a group around the ssh command replaces the pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	f() { ssh h; }; cur{{}}l --version | f </dev/null		worktree			loom-guard#171	control: a redirect on a function call around the ssh command replaces the pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h cat		worktree			loom-guard#171	control: an explicit remote command is not the login shell	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	wg{{}}et --version | ssh -p 2222 h cat		worktree			loom-guard#171	control: an explicit remote command with options before the host	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	echo hello | ssh h		worktree			loom-guard#171	control: another producer	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | true && ssh h		worktree			loom-guard#171	control: `a | b && c` is a list, so the ssh command reads the shell's stdin, not the pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	ssh h		worktree			loom-guard#171	control: the ssh command on its own has no producer	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
