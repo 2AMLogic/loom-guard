@@ -15,7 +15,9 @@ use brush_parser::ast::{
     self, Command, CommandPrefixOrSuffixItem as Item, CompoundCommand as CC,
     IoFileRedirectKind as K, IoFileRedirectTarget as T, IoRedirect as R,
 };
-use brush_parser::word::{self, Parameter, ParameterExpr as PE, TildeExpr, WordPiece};
+use brush_parser::word::{
+    self, DoubleQuotedTextKind, Parameter, ParameterExpr as PE, TildeExpr, WordPiece,
+};
 use brush_parser::{ParserOptions, Token};
 
 /// A parsed program, reduced to what the guard needs.
@@ -65,10 +67,10 @@ pub enum Node {
     /// A function definition. The body runs when the function is called,
     /// with the caller's cwd, and is judged there.
     Function(String, Box<Node>),
-    /// Syntax the guard does not model (arithmetic, `[[ ]]`). It may hold
-    /// command substitutions, which are returned for judging.
+    /// Syntax the guard does not model (arithmetic, `[[ ]]`, the tested word
+    /// of a `case`). It may hold command substitutions, which are returned
+    /// for judging.
     Opaque {
-        construct: &'static str,
         words: Vec<Word>,
     },
 }
@@ -103,7 +105,14 @@ pub struct Simple {
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
     /// Process substitutions in argument position (`diff <(a) <(b)`).
-    pub procsubs: Vec<Node>,
+    pub procsubs: Vec<ProcessSubstitution>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessSubstitution {
+    pub node: Node,
+    /// Whether the process reads from the substituted path (`>(cmd)`).
+    pub output: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +127,7 @@ pub struct Assign {
 }
 
 /// One shell word: its raw text and its expansion pieces.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
     pub raw: String,
     /// `None` when the word itself did not parse (a nested parse error).
@@ -142,8 +151,15 @@ pub enum Part {
     },
     /// `$( … )` or backticks: raw program text.
     CmdSub(String),
-    /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, …). Unresolvable.
-    Opaque(&'static str),
+    /// An expansion whose operands may run substitutions. Only a named
+    /// default-value expansion can take its result from a known variable.
+    Expansion {
+        value_from: Option<String>,
+        operands: Vec<Word>,
+    },
+    /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, `<(…)`, …).
+    /// Unresolvable.
+    Opaque,
 }
 
 #[derive(Debug, Clone)]
@@ -360,9 +376,17 @@ fn named_fd_words(src: &str, toks: &[Token]) -> Option<Vec<(NamedFd, Range<usize
 
 /// Split one raw word into parts. `None` when it does not parse.
 pub fn parse_word(raw: &str) -> Option<Vec<Part>> {
-    let pieces = word::parse(raw, &options()).ok()?;
+    word_parts(raw, None)
+}
+
+fn word_parts(raw: &str, context: Option<DoubleQuotedTextKind>) -> Option<Vec<Part>> {
+    let pieces = match context {
+        Some(kind) => word::parse_double_quoted_text(raw, kind, &options()),
+        None => word::parse(raw, &options()),
+    }
+    .ok()?;
     let mut out = Vec::new();
-    pieces_into(&pieces, false, &mut out);
+    pieces_into(&pieces, context, &mut out);
     Some(out)
 }
 
@@ -454,13 +478,13 @@ fn command(c: &Command, src: &str, blanked: &[NamedFd]) -> Node {
 fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
     match cc {
         CC::Arithmetic(a) => Node::Opaque {
-            construct: "arithmetic",
             words: vec![mk_word(&a.expr.value)],
         },
-        CC::ExtendedTest(_) => Node::Opaque {
-            construct: "extended-test",
-            words: vec![],
-        },
+        CC::ExtendedTest(test) => {
+            let mut words = Vec::new();
+            test_words(&test.expr, &mut words);
+            Node::Opaque { words }
+        }
         CC::ArithmeticForClause(f) => Node::Cond {
             arms: vec![(list(&f.body.list, src, blanked), true, Fall::No)],
             may_skip: true,
@@ -473,8 +497,8 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
             body: Box::new(list(&f.body.list, src, blanked)),
         },
         CC::CaseClause(c) => {
+            // The tested word comes first, for its substitutions.
             let mut v = vec![Node::Opaque {
-                construct: "case-value",
                 words: vec![mk_word(&c.value.value)],
             }];
             let exits_after_match = c
@@ -570,6 +594,22 @@ fn case_match(value: &str, pattern: &str) -> Option<bool> {
     }
 }
 
+fn test_words(expr: &ast::ExtendedTestExpr, out: &mut Vec<Word>) {
+    use ast::ExtendedTestExpr::*;
+    match expr {
+        And(left, right) | Or(left, right) => {
+            test_words(left, out);
+            test_words(right, out);
+        }
+        Not(inner) | Parenthesized(inner) => test_words(inner, out),
+        UnaryTest(_, word) => out.push(mk_word(&word.value)),
+        BinaryTest(_, left, right) => {
+            out.push(mk_word(&left.value));
+            out.push(mk_word(&right.value));
+        }
+    }
+}
+
 fn simple(s: &ast::SimpleCommand, src: &str, blanked: &[NamedFd]) -> Node {
     let mut out = Simple::default();
     for it in s.prefix.iter().flat_map(|p| p.0.iter()) {
@@ -631,12 +671,16 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
             }
         }
         Item::IoRedirect(io) => out.redirects.push(redirect(io, src, blanked)),
-        Item::ProcessSubstitution(_, sub) => {
-            out.procsubs.push(list(&sub.list, src, blanked));
+        Item::ProcessSubstitution(kind, sub) => {
+            let output = matches!(kind, ast::ProcessSubstitutionKind::Write);
+            out.procsubs.push(ProcessSubstitution {
+                node: list(&sub.list, src, blanked),
+                output,
+            });
             // Keep its place in argv: `cp <(cmd) dest` has two operands.
             out.words.push(Word {
                 raw: "<(…)".to_owned(),
-                parts: Some(vec![Part::Opaque("process-substitution")]),
+                parts: Some(vec![Part::Opaque]),
             });
         }
     }
@@ -834,13 +878,7 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
         },
         R::HereDocument(fd, h) => {
             let body_parts = if h.requires_expansion {
-                word::parse_heredoc(&h.doc.value, &options())
-                    .ok()
-                    .map(|pieces| {
-                        let mut out = Vec::new();
-                        pieces_into(&pieces, true, &mut out);
-                        out
-                    })
+                word_parts(&h.doc.value, Some(DoubleQuotedTextKind::HereDoc))
             } else {
                 None
             };
@@ -854,7 +892,12 @@ fn redirect_of(io: &R, src: &str, blanked: &[NamedFd]) -> Redirect {
     }
 }
 
-fn pieces_into(pieces: &[word::WordPieceWithSource], quoted: bool, out: &mut Vec<Part>) {
+fn pieces_into(
+    pieces: &[word::WordPieceWithSource],
+    context: Option<DoubleQuotedTextKind>,
+    out: &mut Vec<Part>,
+) {
+    let quoted = context.is_some();
     for p in pieces {
         match &p.piece {
             WordPiece::Text(t) => push_lit(out, t, quoted),
@@ -869,18 +912,21 @@ fn pieces_into(pieces: &[word::WordPieceWithSource], quoted: bool, out: &mut Vec
                 if v.is_empty() {
                     push_lit(out, "", true);
                 }
-                pieces_into(v, true, out)
+                pieces_into(v, Some(DoubleQuotedTextKind::WordInDoubleQuotes), out)
             }
             WordPiece::TildeExpansion(t) => out.push(match t {
                 TildeExpr::Home => Part::Tilde(None),
                 TildeExpr::UserHome(u) => Part::Tilde(Some(u.clone())),
-                _ => Part::Opaque("tilde-dirstack"),
+                // `~+`, `~-` and `~N` name the directory stack.
+                _ => Part::Opaque,
             }),
             WordPiece::CommandSubstitution(s) | WordPiece::BackquotedCommandSubstitution(s) => {
                 out.push(Part::CmdSub(s.clone()))
             }
-            WordPiece::ArithmeticExpression(_) => out.push(Part::Opaque("arithmetic")),
-            WordPiece::ParameterExpansion(pe) => out.push(param(pe, quoted)),
+            WordPiece::ArithmeticExpression(a) => {
+                out.push(arithmetic_operands(a, None));
+            }
+            WordPiece::ParameterExpansion(pe) => out.push(param(pe, context)),
         }
     }
 }
@@ -898,51 +944,110 @@ fn push_lit(out: &mut Vec<Part>, t: &str, quoted: bool) {
     });
 }
 
-fn param(pe: &PE, quoted: bool) -> Part {
-    let named = |p: &Parameter| match p {
-        Parameter::Named(n) => Some(n.clone()),
-        _ => None,
-    };
+/// Keep operand boundaries and quote context. Only operands that might hold
+/// a substitution need a second word parse.
+fn with_operands<'a>(
+    value: Part,
+    operands: impl IntoIterator<Item = &'a str>,
+    context: Option<DoubleQuotedTextKind>,
+) -> Part {
+    let words: Vec<_> = operands
+        .into_iter()
+        .filter(|raw| raw.contains("$(") || raw.contains('`'))
+        .map(|raw| Word {
+            raw: raw.to_owned(),
+            parts: word_parts(raw, context),
+        })
+        .collect();
+    if words.is_empty() {
+        value
+    } else {
+        let value_from = match value {
+            Part::VarOr { name, .. } => Some(name),
+            _ => None,
+        };
+        Part::Expansion {
+            value_from,
+            operands: words,
+        }
+    }
+}
+
+fn arithmetic_operands(
+    first: &ast::UnexpandedArithmeticExpr,
+    second: Option<&ast::UnexpandedArithmeticExpr>,
+) -> Part {
+    // Arithmetic expands dollar and backtick substitutions even between
+    // single quotes. As in a here-doc body, quote characters are ordinary.
+    let values = std::iter::once(first)
+        .chain(second)
+        .map(|e| e.value.as_str());
+    with_operands(Part::Opaque, values, Some(DoubleQuotedTextKind::HereDoc))
+}
+
+fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
+    let default_context = context.map(|kind| match kind {
+        DoubleQuotedTextKind::HereDoc | DoubleQuotedTextKind::WordInHereDocOrPrompt => {
+            DoubleQuotedTextKind::WordInHereDocOrPrompt
+        }
+        _ => DoubleQuotedTextKind::WordInDoubleQuotes,
+    });
     match pe {
         PE::Parameter {
-            parameter,
+            parameter: Parameter::Named(name),
             indirect: false,
-        } => named(parameter).map_or(Part::Opaque("special-parameter"), |n| Part::Var(n, quoted)),
+        } => Part::Var(name.clone(), context.is_some()),
         PE::UseDefaultValues {
             parameter,
-            indirect: false,
+            indirect,
             default_value,
             ..
         }
         | PE::AssignDefaultValues {
             parameter,
-            indirect: false,
+            indirect,
             default_value,
             ..
-        } => match named(parameter) {
-            Some(name) => Part::VarOr {
-                name,
-                default: default_value.clone(),
-            },
-            None => Part::Opaque("special-parameter"),
-        },
+        } => {
+            let value = match (parameter, indirect) {
+                (Parameter::Named(name), false) => Part::VarOr {
+                    name: name.clone(),
+                    default: default_value.clone(),
+                },
+                _ => Part::Opaque,
+            };
+            with_operands(value, default_value.as_deref(), default_context)
+        }
         PE::UseAlternativeValue {
-            alternative_value: Some(v),
+            alternative_value: operand,
             ..
         }
         | PE::IndicateErrorIfNullOrUnset {
-            error_message: Some(v),
+            error_message: operand,
             ..
-        } => {
-            // The operand may hold a substitution (`${X:+$(cmd)}`): keep it
-            // visible to the walker as an opaque part with that text.
-            if v.contains("$(") || v.contains('`') {
-                Part::CmdSub(format!("echo {v}"))
-            } else {
-                Part::Opaque("parameter-expansion")
-            }
+        } => with_operands(Part::Opaque, operand.as_deref(), default_context),
+        PE::RemoveSmallestSuffixPattern { pattern, .. }
+        | PE::RemoveLargestSuffixPattern { pattern, .. }
+        | PE::RemoveSmallestPrefixPattern { pattern, .. }
+        | PE::RemoveLargestPrefixPattern { pattern, .. }
+        | PE::UppercaseFirstChar { pattern, .. }
+        | PE::UppercasePattern { pattern, .. }
+        | PE::LowercaseFirstChar { pattern, .. }
+        | PE::LowercasePattern { pattern, .. } => {
+            with_operands(Part::Opaque, pattern.as_deref(), None)
         }
-        _ => Part::Opaque("parameter-expansion"),
+        PE::ReplaceSubstring {
+            pattern,
+            replacement,
+            ..
+        } => with_operands(
+            Part::Opaque,
+            std::iter::once(pattern.as_str()).chain(replacement.as_deref()),
+            None,
+        ),
+        PE::Substring { offset, length, .. } => arithmetic_operands(offset, length.as_ref()),
+        // The other forms (`${#x}`, `${!x}`, …) have no word operand.
+        _ => Part::Opaque,
     }
 }
 
@@ -1368,7 +1473,7 @@ mod named_fd_tests {
             } => {
                 format!("{}; cond({})", render(condition), render(body))
             }
-            Node::Opaque { construct, .. } => construct.to_string(),
+            Node::Opaque { .. } => "opaque".to_string(),
             other => format!("{other:?}").chars().take(30).collect::<String>(),
         }
     }
@@ -1416,7 +1521,7 @@ mod named_fd_tests {
             ),
             (
                 "case $x in x) : ;; y) : ;; esac {fd}<>out",
-                "{ case-value; cond(:; :); } {fd}NoneReadWriteout",
+                "{ opaque; cond(:; :); } {fd}NoneReadWriteout",
             ),
             ("( :; ){f}>out", "({ :; } {f}NoneWriteout)"),
             ("( :; ) {f}>out", "({ :; } {f}NoneWriteout)"),
@@ -1433,7 +1538,7 @@ mod named_fd_tests {
                 "{ :; } {a}>/dev/null {b}</dev/null; echo hi",
                 "{ :; } {a}NoneWrite/dev/null {b}NoneRead/dev/null; echo hi",
             ),
-            ("(( 1 )) {f}>out", "{ arithmetic; } {f}NoneWriteout"),
+            ("(( 1 )) {f}>out", "{ opaque; } {f}NoneWriteout"),
         ] {
             assert_eq!(shape(src), want, "{src:?}");
         }

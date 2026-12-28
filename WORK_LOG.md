@@ -10,6 +10,31 @@ _None yet._
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #167**: fix: track a function's definitions by the status it finished with
+- **PR #166**: fix: judge substitutions in arithmetic, tests and parameter expansions
+- **Issue #152** (closed): Track function definitions separately on return and fallthrough by exit status
+- **Issue #154** (closed): A command substitution inside `$(( ))`, `[[ ]]` or `${x%…}` is never judged
+
+### 2026-12-26
+
+- **PR #165**: test: resolve each corpus gap disposition once in the report renderer
+- **PR #163**: Test each rule's family against the toggle that reaches it and the README
+- **PR #161**: refactor: remove the write-only Invocation.runtime_args field
+- **PR #157**: Validate corpus gap dispositions in one pass over the outcomes
+- **PR #155**: refactor: drop the unread construct labels from opaque parse nodes
+- **PR #153**: Build the corpus disposition key once per entry lookup
+- **PR #149**: Use the common fd 0 self-copy path for literal redirects
+- **Issue #162** (closed): Resolve each gap disposition once when rendering the corpus report
+- **Issue #159** (closed): Test that each rule's family entry matches the toggle that really applies and the README
+- **Issue #135** (closed): Remove the write-only Invocation.runtime_args field
+- **Issue #134** (closed): Remove the unread Rule.family column from the rule table
+- **Issue #156** (closed): Validate corpus gap dispositions in one pass over the outcomes
+- **Issue #150** (closed): Drop the unread construct labels on Part::Opaque and Node::Opaque
+- **Issue #151** (closed): Build the corpus disposition key once per entry lookup
+- **Issue #148** (closed): Use the common fd 0 self-copy path for literal redirects
+
 ### 2026-12-25
 
 - **PR #144**: Do not fire primary-checkout rules on help requests

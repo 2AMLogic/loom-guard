@@ -15,11 +15,85 @@ its GitHub Release notes, so a tag cannot be released without one.
   here-string or an unquoted here-document are checked on every descriptor.
   Each redirection is expanded with the descriptor bindings set to its left.
   [#67](https://github.com/2AMLogic/loom-guard/issues/67)
+- A download piped into an ssh login shell (`curl … | ssh host`,
+  `wget -O - … | ssh -p 2222 host`) no longer escapes the pipe-to-shell rule
+  ([#171](https://github.com/2AMLogic/loom-guard/issues/171)). With no remote
+  command, sshd starts the remote user's login shell, which reads the
+  forwarded stdin as its program, one hop further than `curl … | bash`. The
+  walk read that input as the shell's program (#85) and, since #91, handed
+  the producer to the commands of a remote program, but recorded no shell
+  for the login shell itself: the rule had nothing to take, and the verdict
+  was a plain allow with `shell-stdin`. The walk now records the login shell
+  on the input ssh forwards, from the stage before the ssh command, as a
+  shell in a remote program is. It follows what ssh forwards: `-n`, and `-f`
+  which implies it, forward nothing, and a redirect on the ssh command, on a
+  group or on a function call around it, replaces the pipe. An explicit
+  remote command is not the login shell, and another producer is not a
+  download. The rule stays in log mode. The compatibility corpus covers these
+  cases in 25 rows, the controls with the rule promoted. No rule id or config
+  key changes.
+- A shell that reads a descriptor saved from an outer pipe, in a later stage
+  of a nested pipeline, carries the outer pipe's producer, including behind
+  SSH ([#170](https://github.com/2AMLogic/loom-guard/issues/170)). Each
+  descriptor keeps the producers from all reachable paths, so
+  `catastrophic:curl-pipe-shell` can match regardless of branch order.
+  Command and input process substitutions start with the stage's input.
+  Function bodies, `eval`, and child shells see the invocation's redirects
+  on every descriptor. Local stages still use the preceding stage as
+  written when their input has no known producer (#76). An output process
+  substitution receives its own pipe. The rule stays in log mode.
+- The walker tracks what a function leaves by the status it finished with,
+  and a `return` ends the function's invocation
+  ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
+  path through a function to its end: a `return` (or the last command of a
+  branch) ends it there, so a definition written after the return never
+  exists, and a caller joined by `&&`, by `||` or an `if` arm sees the
+  definitions of the status it runs with; a later command can see either.
+  The walk walked every element of a body, unioned the definitions of its
+  branches and let a later unconditional definition replace the union, so
+  with `report() { read -r before; }` and `setup() { return 0; report() {
+  read -r after; }; }`, `true && setup; report <<<marker` gave the marker to
+  both readers (bash: `before` only), and with one reader defined on each
+  exit of an `if`, `setup || report <<<failure` never reached the failure
+  one. Each command now reports where control goes (`Flow`: whether it goes
+  on, with what status, what each `return` left, and the scope on success
+  and on failure when they differ), a chain and an `if` select from it, and
+  the walker walks nothing after a `return` it knows runs: in a function or
+  a sourced file, on a reachable path, not in a subshell or a pipeline
+  stage, not shadowed by a function of that name, and not stopped by a
+  redirect that cannot be opened. Outside a function bash reports an error
+  and goes on, and so does the walk. The status of a `cd` that cannot be
+  entered is now its command's through a function, a group, a subshell and
+  a chain, so `! cd /unenterable && x` and `true || cd /unenterable && x`
+  judge `x` from where the shell is, not as if the cd had worked, and a
+  condition the walk knows (`if true`) no longer leaves the branch that
+  cannot run in what follows. Twenty-five `loom-guard#152` corpus rows hold
+  the line: eleven `allow` rows that the walk blocked before. Of the rows
+  that were there, one changes class label: 2045 (`f && { cd /tmp; } && true
+  || { :; cd /usr; } && g`) now records `rm-scope-unresolved-var` with
+  `rm-target` instead of `rm-scope-outside-repo` with `Understood`, because
+  the call runs after either side of the `||` and the walk now sees both
+  directories instead of the last one walked. It is still a log-mode `would`
+  on an allow row. Agreement is 4350 of 4651 judged rows (93%). No rule id
+  or config key changes.
+- The guard now judges command substitutions in arithmetic expansions,
+  extended test operands, and the patterns, replacements, offsets, lengths
+  and indirect defaults of parameter expansions
+  ([#154](https://github.com/2AMLogic/loom-guard/issues/154)).
 - The `primary-checkout-mutation:*` rules no longer fire on help requests:
   `-h` or `--help` given to `git commit`, `git switch` or `git checkout`
   outside an option's value, and `-h`, `--help` or `--help=<bool>` (last one
   wins) given to `gh pr checkout`
   ([#126](https://github.com/2AMLogic/loom-guard/issues/126)).
+- README "Rules": the `Toggle` column named `sql` for `sql-ddl` and
+  `sql-delete-no-where`, and `cargoClean` for
+  `cargo-clean-scope-outside-repo`. Neither key is read, so setting either
+  to `false` in `.loom/config.json` switched nothing off. The keys are
+  `sqlDdl` and `cargoCleanScope`. A test now runs a sample command for
+  every rule with its family on and off under the name the README gives
+  that family, so a name that reaches no family, a rule in no family that a
+  family switches off, and a rules table without one row per rule each fail
+  it ([#159](https://github.com/2AMLogic/loom-guard/issues/159)).
 
 ### Added
 
@@ -48,7 +122,73 @@ its GitHub Release notes, so a tag cannot be released without one.
   ([#136](https://github.com/2AMLogic/loom-guard/issues/136)). No verdict,
   rule id or config key changes.
 
+- `parse::Part::Opaque` is a unit variant, and `parse::Node::Opaque` keeps
+  only its `words`. The construct labels they carried (`"arithmetic"`,
+  `"case-value"`, `"special-parameter"`, …) were never read: the walker
+  judges an `Opaque` node's words without looking at a label, and the
+  construct classes in `Verdict.unresolved` come from the walker alone
+  ([#150](https://github.com/2AMLogic/loom-guard/issues/150)). No verdict,
+  rule id, `unresolved` class or config key changes.
+
+- `walk::Invocation.runtime_args` is removed. It was set for `xargs` and
+  `find -exec` and never read, so it suggested a difference in treatment
+  that no rule makes
+  ([#135](https://github.com/2AMLogic/loom-guard/issues/135)). No verdict,
+  rule id or config key changes.
+
 ### Fixed
+
+- A download piped into a shell behind ssh (`curl … | ssh host 'bash'`,
+  `wget … | ssh host sh`) no longer escapes the pipe-to-shell rule
+  ([#91](https://github.com/2AMLogic/loom-guard/issues/91)). ssh hands its
+  stdin to the remote program, so a shell there reads what was piped in, one
+  hop further than `curl … | bash`. The walk gave the remote scope the
+  command's stdin (#85) but not the name of the stage before the ssh command:
+  the remote shell had `piped_from = None`, and the verdict was a plain allow
+  where the local pipeline records `catastrophic:curl-pipe-shell`. The
+  producer now reaches every command in the remote program with the feed, as
+  it does through a compound pipeline stage, and through a second hop. It
+  follows what ssh forwards: `-n`, and `-f` which implies it, forward
+  nothing, and a redirect on the ssh command replaces the pipe. A later stage
+  of a pipeline inside the remote program keeps the producer it reads, and
+  the first stage keeps the one ssh forwarded. Inside the remote program the
+  producer follows fd 0: a redirect on the shell, on a group or a function
+  call around it, a remote `exec`, an `xargs` that takes the pipe and ssh's
+  `-o StdinNull=yes` all drop it. A saved descriptor follows the bindings from
+  reachable branches and chains. A group's redirects apply while its body runs.
+  The rule stays in log mode. The first command of a nested local pipeline
+  inherits the outer producer while it reads that pipe. SSH recognizes clustered
+  `-o` settings, including quoted or commented values, and treats
+  `ForkAfterAuthentication=yes` like `-f`. It skips the remote program with
+  `-G`, `-N` or `SessionType=none`. A call's descriptor redirects hold
+  while the function body runs. A remote background command reads `/dev/null`
+  by default and can restore the forwarded pipe from a saved descriptor. A
+  function defined on several branches leaves the descriptors its bodies leave,
+  not the ones from before the call.
+  The compatibility corpus covers these cases in 64 rows.
+- A download piped into a shell through `su` (`curl … | su -c 'bash'`,
+  `curl … | su`, `wget … | sudo su -`) no longer escapes the pipe-to-shell rule
+  ([#172](https://github.com/2AMLogic/loom-guard/issues/172)). su hands its
+  stdin to what it runs: the shell running the program of `-c` (also
+  `--command` and `--session-command`, in a cluster like `-lc`, past the
+  user), or, with no `-c`, the shell itself, reading its program from stdin
+  as `curl … | bash` does. The walk gave the program the command's stdin
+  (#80) but not the name of the stage before the su command, and a bare `su`
+  named no shell at all, so both recorded `shell-stdin` with no rule. The
+  producer now reaches the program with the feed, as it does through an ssh
+  remote program, and follows fd 0 inside it: a redirect on the su command,
+  on the shell in the program, an `exec`, or an `xargs` that takes the pipe
+  all drop it. With no `-c`, the shell su starts is a command of its own,
+  as the root shell of `sudo -s` is. The executable su selects decides what
+  reads the pipe: the one `-s` names, `$SHELL` where `-p` keeps the
+  environment (the request now carries `SHELL`), else the user's shell,
+  which stands as `sh`. That executable takes `-c` and the program, so
+  `su -s /bin/echo -c bash` runs no shell. Where the selection cannot be
+  read, `su-shell` is recorded and the rule does not fire. Options are read
+  as util-linux 2.39 reads them: abbreviated long options count, and an
+  unknown or ambiguous one (`-C` among them), `--help` and `--version` end su
+  before it runs anything. The rule stays in log mode. The compatibility
+  corpus covers these cases in 55 rows.
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
   not by the branch checked out

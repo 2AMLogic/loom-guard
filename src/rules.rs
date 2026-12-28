@@ -360,7 +360,7 @@ impl Hits {
 
 fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     for w in &inv.writes {
-        write_target(inv, w.as_deref(), ctx, h);
+        write_target(w.as_deref(), ctx, h);
     }
     let Some(name) = inv.name() else { return };
     let args = inv.args();
@@ -425,7 +425,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                         raw: of.to_owned(),
                         glob: false,
                     });
-                    write_target(inv, t.as_deref(), ctx, h);
+                    write_target(t.as_deref(), ctx, h);
                 }
             }
         }
@@ -447,10 +447,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         sql(inv, ctx, h);
     }
     if crate::walk::SHELLS.contains(&name)
-        && inv
-            .piped_from
-            .as_deref()
-            .is_some_and(|f| f == "curl" || f == "wget")
+        && inv.pipe_producers().any(|f| matches!(f, "curl" | "wget"))
     {
         h.add("catastrophic:curl-pipe-shell");
     }
@@ -473,7 +470,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         }
     }
     for t in writer_operands(inv, ctx) {
-        write_target(inv, t.as_deref(), ctx, h);
+        write_target(t.as_deref(), ctx, h);
     }
 }
 
@@ -735,7 +732,7 @@ fn rm(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
             h.add("catastrophic:rm-home");
             continue;
         }
-        if catastrophic_scope && recursive && is_repo_destruction(&dir, is_glob, ctx) {
+        if catastrophic_scope && recursive && is_repo_destruction(&dir, ctx) {
             h.add("catastrophic:rm-repo");
             continue;
         }
@@ -745,7 +742,7 @@ fn rm(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         }
         if !is_glob {
             // Deleting is writing: the same confinement as any other write.
-            write_target(inv, Some(&dir), ctx, h);
+            write_target(Some(&dir), ctx, h);
         }
         if scope_on && !in_temp(&dir, ctx) {
             let s = ctx
@@ -767,9 +764,9 @@ fn within_root(path: &str, root: &str, ctx: &Ctx) -> bool {
     repo::is_within(path, root) || repo::is_within(&ctx.probe.physical(path), root)
 }
 
-/// `dir` (or its contents when `glob`) is the session repo's primary
+/// `dir` (or its contents, for a whole-directory glob) is the session repo's primary
 /// checkout, an ancestor of it, its `.git`, or any Loom workspace's root.
-fn is_repo_destruction(dir: &str, glob: bool, ctx: &Ctx) -> bool {
+fn is_repo_destruction(dir: &str, ctx: &Ctx) -> bool {
     // `repo_of` reports a physical `toplevel`, so a path spelled through a
     // symlink is also compared by where it lands: `rm -rf <link>/` and
     // `rm -rf <link>/.git` destroy the real checkout.
@@ -781,7 +778,6 @@ fn is_repo_destruction(dir: &str, glob: bool, ctx: &Ctx) -> bool {
                 return true;
             }
         }
-        let _ = glob;
     }
     for d in spellings {
         if let Some(top) = d.strip_suffix("/.git") {
@@ -1007,7 +1003,7 @@ fn is_procsub(a: &Arg) -> bool {
     a.raw == "<(…)"
 }
 
-fn write_target(inv: &Invocation, path: Option<&str>, ctx: &Ctx, h: &mut Hits) {
+fn write_target(path: Option<&str>, ctx: &Ctx, h: &mut Hits) {
     let Some(path) = path else {
         h.unresolved("write-target");
         if ctx.on(Family::WorktreeIsolation)
@@ -1024,7 +1020,6 @@ fn write_target(inv: &Invocation, path: Option<&str>, ctx: &Ctx, h: &mut Hits) {
     if path.starts_with("/dev/") || !ctx.on(Family::WorktreeIsolation) {
         return;
     }
-    let _ = inv;
     let Some(r) = ctx.repo_of(path) else { return };
     if r.is_primary && r.managed_worktrees {
         h.add("worktree-write-confinement");
