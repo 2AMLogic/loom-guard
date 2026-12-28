@@ -4823,6 +4823,42 @@ allow	core	gh api repos/o/r/issues/7/comments -f body="@octocat/team the notes a
 allow	core	gh api repos/o/r/issues/7/comments -f body="@/tmp/my review.md"					loom-guard#129	a quoted path with a space on gh api; the bash guard denies it
 deny	core	gh api repos/o/r/issues/7/comments --raw-field body=@./notes					loom-guard#129	a leading ./ and no text-file extension, through --raw-field
 deny	core	gh api repos/o/r/issues/7/comments -f body=@notes.md					loom-guard#129	a bare name with a text-file extension on gh api
+deny	write-confinement	echo "$(( $(echo hi > "$1") ))"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	arithmetic expansion visits the redirect in its command substitution
+deny	write-confinement	[[ -n "$(echo hi > "$1")" ]]		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	extended test visits the redirect in its operand
+deny	write-confinement	echo "${x%$(echo hi > "$1")}"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	suffix removal visits the redirect in its pattern
+allow	write-confinement	[[ -n '$(echo hi > "$1")' ]]		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#154	single-quoted test operand is literal data
+# --- loom-guard#152: a function leaves the definitions of the path it finished on, and a `return` ends its invocation (source = loom-guard#152) ---
+# Bash runs one path through a function to its end. A `return` (or the last command of a
+# branch) ends the invocation there, so nothing written after the return runs, and a caller
+# joined by `&&`, by `||` or an `if` arm sees the definitions of the status it runs with; a
+# later command can see either. `out.txt` is a relative write into the primary checkout and
+# `/tmp/ok.txt` is not; only worktree-write-confinement is at deny in these rows.
+allow	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; return 1; else g() { echo x > /tmp/ok.txt; }; return 0; fi; }; setup && g		main-checkout			loom-guard#152	on success the function left the /tmp body: joined by &&, the call never runs the other	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; return 1; else g() { echo x > /tmp/ok.txt; }; return 0; fi; }; setup || g		main-checkout			loom-guard#152	on failure it left the primary-checkout body: joined by ||, the call runs it	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; return 1; else g() { echo x > /tmp/ok.txt; }; return 0; fi; }; setup; g		main-checkout			loom-guard#152	a later command can run either body	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; return 1; else g() { echo x > /tmp/ok.txt; }; return 0; fi; }; if setup; then g; else :; fi		main-checkout			loom-guard#152	the then arm runs on success: the /tmp body	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; return 1; else g() { echo x > /tmp/ok.txt; }; return 0; fi; }; if setup; then :; else g; fi		main-checkout			loom-guard#152	the else arm runs on failure: the primary-checkout body	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; false; else g() { echo x > /tmp/ok.txt; }; true; fi; }; setup && g		main-checkout			loom-guard#152	falling through on a known final status leaves the same: joined by &&, the /tmp body runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	setup() { if condition; then g() { echo x > out.txt; }; false; else g() { echo x > /tmp/ok.txt; }; true; fi; }; setup || g		main-checkout			loom-guard#152	falling through on a failure: joined by ||, the primary-checkout body runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	g() { echo x > /tmp/ok.txt; }; setup() { return 0; g() { echo x > out.txt; }; }; true && setup; g		main-checkout			loom-guard#152	a definition after the return never exists: the call still finds the earlier one	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	g() { echo x > /tmp/ok.txt; }; setup() { return 0; g() { echo x > out.txt; }; }; if true; then setup; fi; g		main-checkout			loom-guard#152	same after a conditional join	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { return 0; echo x > out.txt; }; f		main-checkout			loom-guard#152	what follows a return never runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { ! return 0; echo x > out.txt; }; f		main-checkout			loom-guard#152	a negated return ends the invocation all the same	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { if true; then return 1; fi; echo x > out.txt; }; f		main-checkout			loom-guard#152	under a condition the walk knows is taken	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { for i in 1; do return 0; done; echo x > out.txt; }; f		main-checkout			loom-guard#152	a return in the first iteration of a known list	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { ( return 0; echo x > out.txt ); }; f		main-checkout			loom-guard#152	a subshell's return ends the subshell, and what follows it there never runs	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { eval 'return 0'; echo x > out.txt; }; f		main-checkout			loom-guard#152	eval runs in the function: its return ends the function	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	write-confinement	f() { builtin return 0; echo x > out.txt; }; f		main-checkout			loom-guard#152	builtin return is the builtin	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	f() { if condition; then return 1; fi; echo x > out.txt; }; f		main-checkout			loom-guard#152	a return the condition may skip: the write may run	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	f() { false && return 0; echo x > out.txt; }; f		main-checkout			loom-guard#152	a return the chain skips	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	f() { while condition; do return 0; done; echo x > out.txt; }; f		main-checkout			loom-guard#152	a loop that may not run	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	g() { return 1; }; f() { g; echo x > out.txt; }; f		main-checkout			loom-guard#152	a callee's return ends the callee only	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	f() { false; echo x > out.txt; }; f		main-checkout			loom-guard#152	control: an ordinary failure does not end the invocation	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	return 0; echo x > out.txt		main-checkout			loom-guard#152	outside a function bash reports an error and goes on	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	bash -c 'return 0; echo x > out.txt'		main-checkout			loom-guard#152	a child shell is in no function of this one	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	return() { :; }; f() { return; echo x > out.txt; }; f		main-checkout			loom-guard#152	a function named return is called like any other	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	write-confinement	f() { return 0 </nonexistent-xyz; echo x > out.txt; }; f		main-checkout			loom-guard#152	a redirect that cannot be opened stops the return first	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+
 # --- loom-guard#75: a function body reads the stdin of its call ---
 # The write-confinement rows use marker writes in the simulated fixture tree.
 deny	write-confinement	f() { bash; }; echo 'echo pipe-marker > {{REPO}}/pipe-marker.txt' | f		worktree			loom-guard#75	a pipe into the function: the shell in its body reads it	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}

@@ -67,6 +67,18 @@ or `.txt` and so cannot tell a prefix from an extension. Three allow rows
 hold a quoted path with a space in it (`--body "@/tmp/my review.md"`), which
 the bash guard denies: here it is more than one word, so it is prose.
 
+The twenty-five `loom-guard#152` rows hold the line for what a function
+leaves by the status it finished with. A `return` ends the function's
+invocation where it is written, so a definition after it never exists and a
+write after it never runs; a caller joined by `&&`, by `||` or an `if` arm
+sees the definitions of the status it runs with, and a later command can see
+either. In these rows `out.txt` is a relative write into the primary checkout
+and `/tmp/ok.txt` is not, with only `worktree-write-confinement` at deny. The
+`deny` rows are the writes that may run: a return the condition or the chain
+skips, a callee's, one in a loop that may not run, one outside a function,
+in a child shell, behind a function named `return`, or stopped by a redirect
+that cannot be opened.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):
