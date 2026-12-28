@@ -171,6 +171,29 @@ its GitHub Release notes, so a tag cannot be released without one.
   function defined on several branches leaves the descriptors its bodies leave,
   not the ones from before the call.
   The compatibility corpus covers these cases in 64 rows.
+- A download piped into a shell through `su` (`curl … | su -c 'bash'`,
+  `curl … | su`, `wget … | sudo su -`) no longer escapes the pipe-to-shell rule
+  ([#172](https://github.com/2AMLogic/loom-guard/issues/172)). su hands its
+  stdin to what it runs: the shell running the program of `-c` (also
+  `--command` and `--session-command`, in a cluster like `-lc`, past the
+  user), or, with no `-c`, the shell itself, reading its program from stdin
+  as `curl … | bash` does. The walk gave the program the command's stdin
+  (#80) but not the name of the stage before the su command, and a bare `su`
+  named no shell at all, so both recorded `shell-stdin` with no rule. The
+  producer now reaches the program with the feed, as it does through an ssh
+  remote program, and follows fd 0 inside it: a redirect on the su command,
+  on the shell in the program, an `exec`, or an `xargs` that takes the pipe
+  all drop it. With no `-c`, the shell su starts is a command of its own,
+  as the root shell of `sudo -s` is. The executable su selects decides what
+  reads the pipe: the one `-s` names, `$SHELL` where `-p` keeps the
+  environment (the request now carries `SHELL`), else the user's shell,
+  which stands as `sh`. That executable takes `-c` and the program, so
+  `su -s /bin/echo -c bash` runs no shell. Where the selection cannot be
+  read, `su-shell` is recorded and the rule does not fire. Options are read
+  as util-linux 2.39 reads them: abbreviated long options count, and an
+  unknown or ambiguous one (`-C` among them), `--help` and `--version` end su
+  before it runs anything. The rule stays in log mode. The compatibility
+  corpus covers these cases in 55 rows.
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
   not by the branch checked out
