@@ -1947,7 +1947,18 @@ impl Walker<'_> {
                 }
             }
             "unset" if in_shell => {
-                sc.exec_function = false; // it may remove the function
+                // Plain unset can fall back to a function. Only trust
+                // variable options before the first operand or --.
+                let mut flags = args
+                    .iter()
+                    .take_while(|a| a.is_option() && !a.is("--"))
+                    .peekable();
+                let variables_only = flags.peek().is_some()
+                    && flags.all(|a| {
+                        a.as_str()
+                            .is_some_and(|s| s[1..].chars().all(|c| matches!(c, 'v' | 'n')))
+                    });
+                sc.exec_function &= variables_only;
                 for a in args.iter().filter(|a| !a.is_option()) {
                     match a.as_str() {
                         Some(t) => sc.set(t.split('[').next().unwrap_or(t), None),
@@ -3208,12 +3219,20 @@ mod tests {
                 .collect()
         };
         let text = |t: &str| Some(Stdin::Text(t.to_owned()));
-        // No tracked fd 0 before the call.
-        let w = run("exec() { bash; }; exec <<<'touch feed'; bash", "/s");
-        assert_eq!(inputs(&w), [text("touch feed"), None]);
-        // The caller's own fd 0 is tracked before the call.
-        let w = run("exec <<<'touch caller'; exec() { bash; }; exec <<<'touch feed'; bash", "/s");
-        assert_eq!(inputs(&w), [text("touch feed"), text("touch caller")]);
+        for cleanup in [
+            "",
+            "unset -v label; ",
+            "unset -n label; ",
+            "unset -vn exec; ",
+        ] {
+            let call = format!("exec() {{ bash; }}; {cleanup}exec <<<'touch feed'; bash");
+            // No tracked fd 0 before the call.
+            let w = run(&call, "/s");
+            assert_eq!(inputs(&w), [text("touch feed"), None], "{call}");
+            // The caller's own fd 0 is tracked before the call.
+            let w = run(&format!("exec <<<'touch caller'; {call}"), "/s");
+            assert_eq!(inputs(&w), [text("touch feed"), text("touch caller")], "{call}");
+        }
         // The bare builtin keeps its redirect, also through `command`.
         for call in ["exec <<<'touch feed'", "command exec <<<'touch feed'"] {
             let w = run(&format!("{call}; bash"), "/s");
@@ -3248,6 +3267,8 @@ mod tests {
             "for x in $y; do exec() { :; }; done; exec touch a",
             "f() { return; exec() { :; }; }; f; exec touch a",
             "exec() { :; }; unset -f exec; exec touch a",
+            "exec() { :; }; unset -nf exec; exec touch a",
+            "exec() { :; }; unset -- -v exec; exec touch a",
             "exec() { :; }; if [ -e /x ]; then unset -f exec; fi; exec touch a",
             "exec() { :; }; bash -c 'exec touch a'",
         ] {
