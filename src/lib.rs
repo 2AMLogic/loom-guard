@@ -1124,16 +1124,16 @@ fn mentions_locale_assignment(src: &str) -> bool {
         .any(|v| src.contains(v))
 }
 
+/// `src` under the UTF-8 reading of its here-document delimiters only. An
+/// ambiguous command lists that reading first, before the POSIX one, in
+/// [`normalize_heredoc_delimiters_all`]; the readings after it are dropped,
+/// since evaluation judges them all and this is for tests.
 #[cfg(test)]
 fn normalize_heredoc_delimiters(src: &str) -> Cow<'_, str> {
-    if !src.contains('<') || !src.contains('$') {
-        return Cow::Borrowed(src);
+    match normalize_heredoc_delimiters_all(src) {
+        NormalizedHeredocs::Single(norm) => norm,
+        NormalizedHeredocs::Ambiguous(mut candidates) => Cow::Owned(candidates.remove(0)),
     }
-    let rewrites = scan_heredocs(src, UnicodeDelimMode::Utf8).rewrites;
-    if rewrites.is_empty() {
-        return Cow::Borrowed(src);
-    }
-    Cow::Owned(apply_rewrites(src, &rewrites))
 }
 
 /// The heredoc word after `<<` at `at`: its delimiter with quotes and
