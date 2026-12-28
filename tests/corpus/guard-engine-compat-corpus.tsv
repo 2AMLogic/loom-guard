@@ -4933,3 +4933,31 @@ deny	write-confinement	return 0; echo x > out.txt		main-checkout			loom-guard#15
 deny	write-confinement	bash -c 'return 0; echo x > out.txt'		main-checkout			loom-guard#152	a child shell is in no function of this one	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	return() { :; }; f() { return; echo x > out.txt; }; f		main-checkout			loom-guard#152	a function named return is called like any other	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
 deny	write-confinement	f() { return 0 </nonexistent-xyz; echo x > out.txt; }; f		main-checkout			loom-guard#152	a redirect that cannot be opened stops the return first	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+# --- loom-guard#169: a function call that redirects fd 0 keeps the producer of a saved pipe (source = loom-guard#169) ---
+# `exec 3<&0` saves the pipe that a pipeline stage or the ssh command forwards, and a function body
+# reads it back with `bash <&3`. When the call redirects its own fd 0 (`f </dev/null`, a here-string, a
+# closed descriptor, or a remote `exec` before it), the walk gave the body no producer: the shell had
+# `piped_from = None`, and the pipe-to-shell rule did not fire where it does for `exec 3<&0; bash <&3`.
+# The producer now travels with the descriptor, so the shell in the body is piped from the stage that
+# wrote the pipe, also when the call is the first stage of a nested local pipeline. The name is not
+# restored when the body reads what the call put on fd 0, or when the call rebinds the saved descriptor.
+# The bash guard's pattern takes the shell word directly after the pipe, so it allows every form here:
+# these rows state the requirement.
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	a redirect on the call replaces fd 0, and the body reads the saved pipe	
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <<< x'		worktree			loom-guard#169	a here-string on the call	
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <&-'		worktree			loom-guard#169	a closed fd 0 on the call	
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; exec </dev/null; f'		worktree			loom-guard#169	a remote exec replaced fd 0 before the call	
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the call is the first stage of a nested local pipeline	
+deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	wget as the producer	
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the rule enforced: the first stage of a nested local pipeline	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	the rule enforced: wget as the producer	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f'		worktree			loom-guard#169	control: the call reads the pipe on fd 0	
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; bash <&3'		worktree			loom-guard#169	control: no function: the shell reads the saved pipe	
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null; }		worktree			loom-guard#169	control: a local compound stage with the redirected call	
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced	
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor	
+allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor	
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}

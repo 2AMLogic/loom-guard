@@ -9,6 +9,25 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell that reads a pipe a function call saved before replacing its own
+  fd 0 (`curl … | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'`) no
+  longer escapes the pipe-to-shell rule
+  ([#169](https://github.com/2AMLogic/loom-guard/issues/169)). The walker
+  knew the shell read the pipe but not which stage wrote it: the producer's
+  name travelled beside the descriptors, and a call whose fd 0 reads
+  something else (a redirect, a here-string, a closed descriptor, or a
+  remote `exec` before it) handed its body none, so `bash <&3` had
+  `piped_from = None` where `exec 3<&0; bash <&3` fires (#91). The producer
+  now travels with the descriptor, so a body command that reads the saved
+  pipe is piped from the stage that wrote it, also when the call is the
+  first stage of a nested local pipeline. The name is not restored when the
+  body reads what the call put on fd 0, or when the call rebinds the saved
+  descriptor. In a remote program and in the first stage of a nested
+  pipeline the producer now follows fd 0 into every program a command runs
+  (`eval`, a command substitution, `su -c`), where it reached only the main
+  program and function bodies before. A local pipeline stage keeps the
+  producer written before it (#76). The rule stays in log mode. The
+  compatibility corpus covers these cases in 18 rows.
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
