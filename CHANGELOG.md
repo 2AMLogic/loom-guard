@@ -26,6 +26,16 @@ its GitHub Release notes, so a tag cannot be released without one.
   download. The rule stays in log mode. The compatibility corpus covers these
   cases in 25 rows, the controls with the rule promoted. No rule id or config
   key changes.
+- A shell that reads a descriptor saved from an outer pipe, in a later stage
+  of a nested pipeline, carries the outer pipe's producer, including behind
+  SSH ([#170](https://github.com/2AMLogic/loom-guard/issues/170)). Each
+  descriptor keeps the producers from all reachable paths, so
+  `catastrophic:curl-pipe-shell` can match regardless of branch order.
+  Command and input process substitutions start with the stage's input.
+  Function bodies, `eval`, and child shells see the invocation's redirects
+  on every descriptor. Local stages still use the preceding stage as
+  written when their input has no known producer (#76). An output process
+  substitution receives its own pipe. The rule stays in log mode.
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
