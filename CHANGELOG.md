@@ -9,6 +9,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A shell function named `exec` is called like any other function: its body
+  reads the stdin of the call, the call's arguments are not read as a command,
+  and the call's redirects do not outlive it. Where the function may be missing
+  (a definition in a branch or loop, an `unset`, a child shell) the builtin
+  reading is kept ([#75](https://github.com/2AMLogic/loom-guard/issues/75)).
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
@@ -63,6 +68,11 @@ its GitHub Release notes, so a tag cannot be released without one.
   it ([#159](https://github.com/2AMLogic/loom-guard/issues/159)).
 
 ### Added
+
+- Regression coverage for the stdin a shell function receives from its call,
+  including which input a reachable body reads after a short-circuit or
+  conditional join and which input the caller sees afterward.
+  ([#75](https://github.com/2AMLogic/loom-guard/issues/75))
 
 - `tests/corpus/gap-dispositions.tsv` gives each row under "Real gaps" in
   `tests/corpus/REPORT.md` a disposition and a reason
