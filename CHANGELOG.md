@@ -42,9 +42,11 @@ its GitHub Release notes, so a tag cannot be released without one.
   descriptor. In a remote program and in the first stage of a nested
   pipeline the producer also follows inherited stdin into programs such as
   `eval`, command substitutions and `su -c`. An `eval` payload sees the
-  call's temporary descriptor bindings, and an output process substitution
-  in argument position reads from its own pipe. A local pipeline stage keeps
-  the producer written before it (#76). The rule stays in log mode.
+  call's temporary descriptor bindings. Output process substitutions inherit
+  shell state at expansion time and read from their own pipe. Command and
+  input process substitutions replace stdout with their capture pipe.
+  A local pipeline stage keeps the producer written before it (#76). The
+  rule stays in log mode.
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one

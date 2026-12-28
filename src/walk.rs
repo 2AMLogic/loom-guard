@@ -1152,12 +1152,7 @@ impl Walker<'_> {
                 let flow = self
                     .with_fds(sc, r.fds, |w, sc| ((), w.node(body, sc, from)))
                     .1;
-                for (fds, p) in r.out_procsubs {
-                    let mut inner = sc.clone();
-                    inner.fds = fds;
-                    inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
-                    self.node(&p, &mut inner, None);
-                }
+                self.output_substitutions(r.out_procsubs, Stdin::Unknown);
                 // A group's redirect applies to every command in it; give it
                 // to the first so a rule sees it once.
                 if let Some(first) = self.out.invocations.get_mut(start) {
@@ -1426,7 +1421,11 @@ impl Walker<'_> {
         for p in parts {
             match p {
                 Part::CmdSub(src) => {
-                    self.payload(src, sc, false, "nested-parse-error", None);
+                    // The capture pipe replaces stdout in the child.
+                    let stdout = InputBinding::redirected(Stdin::Unknown);
+                    self.with_fds(sc, HashMap::from([(1, stdout)]), |w, sc| {
+                        ((), w.payload(src, sc, false, "nested-parse-error", None))
+                    });
                 }
                 Part::Expansion { operands, .. } => {
                     for word in operands {
@@ -1443,6 +1442,19 @@ impl Walker<'_> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// A process substitution replaces stdin for `>(cmd)` and stdout for
+    /// `<(cmd)`. The rest of its scope comes from the point of expansion.
+    fn process_substitution(&mut self, node: &Node, mut child: Scope, fd: i32, pipe: Stdin) {
+        child.fds.insert(fd, InputBinding::redirected(pipe));
+        self.node(node, &mut child, None);
+    }
+
+    fn output_substitutions(&mut self, substitutions: Vec<(Scope, Node)>, pipe: Stdin) {
+        for (child, node) in substitutions {
+            self.process_substitution(&node, child, 0, pipe.clone());
         }
     }
 
@@ -1656,16 +1668,15 @@ impl Walker<'_> {
                     (fd.unwrap_or(0), InputBinding::redirected(text))
                 }
                 Redirect::ProcSub { fd, node, output } => {
+                    let mut child = sc.clone();
+                    child
+                        .fds
+                        .extend(r.fds.iter().map(|(&fd, input)| (fd, input.clone())));
                     if *output {
-                        // Walked after the command: keep the descriptors as
-                        // they are here, not as the command leaves them.
-                        let mut fds = sc.fds.clone();
-                        fds.extend(r.fds.clone());
-                        r.out_procsubs.push((fds, (**node).clone()));
+                        // Defer the walk until the command's output is known.
+                        r.out_procsubs.push((child, (**node).clone()));
                     } else {
-                        self.under(sc, &r, |w, sc| {
-                            w.node(node, &mut sc.clone(), None);
-                        });
+                        self.process_substitution(node, child, 1, Stdin::Unknown);
                     }
                     (*fd, InputBinding::redirected(Stdin::Unknown))
                 }
@@ -1787,15 +1798,17 @@ impl Walker<'_> {
             self.word_subs(w, sc);
         }
         for p in &s.procsubs {
-            let mut inner = sc.clone();
+            let mut child = sc.clone();
             // Expansions see the incoming pipe before the command's redirects.
-            // An output substitution instead reads its own pipe.
-            if p.output {
-                inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
-            } else if let Some(input) = &piped {
-                inner.set_stdin(input.clone());
-            }
-            self.node(&p.node, &mut inner, None);
+            let fd = if p.output {
+                0
+            } else {
+                if let Some(input) = &piped {
+                    child.set_stdin(input.clone());
+                }
+                1
+            };
+            self.process_substitution(&p.node, child, fd, Stdin::Unknown);
         }
         let assigns: Vec<(String, Arg)> = s
             .assigns
@@ -1971,12 +1984,7 @@ impl Walker<'_> {
         let piped_out = feed.clone().unwrap_or(Stdin::Unknown);
         self.out.invocations.push(inv);
         self.out.invocations.extend(extra);
-        for (fds, p) in r.out_procsubs {
-            let mut inner = sc.clone();
-            inner.fds = fds;
-            inner.set_stdin(InputBinding::redirected(piped_out.clone()));
-            self.node(&p, &mut inner, None);
-        }
+        self.output_substitutions(r.out_procsubs, piped_out);
         (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), flow)
     }
 
@@ -2995,9 +3003,9 @@ struct Redirs {
     writes: Vec<Option<String>>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
-    /// `> >(cmd)`: walked after the command, fed its output, with the
-    /// descriptors bound where it appears.
-    out_procsubs: Vec<(Descriptors, Node)>,
+    /// `> >(cmd)`: the child inherits the scope at expansion time. Walk it
+    /// after the command so its stdin carries that command's output.
+    out_procsubs: Vec<(Scope, Node)>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. An absent entry leaves the fd inherited.
     /// A later `<&N` on the same command copies
@@ -5691,15 +5699,7 @@ mod tests {
 
     #[test]
     fn redirect_substitutions_see_the_descriptors_bound_before_them() {
-        let producers = |program: &str| -> Vec<Option<String>> {
-            let src = ["cur", "l --version | ssh h '", program, "'"].concat();
-            run(&src, "/s")
-                .invocations
-                .iter()
-                .filter(|i| i.name() == Some("bash"))
-                .map(|i| i.piped_from.clone())
-                .collect()
-        };
+        let producers = remote_shell_producers;
         // Each operand reads fd 3, which the other redirect replaces.
         for operand in [
             "< <(bash <&3)",
@@ -5722,5 +5722,58 @@ mod tests {
         // A copy made earlier in the list is there for the substitution.
         assert_eq!(producers("cat 3<&0 < <(bash <&3)"), [Some("curl".into())]);
         assert_eq!(producers("cat 3<&0 > >(bash <&3)"), [Some("curl".into())]);
+    }
+
+    #[test]
+    fn deferred_output_substitutions_inherit_scope_before_the_command_runs() {
+        for (before, after, expected) in [(0, 3, None), (3, 0, Some("curl".to_owned()))] {
+            for command in [
+                format!("{{ readfd={after}; }}"),
+                format!(r#"eval "readfd={after}""#),
+            ] {
+                let program =
+                    format!(r#"exec 3<&0; readfd={before}; {command} > >(bash <&"$readfd"); wait"#);
+                assert_eq!(
+                    remote_shell_producers(&program),
+                    std::slice::from_ref(&expected),
+                    "{program}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stdout_capturing_substitutions_replace_the_inherited_fd_one() {
+        for (fd, expected) in [(1, None), (3, Some("curl".to_owned()))] {
+            let shell = format!("bash <&{fd}");
+            for command in [
+                format!("value=$({shell})"),
+                format!("value=`{shell}`"),
+                format!("cat <({shell})"),
+                format!("cat < <({shell})"),
+                format!(r#"cat <<< "$({shell})""#),
+            ] {
+                let program = format!("exec 1<&0 3<&0; {command}; bash <&1");
+                assert_eq!(
+                    remote_shell_producers(&program),
+                    [expected.clone(), Some("curl".into())],
+                    "{program}"
+                );
+            }
+        }
+        for command in ["tee >(bash <&1)", ": > >(bash <&1)"] {
+            let program = format!("exec 1<&0; {command}; wait");
+            assert_eq!(remote_shell_producers(&program), [Some("curl".into())], "{program}");
+        }
+    }
+
+    fn remote_shell_producers(program: &str) -> Vec<Option<String>> {
+        let src = ["cur", "l --version | ssh h '", program, "'"].concat();
+        run(&src, "/s")
+            .invocations
+            .into_iter()
+            .filter(|i| i.name() == Some("bash"))
+            .map(|i| i.piped_from)
+            .collect()
     }
 }
