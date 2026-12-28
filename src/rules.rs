@@ -447,10 +447,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
         sql(inv, ctx, h);
     }
     if crate::walk::SHELLS.contains(&name)
-        && inv
-            .piped_from
-            .as_deref()
-            .is_some_and(|f| f == "curl" || f == "wget")
+        && inv.pipe_producers().any(|f| matches!(f, "curl" | "wget"))
     {
         h.add("catastrophic:curl-pipe-shell");
     }

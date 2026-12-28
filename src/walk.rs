@@ -147,30 +147,32 @@ impl Stdin {
     }
 }
 
-/// The input on a descriptor and the pipeline stage whose feed it reads.
+/// The input on a descriptor and the pipeline stages it can read from.
 #[derive(Clone, Debug, Default)]
 struct InputBinding {
     value: Option<Stdin>,
-    /// The command name of the stage whose output this descriptor reads:
-    /// `None` for a file, a document or a closed descriptor.
-    producer: Option<String>,
+    /// Sorted, distinct command names of all reachable producers.
+    producers: Vec<String>,
 }
 
 impl InputBinding {
     fn redirected(value: Stdin) -> Self {
         Self {
             value: Some(value),
-            producer: None,
+            producers: Vec::new(),
         }
     }
 
-    fn merge(self, other: Self) -> Self {
-        Self {
-            value: Stdin::join([self.value, other.value]),
-            // Keep the producer if even one reachable path still reads a
-            // pipe: the first one where two paths read different pipes.
-            producer: self.producer.or(other.producer),
+    fn merge(mut self, other: Self) -> Self {
+        self.value = Stdin::join([self.value, other.value]);
+        if self.producers.is_empty() {
+            self.producers = other.producers;
+        } else if !other.producers.is_empty() && self.producers != other.producers {
+            self.producers.extend(other.producers);
+            self.producers.sort_unstable();
+            self.producers.dedup();
         }
+        self
     }
 }
 
@@ -489,12 +491,10 @@ pub struct Invocation {
     /// absolute normalized path, or `None` when unresolved.
     pub writes: Vec<Option<String>>,
     pub stdin: Option<Stdin>,
-    /// The name of the pipeline stage whose output this command reads, when
-    /// known. The producer follows the pipe through a compound stage, a
-    /// function, a saved descriptor (`exec 3<&0; … <&3`), or `ssh` into a
-    /// remote command or login shell. A command in a local stage that reads
-    /// no pipe keeps the stage before it as written (#76).
+    /// The first producer by name. Use [`Self::pipe_producers`] for all
+    /// possible producers.
     pub piped_from: Option<String>,
+    additional_pipe_producers: Vec<String>,
     /// Text `xargs` reads its arguments from, when known.
     pub xargs_input: Option<String>,
     /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
@@ -512,9 +512,28 @@ impl Invocation {
             writes: vec![],
             stdin: None,
             piped_from: None,
+            additional_pipe_producers: vec![],
             xargs_input: None,
             speculative: false,
         }
+    }
+
+    /// The pipeline stage names this command can read from, when known.
+    /// A command in a local stage that reads no pipe keeps the stage before
+    /// it as written (#76).
+    pub fn pipe_producers(&self) -> impl Iterator<Item = &str> {
+        self.piped_from
+            .iter()
+            .chain(&self.additional_pipe_producers)
+            .map(String::as_str)
+    }
+
+    fn set_pipe_producers(&mut self, producers: &[String], written: Option<&str>) {
+        self.piped_from = producers
+            .first()
+            .cloned()
+            .or_else(|| written.map(str::to_owned));
+        self.additional_pipe_producers = producers.get(1..).unwrap_or_default().to_vec();
     }
 
     /// Basename of the command word, if resolved.
@@ -658,16 +677,6 @@ impl Scope {
         } else {
             self.fds.remove(&0);
         }
-    }
-
-    /// The scope for a process substitution. Its stdin is its command's
-    /// output, not the pipe the shell reads (#76): fd 0 keeps its input but
-    /// is piped from no stage.
-    fn for_procsub(mut self) -> Self {
-        if let Some(input) = self.fds.get_mut(&0) {
-            input.producer = None;
-        }
-        self
     }
 
     /// What two exits of one command may have left, when the walk cannot
@@ -882,12 +891,12 @@ impl Walker<'_> {
     }
 
     /// Walk `n` in `sc`, the scope it runs in. A compound pipeline stage
-    /// keeps its stdin in the scope's fd 0; `from` names its preceding stage
-    /// for the invocations inside it. Returns where control goes afterwards
+    /// keeps its stdin in the scope's fd 0. `from` names its preceding stage
+    /// as written, for the local fallback. Returns where control goes afterwards
     /// ([`Flow`]).
     fn node(&mut self, n: &Node, sc: &mut Scope, from: Option<&str>) -> Flow {
         match n {
-            Node::Simple(s) => self.simple(s, sc, None, from.map(str::to_owned)).1,
+            Node::Simple(s) => self.simple(s, sc, from).1,
             Node::Seq(v) => {
                 let mut flow = Flow::on(None);
                 for c in v {
@@ -1117,27 +1126,24 @@ impl Walker<'_> {
                             PipeContext::LocalStage
                         };
                     }
-                    // A later stage reads the new pipe on fd 0. A descriptor
-                    // it inherited still reads the pipe it was saved from,
-                    // and says which one (loom-guard#170).
-                    let (stdin, from) = match feed.take() {
-                        Some((s, f)) => (Some(s), Some(f)),
+                    // Install the pipe before any stage expansion. A saved
+                    // descriptor still names the pipe it inherited (#170).
+                    let (stdin, previous) = match feed.take() {
+                        Some((value, name)) => (Some(value), Some(name)),
                         None if i > 0 => (Some(Stdin::Unknown), None),
-                        None => (None, from.map(str::to_owned)),
+                        None => (None, None),
                     };
-                    let stdin = stdin.map(|value| InputBinding {
-                        value: Some(value),
-                        producer: from.clone(),
-                    });
+                    if let Some(value) = stdin {
+                        inner.set_stdin(InputBinding {
+                            value: Some(value),
+                            producers: previous.iter().cloned().collect(),
+                        });
+                    }
+                    let from = if i == 0 { from } else { previous.as_deref() };
                     feed = match st {
-                        Node::Simple(s) => self.simple(s, &mut inner, stdin, from).0,
+                        Node::Simple(s) => self.simple(s, &mut inner, from).0,
                         other => {
-                            // Install the pipe at entry so a bare `exec` can
-                            // replace fd 0 for the commands that follow it.
-                            if let Some(stdin) = stdin {
-                                inner.set_stdin(stdin);
-                            }
-                            self.node(other, &mut inner, from.as_deref());
+                            self.node(other, &mut inner, from);
                             None
                         }
                     };
@@ -1145,7 +1151,7 @@ impl Walker<'_> {
                 Flow::on(None)
             }
             Node::Redirected(body, redirs) => {
-                let r = self.redirects(redirs, sc, None);
+                let r = self.redirects(redirs, sc);
                 let start = self.out.invocations.len();
                 // The redirects hold for the body; the enclosing descriptors
                 // are back afterwards.
@@ -1175,7 +1181,7 @@ impl Walker<'_> {
             }
             Node::Opaque { words } => {
                 for w in words {
-                    self.word_subs(w, sc);
+                    self.word_subs(w, sc, None);
                 }
                 Flow::on(None)
             }
@@ -1215,16 +1221,6 @@ impl Walker<'_> {
         Exits::either_all(by_status.into_iter()).into_flow()
     }
 
-    /// Walk `run` with `stdin` on fd 0 for its duration.
-    fn with_stdin<T>(
-        &mut self,
-        sc: &mut Scope,
-        stdin: InputBinding,
-        run: impl FnOnce(&mut Self, &mut Scope) -> (T, Flow),
-    ) -> (T, Flow) {
-        self.with_fds(sc, HashMap::from([(0, stdin)]), run)
-    }
-
     /// Walk `run` with these descriptors bound for its duration (one with no
     /// tracked input is closed). The enclosing bindings are back afterwards,
     /// where `run` goes on and at each exit it leaves by; changes to the rest
@@ -1235,6 +1231,9 @@ impl Walker<'_> {
         fds: Descriptors,
         run: impl FnOnce(&mut Self, &mut Scope) -> (T, Flow),
     ) -> (T, Flow) {
+        if fds.is_empty() {
+            return run(self, sc);
+        }
         let saved: Vec<_> = fds
             .into_iter()
             .map(|(fd, input)| {
@@ -1272,7 +1271,7 @@ impl Walker<'_> {
             None => values = None, // `for x; do`: the positional parameters
             Some(ws) => {
                 for w in ws {
-                    self.word_subs(w, sc);
+                    self.word_subs(w, sc, None);
                     let args = self.expand(w, sc);
                     for a in args {
                         match (a.text, a.glob, values.as_mut()) {
@@ -1337,9 +1336,8 @@ impl Walker<'_> {
     }
 
     /// Parse and walk a payload the shell would run. `same_shell`: `eval`,
-    /// `source` (cwd changes stick) vs. a child shell. `from` names the
-    /// pipeline stage whose output the payload's commands read, when a
-    /// command carried its own pipe into it (ssh). Returns what
+    /// `source` (cwd changes stick) vs. a child shell. The payload inherits
+    /// the input bindings in `sc`. Returns what
     /// [`Walker::node`] does for a payload run in this shell, and only that
     /// it goes on for a child shell's.
     fn payload(
@@ -1348,7 +1346,6 @@ impl Walker<'_> {
         sc: &mut Scope,
         same_shell: bool,
         class: &'static str,
-        from: Option<&str>,
     ) -> Flow {
         if self.depth >= MAX_DEPTH {
             self.out.note("nesting-depth");
@@ -1359,13 +1356,13 @@ impl Walker<'_> {
                 Ok(n) => {
                     self.depth += 1;
                     let flow = if same_shell {
-                        self.node(&n, sc, from)
+                        self.node(&n, sc, None)
                     } else {
                         // A child shell is in no function of this one: a
                         // `return` there reports an error and goes on.
                         let outer = std::mem::take(&mut self.frames);
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, from);
+                        self.node(&n, &mut inner, None);
                         self.frames = outer;
                         Flow::on(None)
                     };
@@ -1396,7 +1393,7 @@ impl Walker<'_> {
                     if let Ok(n) = parsed {
                         any_parsed = true;
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, from);
+                        self.node(&n, &mut inner, None);
                         if same_shell {
                             outcomes.push(inner);
                         }
@@ -1421,22 +1418,28 @@ impl Walker<'_> {
     }
 
     /// Walk the command substitutions inside a word.
-    fn word_subs(&mut self, w: &Word, sc: &mut Scope) {
+    fn word_subs(&mut self, w: &Word, sc: &mut Scope, preceding: Option<&Descriptors>) {
         match &w.parts {
-            Some(parts) => self.parts_subs(parts, sc),
+            Some(parts) => self.parts_subs(parts, sc, preceding),
             None => self.out.note("nested-parse-error"),
         }
     }
 
-    fn parts_subs(&mut self, parts: &[Part], sc: &mut Scope) {
+    fn parts_subs(&mut self, parts: &[Part], sc: &mut Scope, preceding: Option<&Descriptors>) {
         for p in parts {
             match p {
                 Part::CmdSub(src) => {
-                    self.payload(src, sc, false, "nested-parse-error", None);
+                    if let Some(fds) = preceding {
+                        self.with_fds(sc, fds.clone(), |w, sc| {
+                            ((), w.payload(src, sc, false, "nested-parse-error"))
+                        });
+                    } else {
+                        self.payload(src, sc, false, "nested-parse-error");
+                    }
                 }
                 Part::Expansion { operands, .. } => {
                     for word in operands {
-                        self.word_subs(word, sc);
+                        self.word_subs(word, sc, preceding);
                     }
                 }
                 // Callers of walk can also supply a VarOr with a raw default.
@@ -1444,7 +1447,7 @@ impl Walker<'_> {
                     default: Some(d), ..
                 } if d.contains("$(") || d.contains('`') => {
                     if let Some(parts) = parse::parse_word(d) {
-                        self.parts_subs(&parts, sc);
+                        self.parts_subs(&parts, sc, preceding);
                     }
                 }
                 _ => {}
@@ -1523,14 +1526,9 @@ impl Walker<'_> {
         }
     }
 
-    /// Resolve redirects. `stdin` is what the command reads before them: a
-    /// pipe, or an enclosing group's document.
-    fn redirects(
-        &mut self,
-        rs: &[Redirect],
-        sc: &mut Scope,
-        stdin: Option<&InputBinding>,
-    ) -> Redirs {
+    /// Resolve redirects left to right. An operand is expanded with the
+    /// incoming bindings and the effects of any preceding redirects.
+    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope) -> Redirs {
         let mut r = Redirs::default();
         // Track bindings whose descriptor number Bash allocates at runtime.
         let mut named_inputs: HashMap<&str, InputBinding> = HashMap::new();
@@ -1538,7 +1536,7 @@ impl Walker<'_> {
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
-                        self.word_subs(sub, sc);
+                        self.word_subs(sub, sc, Some(&r.fds));
                     }
                     (Some(var), inner.as_ref())
                 }
@@ -1547,7 +1545,7 @@ impl Walker<'_> {
             let mut dup = None;
             let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
-                    self.word_subs(target, sc);
+                    self.word_subs(target, sc, Some(&r.fds));
                     let target = self.resolve(target, sc);
                     let to = fd.unwrap_or(match op {
                         RedirectOp::Read | RedirectOp::ReadWrite => 0,
@@ -1573,7 +1571,7 @@ impl Walker<'_> {
                     target,
                     move_source,
                 } => {
-                    self.word_subs(target, sc);
+                    self.word_subs(target, sc, Some(&r.fds));
                     let to = fd.unwrap_or(if *output { 1 } else { 0 });
                     let source = match (move_source, target.parts.as_deref()) {
                         (false, Some([Part::Var(name, _)])) => Some(name.as_str()),
@@ -1628,7 +1626,7 @@ impl Walker<'_> {
                     let text = if *expand {
                         match body_parts {
                             Some(parts) => {
-                                self.parts_subs(parts, sc);
+                                self.parts_subs(parts, sc, Some(&r.fds));
                                 Stdin::Text(body.clone())
                             }
                             None => {
@@ -1642,7 +1640,7 @@ impl Walker<'_> {
                     (fd.unwrap_or(0), InputBinding::redirected(text))
                 }
                 Redirect::HereString { fd, word } => {
-                    self.word_subs(word, sc);
+                    self.word_subs(word, sc, Some(&r.fds));
                     if var.is_some_and(|v| {
                         writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
                     }) {
@@ -1658,7 +1656,8 @@ impl Walker<'_> {
                     if *output {
                         r.out_procsubs.push((**node).clone());
                     } else {
-                        let mut inner = sc.clone().for_procsub();
+                        let mut inner = sc.clone();
+                        inner.fds.extend(r.fds.clone());
                         self.node(node, &mut inner, None);
                     }
                     (*fd, InputBinding::redirected(Stdin::Unknown))
@@ -1677,11 +1676,11 @@ impl Walker<'_> {
                         // binding of its own. Keep any binding an earlier
                         // redirect in the list set.
                         if !r.fds.contains_key(&0) {
-                            r.inherited = Some(r.held(0, sc, stdin));
+                            r.inherited = Some(r.held(0, sc));
                         }
                         continue;
                     }
-                    input = r.held(from, sc, stdin);
+                    input = r.held(from, sc);
                     if close_from && (var.is_some() || from != to) {
                         moved_from = Some(from);
                     }
@@ -1739,13 +1738,7 @@ impl Walker<'_> {
     /// stage (its literal output if it is an `echo`/`printf`/`cat <<EOF`,
     /// else unknown) with its command name, and where control goes
     /// afterwards ([`Flow`]).
-    fn simple(
-        &mut self,
-        s: &Simple,
-        sc: &mut Scope,
-        piped: Option<InputBinding>,
-        from: Option<String>,
-    ) -> (Feed, Flow) {
+    fn simple(&mut self, s: &Simple, sc: &mut Scope, written_from: Option<&str>) -> (Feed, Flow) {
         // After a failed-cd chain the cwd may be either of two directories:
         // judge the command from the other one too, on a scope that is
         // dropped afterwards.
@@ -1759,33 +1752,37 @@ impl Walker<'_> {
             other.cwd = Some(target);
             other.spelled = None;
             let start = self.out.invocations.len();
-            self.simple_at(s, &mut other, piped.clone(), from.clone());
+            self.simple_at(s, &mut other, written_from);
             for inv in &mut self.out.invocations[start..] {
                 inv.speculative = true;
             }
         }
-        self.simple_at(s, sc, piped, from)
+        self.simple_at(s, sc, written_from)
     }
 
     fn simple_at(
         &mut self,
         s: &Simple,
         sc: &mut Scope,
-        piped: Option<InputBinding>,
-        from: Option<String>,
+        written_from: Option<&str>,
     ) -> (Feed, Flow) {
         // Substitutions run first, in the current cwd.
         for a in &s.assigns {
             if let Some(v) = &a.value {
-                self.word_subs(v, sc);
+                self.word_subs(v, sc, None);
             }
         }
         for w in &s.words {
-            self.word_subs(w, sc);
+            self.word_subs(w, sc, None);
         }
+        let mut output_args = Vec::new();
         for p in &s.procsubs {
-            let mut inner = sc.clone().for_procsub();
-            self.node(p, &mut inner, None);
+            let mut inner = sc.clone();
+            if p.output {
+                output_args.push((&p.node, inner));
+            } else {
+                self.node(&p.node, &mut inner, None);
+            }
         }
         let assigns: Vec<(String, Arg)> = s
             .assigns
@@ -1818,7 +1815,7 @@ impl Walker<'_> {
         } else {
             &mut *sc
         };
-        let r = self.redirects(&s.redirects, redirect_scope, piped.as_ref());
+        let mut r = self.redirects(&s.redirects, redirect_scope);
         if argv.is_empty() {
             // Bare assignments set shell variables.
             for (n, v) in assigns {
@@ -1834,14 +1831,12 @@ impl Walker<'_> {
             return (None, Flow::on(None));
         }
 
-        let local_stdin = r.fds.contains_key(&0) || piped.is_some();
         // Inherit the enclosing input or persistent stdin when fd 0 was left alone.
         let stdin = r
             .fds
             .get(&0)
             .cloned()
             .or(r.inherited)
-            .or(piped)
             .unwrap_or_else(|| sc.stdin());
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
@@ -1855,29 +1850,29 @@ impl Walker<'_> {
         // are applied: a peeled xargs has already taken stdin for its
         // arguments.
         let reads = if consumes_stdin {
-            None
+            &[][..]
         } else {
-            stdin.producer.as_deref()
+            &stdin.producers
         };
-        // A local stage keeps the stage before it as written (#76) unless
-        // the command reads another pipe; elsewhere the producer is the one
-        // the command reads.
-        inv.piped_from = match reads {
-            Some(p) => Some(p.to_owned()),
-            None if sc.pipe_context == PipeContext::LocalStage => from,
-            None => None,
-        };
+        let written = written_from.filter(|_| sc.pipe_context == PipeContext::LocalStage);
+        inv.set_pipe_producers(reads, written);
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
         }
-        // `exec 3<<EOF` with no command to run: its redirections stay open
-        // in this shell, so a later `bash <&3` reads the document. (Behind
-        // `builtin`, bash restores the descriptors afterwards.)
-        if inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command") {
-            sc.fds.extend(r.fds.iter().map(|(n, t)| (*n, t.clone())));
-        }
+        let keeps_redirects = inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command");
         let name = inv.name().map(str::to_owned);
+        for (node, mut inner) in output_args {
+            // This pipe receives writes to the argument. A tee writes its
+            // effective input to that path, including redirected input.
+            let value = if name.as_deref() == Some("tee") {
+                inv.stdin.clone().unwrap_or(Stdin::Unknown)
+            } else {
+                Stdin::Unknown
+            };
+            inner.set_stdin(InputBinding::redirected(value));
+            self.node(node, &mut inner, None);
+        }
         let func = inv
             .argv
             .first()
@@ -1908,17 +1903,11 @@ impl Walker<'_> {
                 sc.cwd = None;
                 (None, Flow::on(None))
             } else if let Some(bodies) = func {
-                // The call's redirects hold while the body runs.
-                let from = inv.piped_from.as_deref();
-                let flow = w
-                    .with_fds(sc, r.fds.clone(), |w, sc| ((), w.call(&bodies, sc, from)))
-                    .1;
-                (None, flow)
+                (None, w.call(&bodies, sc, written_from))
             } else {
                 // SSH forwards the effective input, including redirects on
                 // an enclosing local group or function call.
-                let stdin_from = reads;
-                let (feed, mut flow) = w.semantics(&inv, sc, stdin_from, r.fails);
+                let (feed, mut flow) = w.semantics(&inv, sc, reads, r.fails);
                 // A `cd` that cannot enter its target reports it through the
                 // walker, as does `eval` or `source` for a payload ending in one.
                 let failed_cd = w.failed_cd.take();
@@ -1934,21 +1923,23 @@ impl Walker<'_> {
                 (feed, flow)
             }
         };
-        // A command with stdin of its own, a pipe or a redirect on it, runs
-        // what it walks (a child shell's program, `eval`, a function body, a
-        // script it wrote) on that input, whether or not the caller tracks
-        // fd 0: the caller's own is back when the command returns. Any other
-        // command shadows tracked stdin only when it replaces it. A peeled
-        // xargs has already taken stdin for its arguments.
-        let shadows_stdin = local_stdin || (sc.fds.contains_key(&0) && consumes_stdin);
-        let (feed, flow) = if shadows_stdin {
-            let stdin = InputBinding {
-                value: inv.stdin.clone(),
-                producer: reads.map(str::to_owned),
-            };
-            self.with_stdin(sc, stdin, run)
-        } else {
+        if consumes_stdin && (r.fds.contains_key(&0) || sc.fds.contains_key(&0)) {
+            r.fds.insert(
+                0,
+                InputBinding {
+                    value: inv.stdin.clone(),
+                    ..InputBinding::default()
+                },
+            );
+        }
+        let (feed, flow) = if keeps_redirects {
+            // A bare exec keeps its redirects in this shell.
+            sc.fds.extend(r.fds);
             run(self, sc)
+        } else {
+            // A function or payload inherits every effective descriptor
+            // for the duration of the command.
+            self.with_fds(sc, r.fds, run)
         };
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
@@ -2021,13 +2012,12 @@ impl Walker<'_> {
     /// the literal text the command prints, for a following pipe stage, and
     /// where control goes afterwards ([`Flow`]). `fails`: a redirection on
     /// the command cannot be opened, which stops it before it runs.
-    /// `stdin_from` names the pipeline stage whose output the command reads:
-    /// a command that hands its stdin to a program it runs forwards it.
+    /// `stdin_producers` names the stages the command can read from.
     fn semantics(
         &mut self,
         inv: &Invocation,
         sc: &mut Scope,
-        stdin_from: Option<&str>,
+        stdin_producers: &[String],
         fails: bool,
     ) -> (Option<Stdin>, Flow) {
         let flow = Flow::on(None);
@@ -2110,7 +2100,7 @@ impl Walker<'_> {
                     // file, leaving the caller what it had then.
                     Some(src) => {
                         self.frames += 1;
-                        let payload = self.payload(&src, sc, true, "shell-payload", None);
+                        let payload = self.payload(&src, sc, true, "shell-payload");
                         self.frames -= 1;
                         let mut flow = Exits::invocation(payload, sc).finish(sc, Vec::new());
                         flow.falls = true;
@@ -2132,7 +2122,7 @@ impl Walker<'_> {
             "eval" => {
                 if args.iter().all(|a| a.text.is_some()) {
                     let src: Vec<&str> = args.iter().filter_map(Arg::as_str).collect();
-                    return (None, self.payload(&src.join(" "), sc, true, "eval-payload", None));
+                    return (None, self.payload(&src.join(" "), sc, true, "eval-payload"));
                 } else {
                     self.out.note("eval-computed");
                 }
@@ -2186,14 +2176,14 @@ impl Walker<'_> {
                     self.created.insert(p);
                 }
             }
-            "ssh" => self.ssh(inv, sc, stdin_from),
+            "ssh" => self.ssh(inv, stdin_producers),
             "su" => {
                 let mut it = args.iter();
                 while let Some(a) = it.next() {
                     if a.is("-c") || a.is("--command") {
                         match it.next().and_then(Arg::as_str) {
                             Some(src) => {
-                                self.payload(src, sc, false, "shell-payload", None);
+                                self.payload(src, sc, false, "shell-payload");
                             }
                             None => self.out.note("shell-payload-computed"),
                         }
@@ -2231,7 +2221,7 @@ impl Walker<'_> {
                         {
                             self.out.note("interpreter-payload");
                         } else {
-                            self.payload(&src, sc, false, "shell-payload", None);
+                            self.payload(&src, sc, false, "shell-payload");
                         }
                     }
                 }
@@ -2506,11 +2496,11 @@ impl Walker<'_> {
             if let Some(a) = args.get(i) {
                 match (a.as_str(), &inv.xargs_input) {
                     (Some(src), _) => {
-                        self.payload(src, sc, false, "shell-payload", None);
+                        self.payload(src, sc, false, "shell-payload");
                     }
                     (None, Some(input)) if a.raw == "{xargs-input}" => {
                         for line in input.lines().filter(|l| !l.trim().is_empty()) {
-                            self.payload(line, sc, false, "shell-payload", None);
+                            self.payload(line, sc, false, "shell-payload");
                         }
                     }
                     (None, _) => self.out.note("shell-payload-computed"),
@@ -2523,7 +2513,7 @@ impl Walker<'_> {
             // wrote it.
             match inv.path(script).and_then(|p| sc.files.get(&p).cloned()) {
                 Some(src) => {
-                    self.payload(&src, sc, false, "shell-payload", None);
+                    self.payload(&src, sc, false, "shell-payload");
                 }
                 None if (script.text.is_none() || script.glob) && !sc.files.is_empty() => {
                     self.out.note("script-computed");
@@ -2543,7 +2533,7 @@ impl Walker<'_> {
             // read the entire program again from the same descriptor.
             let mut inner = sc.clone();
             inner.fds.remove(&0);
-            self.payload(src, &mut inner, false, "shell-payload", None);
+            self.payload(src, &mut inner, false, "shell-payload");
         }
         if input.has_unknown() {
             self.out.note("shell-stdin");
@@ -2552,13 +2542,11 @@ impl Walker<'_> {
 
     /// `ssh host 'cmd'` / `ssh host <<EOF`: a shell on another machine. Its
     /// cwd and variables are unknown. ssh forwards its stdin to the remote
-    /// side, unless `-n`, or `-f` which implies it, reads `/dev/null`. The
-    /// remote command reads what this one does, so it is piped from the
-    /// stage `stdin_from` names, and a shell in it carries that producer as
-    /// one in a compound pipeline stage does. With no remote command, the
-    /// login shell ssh starts reads that input as its program, as a `bash`
-    /// on the pipe does (loom-guard#171).
-    fn ssh(&mut self, inv: &Invocation, _sc: &mut Scope, stdin_from: Option<&str>) {
+    /// side, unless `-n`, or `-f` which implies it, reads `/dev/null`.
+    /// The remote command inherits the input and its producers. With no
+    /// remote command, the login shell reads that input as its program
+    /// (loom-guard#171).
+    fn ssh(&mut self, inv: &Invocation, stdin_producers: &[String]) {
         let mut rest = inv.args();
         let mut saw_host = false;
         let mut stdin_null = None;
@@ -2647,7 +2635,7 @@ impl Walker<'_> {
             if forwards {
                 let mut login = Invocation::new(vec![Arg::lit("sh")], None);
                 login.stdin = inv.stdin.clone();
-                login.piped_from = stdin_from.map(str::to_owned);
+                login.set_pipe_producers(stdin_producers, None);
                 self.out.invocations.push(login);
                 self.stdin_payload(inv, &mut remote);
             }
@@ -2657,14 +2645,13 @@ impl Walker<'_> {
         if forwards {
             remote.set_stdin(InputBinding {
                 value: inv.stdin.clone(),
-                producer: stdin_from.map(str::to_owned),
+                producers: stdin_producers.to_vec(),
             });
         }
-        let from = if forwards { stdin_from } else { None };
         let words: Option<Vec<&str>> = rest.iter().map(Arg::as_str).collect();
         match words {
             Some(w) => {
-                self.payload(&w.join(" "), &mut remote, false, "shell-payload", from);
+                self.payload(&w.join(" "), &mut remote, false, "shell-payload");
             }
             None => self.out.note("shell-payload-computed"),
         }
@@ -3004,12 +2991,10 @@ struct Redirs {
 }
 
 impl Redirs {
-    /// A copy reads the latest binding, falling back to the incoming pipe
-    /// for fd 0 or a descriptor kept open by exec.
-    fn held(&self, fd: i32, sc: &Scope, stdin: Option<&InputBinding>) -> InputBinding {
+    /// A copy reads the latest binding, falling back to the inherited one.
+    fn held(&self, fd: i32, sc: &Scope) -> InputBinding {
         self.fds
             .get(&fd)
-            .or(if fd == 0 { stdin } else { None })
             .or_else(|| sc.fds.get(&fd))
             .cloned()
             .unwrap_or_else(|| InputBinding::redirected(Stdin::Unknown))
@@ -5707,9 +5692,8 @@ mod tests {
 
     /// The producer stays on the descriptor for every reader of it
     /// (loom-guard#170): a command substitution, a child shell's program and
-    /// a process substitution that redirects its stdin inherit the pipe as a
-    /// saved descriptor does. The stdin a process substitution inherits is
-    /// its command's output, not the pipe (#76).
+    /// an input process substitution inherit the pipe as a saved descriptor
+    /// does. An output process substitution can read it through a saved fd.
     #[test]
     fn a_descriptor_with_a_producer_names_it_for_every_reader() {
         let producers = |src: &str, cmd: &str| -> Vec<Option<String>> {
@@ -5725,12 +5709,15 @@ mod tests {
             "{ echo \"$(bash)\"; }",
             "{ x=$(bash); }",
             "{ eval 'bash'; }",
+            "{ cat <(bash); }",
+            "{ cat < <(bash); }",
             "{ exec 3<&0; tee >(bash <&3); }",
             "{ exec 3<&0; echo x | tee >(bash <&3); }",
             "{ exec 3<&0; echo x | echo \"$(bash <&3)\"; }",
             "{ exec 3<&0; echo x | eval 'bash <&3'; }",
             "ssh h 'echo \"$(bash)\"'",
             "ssh h 'eval bash'",
+            "ssh h 'cat <(bash)'",
             "ssh h 'exec 3<&0; tee >(bash <&3)'",
             "ssh h 'exec 3<&0; echo x | tee >(bash <&3)'",
         ] {
@@ -5759,15 +5746,12 @@ mod tests {
             producers(&curl("{ exec 3<&0; echo x | bash -c 'bash' </dev/null; }"), "bash"),
             [None, Some("echo".into())]
         );
-        // Not the pipe: a process substitution's inherited stdin (#76), and
-        // behind ssh, where nothing stands in for the pipe, a document on
-        // the saved descriptor. A redirect that names the feed last wins.
+        // Output substitutions keep the #76 attribution. Behind ssh the
+        // last redirect determines which pipe the shell reads.
         for stage in [
             "{ tee >(bash); }",
             "{ cat >(bash); }",
-            "{ cat <(bash); }",
             "ssh h 'tee >(bash)'",
-            "ssh h 'cat <(bash)'",
         ] {
             assert_eq!(producers(&curl(stage), "bash"), [None], "{stage}");
         }
@@ -5779,5 +5763,133 @@ mod tests {
             producers(&curl("ssh h 'exec 3<<<\"echo safe\"; echo x | bash 4<&0 <&3 <&4'"), "bash"),
             [Some("echo".into())]
         );
+    }
+
+    #[test]
+    fn pipeline_stage_expansions_inherit_the_stage_input_before_its_redirects() {
+        for stage in [
+            r#"echo "$(cat)" </dev/null"#,
+            r#"value=$(cat) echo done </dev/null"#,
+            r#"echo done >"$(cat)""#,
+            r#"echo done <<<"$(cat)""#,
+        ] {
+            let src = format!("printf outer | {{ echo inner | {stage}; }}");
+            let walk = run(&src, "/s");
+            let reader = walk
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("cat"))
+                .unwrap();
+            assert_eq!(reader.piped_from.as_deref(), Some("echo"), "{stage}");
+            assert_eq!(reader.stdin, Some(Stdin::Text("inner\n".into())), "{stage}");
+        }
+
+        let walk =
+            run(r#"printf outer | { echo inner | echo done </dev/null <<<"$(cat)"; }"#, "/s");
+        let reader = walk
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("cat"))
+            .unwrap();
+        assert_eq!(reader.piped_from, None);
+        assert_eq!(reader.stdin, Some(Stdin::Unknown));
+    }
+
+    #[test]
+    fn payloads_read_command_descriptors_and_restore_them_on_return() {
+        for command in ["sh -c 'cat <&3'", "eval 'cat <&3'"] {
+            let src = format!("printf outer | {{ exec 3<&0; {command} 3</dev/null; cat <&3; }}");
+            let walk = run(&src, "/s");
+            let readers: Vec<_> = walk
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("cat"))
+                .collect();
+            assert_eq!(readers.len(), 2, "{command}");
+            assert_eq!(readers[0].piped_from, None, "{command}");
+            assert_eq!(readers[0].stdin, Some(Stdin::Unknown), "{command}");
+            assert_eq!(readers[1].piped_from.as_deref(), Some("printf"), "{command}");
+            assert_eq!(readers[1].stdin, Some(Stdin::Text("outer".into())), "{command}");
+        }
+
+        let walk = run(
+            "f() { eval 'exec 4<&3; return 1' 3<&0; }; \
+             printf outer | { exec 3<<<original; f || { cat <&3; cat <&4; }; }",
+            "/s",
+        );
+        let inputs: Vec<_> = walk
+            .invocations
+            .iter()
+            .filter(|i| i.name() == Some("cat"))
+            .map(|i| i.stdin.as_ref().unwrap().texts()[0].as_str())
+            .collect();
+        assert_eq!(inputs, ["original", "outer"]);
+    }
+
+    #[test]
+    fn function_body_uses_the_call_input_and_the_written_stage_fallback() {
+        let walk = run(
+            "f() { cat; cat </dev/null; }; printf outer | { exec 3<&0; echo inner | f <&3; }",
+            "/s",
+        );
+        let actual: Vec<_> = walk
+            .invocations
+            .iter()
+            .filter(|i| i.name() == Some("cat"))
+            .map(|i| i.piped_from.as_deref())
+            .collect();
+        assert_eq!(actual, [Some("printf"), Some("echo")]);
+    }
+
+    #[test]
+    fn reachable_producer_join_is_independent_of_branch_order() {
+        for (yes, no) in [(0, 3), (3, 0)] {
+            let src = format!(
+                "printf outer | {{ exec 3<&0; echo inner | {{ \
+                 if check; then exec 4<&{yes}; else exec 4<&{no}; fi; cat <&4; }}; }}"
+            );
+            let walk = run(&src, "/s");
+            let reader = walk
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("cat"))
+                .unwrap();
+            assert_eq!(reader.pipe_producers().collect::<Vec<_>>(), ["echo", "printf"], "{src}");
+            let mut inputs = reader.stdin.as_ref().unwrap().texts().to_vec();
+            inputs.sort_unstable();
+            assert_eq!(inputs, ["inner\n", "outer"], "{src}");
+        }
+    }
+
+    #[test]
+    fn only_input_process_substitution_inherits_the_incoming_pipe() {
+        for stage in ["cat <(cat)", "cat < <(cat)"] {
+            let src = format!("printf outer | {{ echo inner | {stage}; }}");
+            let walk = run(&src, "/s");
+            let reader = walk
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("cat"))
+                .unwrap();
+            assert_eq!(reader.piped_from.as_deref(), Some("echo"), "{stage}");
+            assert_eq!(reader.stdin, Some(Stdin::Text("inner\n".into())), "{stage}");
+        }
+        let walk = run("printf outer | { echo inner | echo >(cat); }", "/s");
+        let reader = walk
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("cat"))
+            .unwrap();
+        assert_eq!(reader.piped_from, None);
+        assert_eq!(reader.stdin, Some(Stdin::Unknown));
+
+        let walk = run("printf outer | { tee >(cat) <<< replacement; }", "/s");
+        let reader = walk
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("cat"))
+            .unwrap();
+        assert_eq!(reader.piped_from, None);
+        assert_eq!(reader.stdin, Some(Stdin::Text("replacement".into())));
     }
 }

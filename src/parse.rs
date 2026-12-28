@@ -105,7 +105,14 @@ pub struct Simple {
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
     /// Process substitutions in argument position (`diff <(a) <(b)`).
-    pub procsubs: Vec<Node>,
+    pub procsubs: Vec<ProcessSubstitution>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessSubstitution {
+    pub node: Node,
+    /// Whether the process reads from the substituted path (`>(cmd)`).
+    pub output: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -664,8 +671,12 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
             }
         }
         Item::IoRedirect(io) => out.redirects.push(redirect(io, src, blanked)),
-        Item::ProcessSubstitution(_, sub) => {
-            out.procsubs.push(list(&sub.list, src, blanked));
+        Item::ProcessSubstitution(kind, sub) => {
+            let output = matches!(kind, ast::ProcessSubstitutionKind::Write);
+            out.procsubs.push(ProcessSubstitution {
+                node: list(&sub.list, src, blanked),
+                output,
+            });
             // Keep its place in argv: `cp <(cmd) dest` has two operands.
             out.words.push(Word {
                 raw: "<(…)".to_owned(),

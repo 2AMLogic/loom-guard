@@ -3555,10 +3555,28 @@ fn a_shell_reading_a_saved_descriptor_in_a_later_stage_fires_the_pipe_to_shell_r
             format!("{{ exec 3<&0; eval '{shell} <&3'; }}"),
             format!("{{ exec 3<&0; echo x | {shell} -c '{shell} <&3'; }}"),
             format!("{{ exec 3<&0; tee >({shell} <&3); }}"),
+            format!("{{ cat <({shell}); }}"),
+            format!("{{ cat < <({shell}); }}"),
         ] {
             let cmd = pipe(&stage);
             assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
             assert_eq!(verdict(&cmd, &enforced), local_enforced, "{cmd:?}");
+        }
+        // The downloader can be the second producer in name order. Either
+        // branch and either SSH entry point must retain it.
+        let remote = format!("ssh h '{shell}'");
+        for (yes, no) in [(0, 3), (3, 0)] {
+            for reader in [shell, &remote, "ssh h"] {
+                let stage = format!(
+                    "{{ exec 3<&0; cat <<<':' | {{ \
+                     if check; then exec 4<&{yes}; else exec 4<&{no}; fi; {reader} <&4; }}; }}"
+                );
+                let cmd = pipe(&stage);
+                let logged = verdict(&cmd, &default);
+                assert_eq!(logged.rule, local.rule, "{cmd:?}");
+                assert_eq!(logged.would, local.would, "{cmd:?}");
+                assert_eq!(verdict(&cmd, &enforced).decision, Decision::Deny, "{cmd:?}");
+            }
         }
         // Not the download's output: another producer, the stage's own feed,
         // the descriptor bound to /dev/null, and a redirect on the shell
@@ -3576,6 +3594,13 @@ fn a_shell_reading_a_saved_descriptor_in_a_later_stage_fires_the_pipe_to_shell_r
             pipe(&format!("ssh h 'exec 3<&0; echo inner | {shell} <&3 0<&0 </dev/null'")),
             pipe("{ exec 3<&0; echo inner | ssh h </dev/null; }"),
             pipe("{ exec 3<&0; echo inner | ssh -n h <&3; }"),
+            pipe(&format!("{{ echo : | echo \"$({shell})\"; }}")),
+            pipe(&format!("{{ echo : | v=$({shell}) echo ok; }}")),
+            pipe(&format!("{{ echo : | echo ok <<< \"$({shell})\"; }}")),
+            pipe(&format!("{{ cat </dev/null <<< \"$({shell})\"; }}")),
+            pipe(&format!("{{ exec 3<&0; echo : | {shell} -c '{shell} <&3' 3</dev/null; }}")),
+            pipe(&format!("{{ exec 3<&0; eval '{shell} <&3' 3</dev/null; }}")),
+            format!("f() {{ {shell} </dev/null; }}; {}", pipe("{ exec 3<&0; echo : | f <&3; }")),
         ] {
             let v = verdict(&cmd, &default);
             assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");

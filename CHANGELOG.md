@@ -27,26 +27,15 @@ its GitHub Release notes, so a tag cannot be released without one.
   cases in 25 rows, the controls with the rule promoted. No rule id or config
   key changes.
 - A shell that reads a descriptor saved from an outer pipe, in a later stage
-  of a pipeline inside the stage (`curl … | { exec 3<&0; echo inner | bash
-  <&3; }`, and the same behind ssh), no longer escapes the pipe-to-shell rule
-  ([#170](https://github.com/2AMLogic/loom-guard/issues/170)). The producer
-  now travels with the descriptor instead of a flag saying that it reads a
-  pipe: at a later stage of the inner pipeline the walker marked every
-  inherited descriptor as reading no pipe, because a flag cannot say which
-  pipe a descriptor reads once the stage has one of its own, so the shell
-  was piped from `echo` and the verdict was a plain allow where `curl … |
-  bash` and `curl … | { exec 3<&0; bash <&3; }` record
-  `catastrophic:curl-pipe-shell`. A reader keeps the outer pipe where it
-  reads the saved descriptor and the stage's feed where it reads fd 0. The
-  producer on a descriptor reaches every reader of it: a command
-  substitution, an `eval`, a child shell's program and a process
-  substitution that redirects its stdin inherit the pipe as a saved
-  descriptor does (`curl … | { eval 'bash'; }` recorded `shell-stdin`
-  without the rule). A process substitution's inherited stdin stays its
-  command's output, not the pipe (#76). A local stage still keeps the stage
-  before it as written when a command reads no pipe (#76). A descriptor
-  does not cross an ssh hop. The rule stays in log mode. The compatibility
-  corpus covers these cases in 65 rows.
+  of a nested pipeline, carries the outer pipe's producer, including behind
+  SSH ([#170](https://github.com/2AMLogic/loom-guard/issues/170)). Each
+  descriptor keeps the producers from all reachable paths, so
+  `catastrophic:curl-pipe-shell` can match regardless of branch order.
+  Command and input process substitutions start with the stage's input.
+  Function bodies, `eval`, and child shells see the invocation's redirects
+  on every descriptor. Local stages still use the preceding stage as
+  written when their input has no known producer (#76). An output process
+  substitution receives its own pipe. The rule stays in log mode.
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
