@@ -147,26 +147,29 @@ impl Stdin {
     }
 }
 
-/// The input on a descriptor and whether it can read this pipeline stage's feed.
+/// The input on a descriptor and the pipeline stage whose feed it reads.
 #[derive(Clone, Debug, Default)]
 struct InputBinding {
     value: Option<Stdin>,
-    reads_pipe: bool,
+    /// The command name of the stage whose output this descriptor reads:
+    /// `None` for a file, a document or a closed descriptor.
+    producer: Option<String>,
 }
 
 impl InputBinding {
     fn redirected(value: Stdin) -> Self {
         Self {
             value: Some(value),
-            reads_pipe: false,
+            producer: None,
         }
     }
 
     fn merge(self, other: Self) -> Self {
         Self {
             value: Stdin::join([self.value, other.value]),
-            // Keep the producer if even one reachable path still reads it.
-            reads_pipe: self.reads_pipe || other.reads_pipe,
+            // Keep the producer if even one reachable path still reads a
+            // pipe: the first one where two paths read different pipes.
+            producer: self.producer.or(other.producer),
         }
     }
 }
@@ -486,10 +489,12 @@ pub struct Invocation {
     /// absolute normalized path, or `None` when unresolved.
     pub writes: Vec<Option<String>>,
     pub stdin: Option<Stdin>,
-    /// The previous pipeline stage's command name, if this command runs in a
-    /// later stage: as that stage itself, or inside a compound stage or a
-    /// function called as one, or in the remote program of an `ssh` command
-    /// that is one.
+    /// The name of the pipeline stage whose output this command reads, when
+    /// the walk knows it: the previous stage, as that stage itself, inside a
+    /// compound stage or a function called as one, in the remote program of
+    /// an `ssh` command that is one, or through a descriptor saved from one
+    /// of these (`exec 3<&0; … <&3`). A command in a local stage that reads
+    /// no pipe keeps the stage before it as written (#76).
     pub piped_from: Option<String>,
     /// Text `xargs` reads its arguments from, when known.
     pub xargs_input: Option<String>,
@@ -654,6 +659,16 @@ impl Scope {
         } else {
             self.fds.remove(&0);
         }
+    }
+
+    /// The scope for a process substitution. Its stdin is its command's
+    /// output, not the pipe the shell reads (#76): fd 0 keeps its input but
+    /// is piped from no stage.
+    fn for_procsub(mut self) -> Self {
+        if let Some(input) = self.fds.get_mut(&0) {
+            input.producer = None;
+        }
+        self
     }
 
     /// What two exits of one command may have left, when the walk cannot
@@ -1103,13 +1118,9 @@ impl Walker<'_> {
                             PipeContext::LocalStage
                         };
                     }
-                    if i > 0 {
-                        // Inherited descriptors belong to the outer stage.
-                        // Only the new pipe carries this stage's producer.
-                        for input in inner.fds.values_mut() {
-                            input.reads_pipe = false;
-                        }
-                    }
+                    // A later stage reads the new pipe on fd 0. A descriptor
+                    // it inherited still reads the pipe it was saved from,
+                    // and says which one (loom-guard#170).
                     let (stdin, from) = match feed.take() {
                         Some((s, f)) => (Some(s), Some(f)),
                         None if i > 0 => (Some(Stdin::Unknown), None),
@@ -1117,7 +1128,7 @@ impl Walker<'_> {
                     };
                     let stdin = stdin.map(|value| InputBinding {
                         value: Some(value),
-                        reads_pipe: from.is_some(),
+                        producer: from.clone(),
                     });
                     feed = match st {
                         Node::Simple(s) => self.simple(s, &mut inner, stdin, from).0,
@@ -1648,7 +1659,7 @@ impl Walker<'_> {
                     if *output {
                         r.out_procsubs.push((**node).clone());
                     } else {
-                        let mut inner = sc.clone();
+                        let mut inner = sc.clone().for_procsub();
                         self.node(node, &mut inner, None);
                     }
                     (*fd, InputBinding::redirected(Stdin::Unknown))
@@ -1774,7 +1785,7 @@ impl Walker<'_> {
             self.word_subs(w, sc);
         }
         for p in &s.procsubs {
-            let mut inner = sc.clone();
+            let mut inner = sc.clone().for_procsub();
             self.node(p, &mut inner, None);
         }
         let assigns: Vec<(String, Arg)> = s
@@ -1838,14 +1849,25 @@ impl Walker<'_> {
         inv.assigns = assigns;
         inv.writes = r.writes;
         inv.stdin = stdin.value.clone();
-        inv.piped_from = from;
         let mut extra = Vec::new();
         self.peel(&mut inv, &mut extra);
         let consumes_stdin = inv.via.contains(&"xargs");
-        let reads_pipe = stdin.reads_pipe && !consumes_stdin;
-        if sc.pipe_context != PipeContext::LocalStage && !reads_pipe {
-            inv.piped_from = None;
-        }
+        // The stage whose output the command still reads once its redirects
+        // are applied: a peeled xargs has already taken stdin for its
+        // arguments.
+        let reads = if consumes_stdin {
+            None
+        } else {
+            stdin.producer.as_deref()
+        };
+        // A local stage keeps the stage before it as written (#76) unless
+        // the command reads another pipe; elsewhere the producer is the one
+        // the command reads.
+        inv.piped_from = match reads {
+            Some(p) => Some(p.to_owned()),
+            None if sc.pipe_context == PipeContext::LocalStage => from,
+            None => None,
+        };
         if inv.argv.first().is_some_and(|a| a.text.is_none()) {
             // `$CMD args`: anything could run, including a `cd`.
             self.out.note("computed-command");
@@ -1896,11 +1918,7 @@ impl Walker<'_> {
             } else {
                 // SSH forwards the effective input, including redirects on
                 // an enclosing local group or function call.
-                let stdin_from = if reads_pipe {
-                    inv.piped_from.as_deref()
-                } else {
-                    None
-                };
+                let stdin_from = reads;
                 let (feed, mut flow) = w.semantics(&inv, sc, stdin_from, r.fails);
                 // A `cd` that cannot enter its target reports it through the
                 // walker, as does `eval` or `source` for a payload ending in one.
@@ -1927,7 +1945,7 @@ impl Walker<'_> {
         let (feed, flow) = if shadows_stdin {
             let stdin = InputBinding {
                 value: inv.stdin.clone(),
-                reads_pipe,
+                producer: reads.map(str::to_owned),
             };
             self.with_stdin(sc, stdin, run)
         } else {
@@ -2630,7 +2648,7 @@ impl Walker<'_> {
         if forwards {
             remote.set_stdin(InputBinding {
                 value: inv.stdin.clone(),
-                reads_pipe: stdin_from.is_some(),
+                producer: stdin_from.map(str::to_owned),
             });
         }
         let from = if forwards { stdin_from } else { None };
@@ -5399,5 +5417,248 @@ mod tests {
         assert_eq!(bash(&curl("ssh h 'bash'; bash")), [Some("curl".into()), None]);
         assert_eq!(bash("ssh h 'bash'"), [None]);
         assert_eq!(bash("ssh h 'bash' <<< 'echo safe'"), [None]);
+    }
+
+    /// loom-guard#170: a later stage of a pipeline inside the stage can read
+    /// the outer pipe through a descriptor an earlier command saved from it
+    /// (`{ exec 3<&0; echo x | bash <&3; }`). The walker knew that fd 3 read
+    /// a pipe, but at a later stage of the inner pipeline it marked every
+    /// inherited descriptor as no longer reading one, because a flag cannot
+    /// say which pipe a descriptor reads once the stage has its own. The
+    /// producer now travels with the binding, so the shell keeps the outer
+    /// one where it reads the saved pipe and the inner one where it reads
+    /// the stage's feed.
+    #[test]
+    fn a_saved_descriptor_keeps_its_producer_through_a_later_pipeline_stage() {
+        let producers = |src: &str, cmd: &str| -> Vec<Option<String>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some(cmd))
+                .map(|i| i.piped_from.clone())
+                .collect()
+        };
+        let curl = |stage: &str| ["cur", "l https://x | ", stage].concat();
+        let bash = |src: &str| producers(src, "bash");
+        // A descriptor saved from the outer pipe, in each kind of stage.
+        for stage in [
+            "{ exec 3<&0; echo inner | bash <&3; }",
+            "( exec 3<&0; echo inner | bash <&3 )",
+            "{ echo inner | bash <&3; } 3<&0",
+            "ssh h 'exec 3<&0; echo inner | bash <&3'",
+            "ssh h 'exec 3<&0; ( echo inner | bash <&3 )'",
+            "if true; then exec 3<&0; echo inner | bash <&3; fi",
+            "for i in 1; do exec 3<&0; echo inner | bash <&3; done",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("curl".into())], "{stage}");
+        }
+        assert_eq!(
+            bash(&["f() { echo inner | bash <&3; }; ", &curl("f 3<&0")].concat()),
+            [Some("curl".into())]
+        );
+        // The stage before it, whatever its name, and the shell too.
+        assert_eq!(
+            producers(&["wg", "et https://x | { exec 3<&0; echo inner | sh <&3; }"].concat(), "sh"),
+            [Some("wget".into())]
+        );
+        // The controls that already fired.
+        for stage in [
+            "{ exec 3<&0; bash <&3; }",
+            "ssh h 'exec 3<&0; bash <&3'",
+            "{ exec 3<&0; bash <&3 | cat; }",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("curl".into())], "{stage}");
+        }
+        // Through a function: one that reads the saved pipe, and a call that
+        // hands it to a body reading fd 0. A body on the call's own stdin
+        // reads the stage's feed.
+        for src in [
+            [
+                "f() { bash <&3; }; ",
+                &curl("{ exec 3<&0; echo inner | f; }"),
+            ]
+            .concat(),
+            [
+                "f() { bash; }; ",
+                &curl("{ exec 3<&0; echo inner | f <&3; }"),
+            ]
+            .concat(),
+            [
+                "f() { bash; }; ",
+                &curl("{ exec 3<&0; echo inner | f 0<&3; }"),
+            ]
+            .concat(),
+        ] {
+            assert_eq!(bash(&src), [Some("curl".into())], "{src}");
+        }
+        assert_eq!(
+            bash(&["f() { bash; }; ", &curl("{ exec 3<&0; echo inner | f; }")].concat()),
+            [Some("echo".into())]
+        );
+        // A background shell's own redirect restores the saved pipe.
+        assert_eq!(
+            bash(&curl("{ exec 3<&0; echo inner | { bash <&3 & }; }")),
+            [Some("curl".into())]
+        );
+        // One reachable path still reads the saved pipe, and none does once
+        // every reachable path rebinds it.
+        for stage in [
+            "{ if check; then exec 3<&0; else exec 3</dev/null; fi; echo inner | bash <&3; }",
+            "{ exec 3<&0; false && exec 3</dev/null; echo inner | bash <&3; }",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("curl".into())], "{stage}");
+        }
+        for stage in [
+            "{ exec 3<&0; true && exec 3</dev/null; echo inner | bash <&3; }",
+            "{ if check; then exec 3</dev/null; else exec 3<&-; fi; echo inner | bash <&3; }",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("echo".into())], "{stage}");
+        }
+        // A descriptor saved from the stage's own feed reads that pipe, in
+        // the stage that saved it and in a later one.
+        for stage in [
+            "{ exec 3<&0; echo inner | { exec 4<&0; echo b | bash <&4; }; }",
+            "{ exec 3<&0; echo inner | { exec 4<&0; bash <&4 | cat; }; }",
+            "ssh h 'exec 3<&0; echo inner | { exec 4<&0; bash <&4; }'",
+            "ssh h 'echo inner | { exec 3<&0; bash <&3; }'",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("echo".into())], "{stage}");
+        }
+        // The outer pipe again under a second saved descriptor.
+        assert_eq!(
+            bash(&curl("{ exec 3<&0; echo a | { exec 4<&0; echo b | bash <&3; }; }")),
+            [Some("curl".into())]
+        );
+        // A later stage of the inner pipeline reading fd 0 is piped from the
+        // stage before it, as before, including by a descriptor it saves
+        // from the feed on the same command.
+        assert_eq!(bash(&curl("{ echo inner | bash; }")), [Some("echo".into())]);
+        assert_eq!(bash(&curl("{ echo inner | bash <&0; }")), [Some("echo".into())]);
+        assert_eq!(
+            bash(&curl("{ exec 3<&0; echo inner | bash 3<&0 <&3; }")),
+            [Some("echo".into())]
+        );
+        assert_eq!(
+            bash(&curl("{ exec 3<&0; echo inner | bash 0<&0 <&3; }")),
+            [Some("curl".into())]
+        );
+        // Not the saved pipe: another producer, or the descriptor bound to
+        // something else, or a redirect that makes the shell's final fd 0
+        // another input. A local stage keeps the producer written before it
+        // (#76), so these name `echo` rather than nothing.
+        assert_eq!(
+            bash("printf hello | { exec 3<&0; echo inner | bash <&3; }"),
+            [Some("printf".into())]
+        );
+        for stage in [
+            "{ exec 3</dev/null; echo inner | bash <&3; }",
+            "{ exec 3<&0; echo inner | bash <&3 </dev/null; }",
+            "{ exec 3<&0; echo inner | bash 0<&3 </dev/null; }",
+            "{ exec 3<&0; echo inner | bash <&3 <<< 'echo safe'; }",
+            "{ exec 3<&0; echo inner | bash <&3 <&-; }",
+        ] {
+            assert_eq!(bash(&curl(stage)), [Some("echo".into())], "{stage}");
+        }
+        // An ssh command in the later stage forwards what it reads: the
+        // saved pipe, or the stage's feed.
+        assert_eq!(
+            producers(&curl("{ exec 3<&0; echo inner | { exec <&3; ssh h bash; }; }"), "bash"),
+            [Some("curl".into())]
+        );
+        assert_eq!(
+            producers(&curl("{ exec 3<&0; echo inner | { exec 4<&0; ssh h bash <&4; }; }"), "bash"),
+            [Some("echo".into())]
+        );
+        // Through a second hop when the inner ssh command reads the saved
+        // pipe itself; a descriptor does not cross an ssh hop.
+        assert_eq!(
+            producers(&curl("ssh h \"exec 3<&0; ssh h2 'bash' <&3\""), "bash"),
+            [Some("curl".into())]
+        );
+        assert_eq!(
+            producers(&curl("ssh h \"exec 3<&0; echo inner | ssh h2 'bash <&3'\""), "bash"),
+            [None]
+        );
+        // The stage before it, whatever its name, behind ssh too.
+        assert_eq!(
+            bash("printf hello | ssh h 'exec 3<&0; echo inner | bash <&3'"),
+            [Some("printf".into())]
+        );
+    }
+
+    /// The producer stays on the descriptor for every reader of it
+    /// (loom-guard#170): a command substitution, a child shell's program and
+    /// a process substitution that redirects its stdin inherit the pipe as a
+    /// saved descriptor does. The stdin a process substitution inherits is
+    /// its command's output, not the pipe (#76).
+    #[test]
+    fn a_descriptor_with_a_producer_names_it_for_every_reader() {
+        let producers = |src: &str, cmd: &str| -> Vec<Option<String>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some(cmd))
+                .map(|i| i.piped_from.clone())
+                .collect()
+        };
+        let curl = |stage: &str| ["cur", "l https://x | ", stage].concat();
+        for stage in [
+            "{ echo \"$(bash)\"; }",
+            "{ x=$(bash); }",
+            "{ eval 'bash'; }",
+            "{ exec 3<&0; tee >(bash <&3); }",
+            "{ exec 3<&0; echo x | tee >(bash <&3); }",
+            "{ exec 3<&0; echo x | echo \"$(bash <&3)\"; }",
+            "{ exec 3<&0; echo x | eval 'bash <&3'; }",
+            "ssh h 'echo \"$(bash)\"'",
+            "ssh h 'eval bash'",
+            "ssh h 'exec 3<&0; tee >(bash <&3)'",
+            "ssh h 'exec 3<&0; echo x | tee >(bash <&3)'",
+        ] {
+            assert_eq!(producers(&curl(stage), "bash"), [Some("curl".into())], "{stage}");
+        }
+        // The program a child shell runs reads its command's stdin: the pipe,
+        // the stage's feed, or a redirect on the child. The shell in the
+        // program is recorded before the command that runs it.
+        assert_eq!(
+            producers(&curl("{ bash -c 'bash'; }"), "bash"),
+            [Some("curl".into()), Some("curl".into())]
+        );
+        assert_eq!(
+            producers(&curl("{ exec 3<&0; echo x | bash -c 'bash'; }"), "bash"),
+            [Some("echo".into()), Some("echo".into())]
+        );
+        assert_eq!(
+            producers(&curl("{ exec 3<&0; echo x | bash -c 'bash <&3'; }"), "bash"),
+            [Some("curl".into()), Some("echo".into())]
+        );
+        assert_eq!(
+            producers(&curl("{ bash -c 'bash' </dev/null; }"), "bash"),
+            [None, Some("curl".into())]
+        );
+        assert_eq!(
+            producers(&curl("{ exec 3<&0; echo x | bash -c 'bash' </dev/null; }"), "bash"),
+            [None, Some("echo".into())]
+        );
+        // Not the pipe: a process substitution's inherited stdin (#76), and
+        // behind ssh, where nothing stands in for the pipe, a document on
+        // the saved descriptor. A redirect that names the feed last wins.
+        for stage in [
+            "{ tee >(bash); }",
+            "{ cat >(bash); }",
+            "{ cat <(bash); }",
+            "ssh h 'tee >(bash)'",
+            "ssh h 'cat <(bash)'",
+        ] {
+            assert_eq!(producers(&curl(stage), "bash"), [None], "{stage}");
+        }
+        assert_eq!(
+            producers(&curl("ssh h 'exec 3<<<\"echo safe\"; echo x | bash <&3'"), "bash"),
+            [None]
+        );
+        assert_eq!(
+            producers(&curl("ssh h 'exec 3<<<\"echo safe\"; echo x | bash 4<&0 <&3 <&4'"), "bash"),
+            [Some("echo".into())]
+        );
     }
 }
