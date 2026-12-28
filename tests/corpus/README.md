@@ -79,6 +79,13 @@ skips, a callee's, one in a loop that may not run, one outside a function,
 in a child shell, behind a function named `return`, or stopped by a redirect
 that cannot be opened.
 
+The twenty-five `loom-guard#171` rows hold the line for a download piped
+into an ssh login shell (`curl … | ssh h`). With no remote command, sshd
+starts the user's login shell, which reads the forwarded stdin as its
+program. The bash guard takes the shell word directly after the pipe and
+allows every form, so the `deny` rows state the requirement. The controls
+carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):

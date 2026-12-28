@@ -9,6 +9,23 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- A download piped into an ssh login shell (`curl … | ssh host`,
+  `wget -O - … | ssh -p 2222 host`) no longer escapes the pipe-to-shell rule
+  ([#171](https://github.com/2AMLogic/loom-guard/issues/171)). With no remote
+  command, sshd starts the remote user's login shell, which reads the
+  forwarded stdin as its program, one hop further than `curl … | bash`. The
+  walk read that input as the shell's program (#85) and, since #91, handed
+  the producer to the commands of a remote program, but recorded no shell
+  for the login shell itself: the rule had nothing to take, and the verdict
+  was a plain allow with `shell-stdin`. The walk now records the login shell
+  on the input ssh forwards, from the stage before the ssh command, as a
+  shell in a remote program is. It follows what ssh forwards: `-n`, and `-f`
+  which implies it, forward nothing, and a redirect on the ssh command, on a
+  group or on a function call around it, replaces the pipe. An explicit
+  remote command is not the login shell, and another producer is not a
+  download. The rule stays in log mode. The compatibility corpus covers these
+  cases in 25 rows, the controls with the rule promoted. No rule id or config
+  key changes.
 - A shell that reads a pipe a function call saved before replacing its own
   fd 0 (`curl … | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'`) no
   longer escapes the pipe-to-shell rule
