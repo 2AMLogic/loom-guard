@@ -616,8 +616,11 @@ struct Scope {
     /// kernel resolves a relative path against) is physical. Counts only
     /// while `cwd` still equals that physical path.
     spelled: Option<(String, String)>,
-    /// Variables with known values. Absent means unset or unknown.
-    vars: HashMap<String, String>,
+    /// Known variable values. A stored None means the environment removed
+    /// the variable. A missing entry means its value is unknown.
+    vars: HashMap<String, Option<String>>,
+    /// Tilde falls back to the account's home if HOME is unset.
+    login_home: Option<Rc<str>>,
     /// `$SHELL` as the command inherited it, until the command changes it.
     /// Kept out of `vars`: only `su -p` reads it.
     inherited_shell: Option<String>,
@@ -670,9 +673,13 @@ impl Scope {
             self.inherited_shell = None;
         }
         match value {
-            Some(v) => self.vars.insert(name.to_owned(), v),
+            Some(v) => self.vars.insert(name.to_owned(), Some(v)),
             None => self.vars.remove(name),
         };
+    }
+
+    fn var(&self, name: &str) -> Option<&str> {
+        self.vars.get(name)?.as_deref()
     }
 
     fn stdin(&self) -> InputBinding {
@@ -800,11 +807,12 @@ fn walk_flow(
 ) -> (Walk, Flow) {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
+        login_home: home.map(Rc::from),
         inherited_shell: shell.map(str::to_owned),
         ..Scope::default()
     };
     if let Some(h) = home {
-        scope.vars.insert("HOME".to_owned(), h.to_owned());
+        scope.set("HOME", Some(h.to_owned()));
     }
     let mut w = Walker {
         out: Walk::default(),
@@ -1526,7 +1534,7 @@ impl Walker<'_> {
     /// unresolved.
     fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
         if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
-            if let Some(v) = sc.vars.get(n) {
+            if let Some(v) = sc.var(n) {
                 return v.split_whitespace().map(Arg::lit).collect();
             }
         }
@@ -1554,10 +1562,14 @@ impl Walker<'_> {
                     }
                     Some(t)
                 }
-                Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
+                Part::Tilde(None) if i == 0 => match sc.vars.get("HOME") {
+                    Some(Some(home)) => Some(home.as_str()),
+                    Some(None) => sc.login_home.as_deref(),
+                    None => None,
+                },
                 Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
                 Part::Var(n, quoted) => {
-                    let v = sc.vars.get(n).map(String::as_str);
+                    let v = sc.var(n);
                     if !quoted && v.is_some_and(|v| v.contains(char::is_whitespace)) {
                         self.out.note("word-splitting");
                         None
@@ -1569,7 +1581,7 @@ impl Walker<'_> {
                 | Part::Expansion {
                     value_from: Some(name),
                     ..
-                } => sc.vars.get(name).map(String::as_str),
+                } => sc.var(name),
                 _ => None,
             };
             match piece {
@@ -1751,9 +1763,7 @@ impl Walker<'_> {
                     // Closing a named fd uses its current value without assigning it.
                     if writes_scalar(var) == Some(true) {
                         named_inputs.remove(var.name.as_str());
-                        if let Some(fd) =
-                            sc.vars.get(&var.name).and_then(|value| value.parse().ok())
-                        {
+                        if let Some(fd) = sc.var(&var.name).and_then(|value| value.parse().ok()) {
                             r.fds.insert(fd, InputBinding::redirected(Stdin::Unknown));
                         }
                     }
@@ -1829,12 +1839,7 @@ impl Walker<'_> {
         sc: &mut Scope,
         written_from: Option<&str>,
     ) -> (Feed, Flow) {
-        // Substitutions run first, in the current cwd.
-        for a in &s.assigns {
-            if let Some(v) = &a.value {
-                self.word_subs(v, sc, None);
-            }
-        }
+        // Ordinary words and their substitutions expand in the caller.
         for w in &s.words {
             self.word_subs(w, sc, None);
         }
@@ -1847,26 +1852,32 @@ impl Walker<'_> {
                 self.process_substitution(&p.node, child, 1, Stdin::Unknown);
             }
         }
-        let assigns: Vec<(String, Arg)> = s
-            .assigns
-            .iter()
-            .map(|a| {
-                let mut v = match &a.value {
-                    Some(w) => self.resolve(w, sc),
+        let mut argv: Vec<Arg> = Vec::new();
+        for w in &s.words {
+            argv.extend(self.expand(w, sc));
+        }
+        // Each assignment's value expands after the earlier assignments.
+        // The redirects still expand in the caller's scope.
+        let mut assigns = Vec::with_capacity(s.assigns.len());
+        if !s.assigns.is_empty() {
+            let mut assigned = sc.clone();
+            for a in &s.assigns {
+                let mut value = match &a.value {
+                    Some(word) => {
+                        self.word_subs(word, &mut assigned, None);
+                        self.resolve(word, &assigned)
+                    }
                     None => Arg::unknown("(array)"),
                 };
                 if a.append {
-                    v.text = match (sc.vars.get(&a.name), v.text) {
+                    value.text = match (assigned.var(&a.name), value.text) {
                         (Some(old), Some(new)) => Some(format!("{old}{new}")),
                         _ => None,
                     };
                 }
-                (a.name.clone(), v)
-            })
-            .collect();
-        let mut argv: Vec<Arg> = Vec::new();
-        for w in &s.words {
-            argv.extend(self.expand(w, sc));
+                assigned.set(&a.name, value.text.clone());
+                assigns.push((a.name.clone(), value));
+            }
         }
 
         // Bash expands the command words before applying redirects in order.
@@ -1907,7 +1918,8 @@ impl Walker<'_> {
         inv.writes = r.writes;
         inv.stdin = stdin.value.clone();
         let mut extra = Vec::new();
-        self.peel(&mut inv, &mut extra);
+        let mut env_removals = EnvRemovals::default();
+        self.peel(&mut inv, &mut extra, &mut env_removals);
         let consumes_stdin = inv.via.contains(&"xargs");
         // The stage whose output the command still reads once its redirects
         // are applied: a peeled xargs has already taken stdin for its
@@ -2002,7 +2014,16 @@ impl Walker<'_> {
                 },
             );
         }
-        let run = |w: &mut Self, sc: &mut Scope| w.with_assigns(sc, temporary_assigns, run_command);
+        let run = |w: &mut Self, sc: &mut Scope| {
+            if let Some(mut child) = env_removals.child_scope(sc) {
+                for (name, value) in temporary_assigns {
+                    child.set(name, value.text.clone());
+                }
+                run_command(w, &mut child)
+            } else {
+                w.with_assigns(sc, temporary_assigns, run_command)
+            }
+        };
         let (feed, flow) = if keeps_redirects {
             // A bare exec keeps its redirects in this shell.
             sc.fds.extend(r.fds);
@@ -2176,11 +2197,11 @@ impl Walker<'_> {
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
-                        let home = sc.vars.get("HOME").cloned();
+                        let home = sc.var("HOME").map(str::to_owned);
                         sc.vars.clear();
                         sc.inherited_shell = None;
                         if let Some(h) = home {
-                            sc.vars.insert("HOME".to_owned(), h);
+                            sc.vars.insert("HOME".to_owned(), Some(h));
                         }
                     }
                 }
@@ -2290,7 +2311,7 @@ impl Walker<'_> {
         let var = |n: &str| -> Option<String> {
             match assigns.iter().rev().find(|(k, _)| k == n) {
                 Some((_, v)) => v.text.clone(),
-                None => sc.vars.get(n).cloned(),
+                None => sc.var(n).map(str::to_owned),
             }
         };
         let mut ops: Vec<&Arg> = Vec::new();
@@ -2405,7 +2426,7 @@ impl Walker<'_> {
             sc.dirstack.push(sc.definite_pwd());
         }
         if let Some(c) = sc.definite_pwd() {
-            sc.vars.insert("OLDPWD".to_owned(), c);
+            sc.vars.insert("OLDPWD".to_owned(), Some(c));
         } else {
             sc.vars.remove("OLDPWD");
         }
@@ -2729,10 +2750,9 @@ impl Walker<'_> {
                 .assign("SHELL")
                 .cloned()
                 .or_else(|| {
-                    sc.vars
-                        .get("SHELL")
-                        .or(sc.inherited_shell.as_ref())
-                        .map(|v| Arg::lit(v))
+                    sc.var("SHELL")
+                        .or(sc.inherited_shell.as_deref())
+                        .map(Arg::lit)
                 })
                 .unwrap_or_else(|| Arg::unknown("$SHELL")),
             None => Arg::lit("sh"),
@@ -2785,7 +2805,12 @@ impl Walker<'_> {
 
     /// Peel launchers off `inv.argv` in place. `find -exec` and similar add
     /// separate invocations to `extra`.
-    fn peel(&mut self, inv: &mut Invocation, extra: &mut Vec<Invocation>) {
+    fn peel(
+        &mut self,
+        inv: &mut Invocation,
+        extra: &mut Vec<Invocation>,
+        env_removals: &mut EnvRemovals,
+    ) {
         let mut xargs_replace: Option<String> = None;
         for _ in 0..16 {
             let Some(name) = inv.name().map(str::to_owned) else {
@@ -2794,7 +2819,7 @@ impl Walker<'_> {
             let args: Vec<Arg> = inv.args().to_vec();
             let peeled = match name.as_str() {
                 "sudo" | "doas" => self.peel_sudo(inv, &args),
-                "env" => self.peel_env(inv, &args),
+                "env" => self.peel_env(inv, &args, env_removals),
                 "nice" => skip_opts(&args, &["-n", "--adjustment"], 0, |t| {
                     t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit())
                 }),
@@ -2942,63 +2967,85 @@ impl Walker<'_> {
         Some(i)
     }
 
-    fn peel_env(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+    fn peel_env(
+        &mut self,
+        inv: &mut Invocation,
+        args: &[Arg],
+        removals: &mut EnvRemovals,
+    ) -> Option<usize> {
         let mut i = 0;
-        while i < args.len() {
-            let Some(t) = args[i].as_str() else {
-                if args[i].is_option() {
-                    self.out.note("launcher-option");
-                    return None;
-                }
-                return Some(i);
-            };
-            match t {
-                "--" => return Some(i + 1),
-                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
-                "-u" | "--unset" => i += 2,
-                "-C" | "--chdir" => {
-                    inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
-                    if inv.cwd.is_none() {
-                        self.out.note("launcher-cwd");
-                    }
-                    i += 2;
-                }
-                "-S" | "--split-string" => {
-                    self.out.note("env-split-string");
-                    return None;
-                }
-                _ if t.starts_with("--chdir=") => {
-                    inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
-                    i += 1;
-                }
-                _ if t.starts_with("--unset=") => i += 1,
-                _ if t.starts_with("-C") && t.len() > 2 => {
-                    inv.cwd = inv.path(&Arg::lit(&t[2..]));
-                    i += 1;
-                }
-                _ if t.starts_with('-') && t.len() > 1 => {
-                    // A flag cluster such as `-iC dir`.
-                    if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
-                        i += 1;
-                        continue;
-                    }
-                    if t[1..].ends_with('C')
-                        && t[1..t.len() - 1]
-                            .chars()
-                            .all(|c| matches!(c, 'i' | '0' | 'v'))
-                    {
-                        inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
-                        i += 2;
-                        continue;
-                    }
-                    return None;
-                }
-                _ if is_assignment(t) => {
-                    inv.assigns.push(split_assign(&args[i]));
-                    i += 1;
-                }
-                _ => return Some(i),
+        while let Some(arg) = args.get(i) {
+            if !arg.is_option() {
+                break;
             }
+            i += 1;
+            let t = arg.as_str()?;
+            if t == "--" {
+                break;
+            }
+            if let Some(long) = t.strip_prefix("--") {
+                let (name, attached) = long
+                    .split_once('=')
+                    .map_or((long, None), |(n, v)| (n, Some(v)));
+                match name {
+                    "ignore-environment" if attached.is_none() => removals.clear(inv),
+                    "null" | "debug" if attached.is_none() => {}
+                    "unset" => {
+                        let operand = option_operand(attached, args, &mut i)?;
+                        removals.unset(inv, operand.as_str()?);
+                    }
+                    "chdir" => {
+                        let operand = option_operand(attached, args, &mut i)?;
+                        inv.cwd = inv.path(&operand);
+                        if inv.cwd.is_none() {
+                            self.out.note("launcher-cwd");
+                        }
+                    }
+                    "split-string" => {
+                        self.out.note("env-split-string");
+                        return None;
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
+            let mut flags = t[1..].chars();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'i' => removals.clear(inv),
+                    '0' | 'v' => {}
+                    'u' | 'C' => {
+                        let attached = Some(flags.as_str()).filter(|rest| !rest.is_empty());
+                        let operand = option_operand(attached, args, &mut i)?;
+                        if flag == 'u' {
+                            removals.unset(inv, operand.as_str()?);
+                        } else {
+                            inv.cwd = inv.path(&operand);
+                            if inv.cwd.is_none() {
+                                self.out.note("launcher-cwd");
+                            }
+                        }
+                        break;
+                    }
+                    'S' => {
+                        self.out.note("env-split-string");
+                        return None;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if args.get(i).is_some_and(|arg| arg.is("-")) {
+            removals.clear(inv);
+            i += 1;
+        }
+        // env applies its NAME=value operands after the option effects.
+        while let Some(arg) = args
+            .get(i)
+            .filter(|a| a.as_str().is_some_and(is_assignment))
+        {
+            inv.assigns.push(split_assign(arg));
+            i += 1;
         }
         Some(i)
     }
@@ -3096,6 +3143,48 @@ impl Walker<'_> {
             }
             i = end + 1;
         }
+    }
+}
+
+/// Environment options remove inherited variables before a launcher installs
+/// its own assignments. The caller's bindings and descriptors stay intact.
+#[derive(Default)]
+struct EnvRemovals {
+    all: bool,
+    names: HashSet<String>,
+}
+
+impl EnvRemovals {
+    fn clear(&mut self, inv: &mut Invocation) {
+        self.all = true;
+        self.names
+            .extend(inv.assigns.drain(..).map(|(name, _)| name));
+    }
+
+    fn unset(&mut self, inv: &mut Invocation, name: &str) {
+        inv.assigns.retain(|(n, _)| n != name);
+        self.names.insert(name.to_owned());
+    }
+
+    fn child_scope(&self, sc: &Scope) -> Option<Scope> {
+        if !self.all && self.names.is_empty() {
+            return None;
+        }
+        let mut child = sc.clone();
+        if self.all {
+            child.vars.values_mut().for_each(|value| *value = None);
+            child.funcs.clear();
+        }
+        child.readonly.clear();
+        for name in &self.names {
+            child.vars.insert(name.clone(), None);
+        }
+        if self.all || self.names.contains("SHELL") {
+            child.inherited_shell = None;
+            // A new shell may initialize SHELL even if it was removed.
+            child.vars.remove("SHELL");
+        }
+        Some(child)
     }
 }
 
@@ -6706,6 +6795,79 @@ mod tests {
             .filter(|n| n.starts_with("touch"))
             .collect();
         assert_eq!(touched, ["touch /b", "touch /a"]);
+    }
+
+    #[test]
+    fn prefix_values_see_earlier_assignments_but_arguments_see_the_caller() {
+        let program = r#"exec 3<&0; sourcefd=3; readfd=3;
+            f() { bash <&"$readfd"; };
+            sourcefd=0 readfd=$sourcefd f </dev/null; f </dev/null"#;
+        assert_eq!(remote_shell_producers(program), [None, Some("curl".into())]);
+
+        let w = run(
+            r#"value=old; f() { echo "$value" "$copy"; };
+               value=new value+=er copy=$value f "$value" "$(echo "$value")";
+               echo "$value"; value=new copy=$value; echo "$copy""#,
+            "/s",
+        );
+        let call = w
+            .invocations
+            .iter()
+            .find(|i| i.name() == Some("f"))
+            .unwrap();
+        assert!(call.args()[0].is("old"));
+        let logs: Vec<_> = w
+            .invocations
+            .iter()
+            .filter(|i| i.name() == Some("echo"))
+            .map(|i| i.args().iter().map(Arg::as_str).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            logs,
+            [
+                vec![Some("old")],
+                vec![Some("newer"), Some("newer")],
+                vec![Some("old")],
+                vec![Some("new")],
+            ]
+        );
+    }
+
+    #[test]
+    fn env_removals_affect_the_child_without_changing_the_caller() {
+        for launcher in [
+            "env -i",
+            "env --ignore-environment",
+            "env -",
+            "env -vi",
+            "env -u readfd",
+            "env -ureadfd",
+            "env --unset readfd",
+            "env --unset=readfd",
+            "env -u readfd --",
+            "env readfd=3 env -u readfd",
+        ] {
+            let program = format!(
+                r#"exec 3<&0; readfd=3;
+                   readfd=3 {launcher} bash -c "bash <&\"\${{readfd:-0}}\"" </dev/null;
+                   bash <&"$readfd""#
+            );
+            assert_eq!(
+                remote_shell_producers(&program),
+                [None, None, Some("curl".into())],
+                "{launcher}"
+            );
+
+            let program = format!(
+                r#"exec 3<&0; readfd=3;
+                   readfd=3 {launcher} readfd=3 bash -c "bash <&\"\${{readfd:-0}}\"" </dev/null"#
+            );
+            assert_eq!(remote_shell_producers(&program), [Some("curl".into()), None], "{launcher}");
+        }
+
+        let program = r#"exec 3<&0; readfd=3;
+            env -u other bash -c "bash <&\"\$readfd\"" </dev/null"#;
+        assert_eq!(remote_shell_producers(program), [Some("curl".into()), None]);
     }
 
     fn remote_shell_producers(program: &str) -> Vec<Option<String>> {

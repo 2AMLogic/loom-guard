@@ -40,11 +40,12 @@ its GitHub Release notes, so a tag cannot be released without one.
   saved before the call
   ([#169](https://github.com/2AMLogic/loom-guard/issues/169)). For example,
   `curl … | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'` matches the
-  pipe-to-shell rule. Temporary prefix assignments apply while the call runs
-  and are restored on return. Output process substitutions inherit the
-  descriptors in effect when they expand. Command and input process
-  substitutions and non-final pipeline stages bind their own stdout before
-  walking the code they run.
+  pipe-to-shell rule. Prefix assignments expand from left to right, and the
+  caller's values are restored after the call. The child's environment
+  reflects removals by env before applying the launcher's assignments.
+  Output process substitutions inherit the descriptors in effect when they
+  expand. Command and input process substitutions and non-final pipeline
+  stages bind their own stdout before walking the code they run.
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one
