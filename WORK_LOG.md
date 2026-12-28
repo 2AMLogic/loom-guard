@@ -10,6 +10,65 @@ _None yet._
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #167**: fix: track a function's definitions by the status it finished with
+- **PR #166**: fix: judge substitutions in arithmetic, tests and parameter expansions
+- **Issue #152** (closed): Track function definitions separately on return and fallthrough by exit status
+- **Issue #154** (closed): A command substitution inside `$(( ))`, `[[ ]]` or `${x%…}` is never judged
+
+### 2026-12-26
+
+- **PR #165**: test: resolve each corpus gap disposition once in the report renderer
+- **PR #163**: Test each rule's family against the toggle that reaches it and the README
+- **PR #161**: refactor: remove the write-only Invocation.runtime_args field
+- **PR #157**: Validate corpus gap dispositions in one pass over the outcomes
+- **PR #155**: refactor: drop the unread construct labels from opaque parse nodes
+- **PR #153**: Build the corpus disposition key once per entry lookup
+- **PR #149**: Use the common fd 0 self-copy path for literal redirects
+- **Issue #162** (closed): Resolve each gap disposition once when rendering the corpus report
+- **Issue #159** (closed): Test that each rule's family entry matches the toggle that really applies and the README
+- **Issue #135** (closed): Remove the write-only Invocation.runtime_args field
+- **Issue #134** (closed): Remove the unread Rule.family column from the rule table
+- **Issue #156** (closed): Validate corpus gap dispositions in one pass over the outcomes
+- **Issue #150** (closed): Drop the unread construct labels on Part::Opaque and Node::Opaque
+- **Issue #151** (closed): Build the corpus disposition key once per entry lookup
+- **Issue #148** (closed): Use the common fd 0 self-copy path for literal redirects
+
+### 2026-12-25
+
+- **PR #144**: Do not fire primary-checkout rules on help requests
+- **PR #142**: Replace walk::Target with its path
+- **Issue #138** (closed): Replace walk::Target with its path: the raw field is never read
+- **Issue #126** (closed): Primary-checkout rules fire on help requests such as gh pr checkout --help and git commit -h
+- **PR #141**: Make the single-reading parse_program entry point test-only
+- **PR #139**: fix: fire the gh @path rules on a file reference, not on a mention
+- **PR #137**: test: give each corpus gap a disposition and a reason
+- **PR #132**: fix: judge a protected force push by the branch it names
+- **Issue #136** (closed): Make the single-reading parse_program entry point test-only
+- **Issue #129** (closed): The --body @path rules fire on a comment that starts with an @mention
+- **Issue #130** (closed): Classify the 166 corpus gaps so real misses are separate from inert-text differences
+- **Issue #127** (closed): force-op:protected judges the checked-out branch, not the branch a force push names
+
+### 2026-12-24
+
+- **PR #124**: chore: release 0.2.0
+
+### 2026-12-23
+
+- **Issue #114** (closed): Drop the unused musl-tools install from native release builds
+- **PR #121**: chore: drop musl-tools from native Linux release builds
+
+### 2026-12-21
+
+- **Issue #117** (closed): Nesting scanner: << in a standalone arithmetic command (( … )) is read as a here-document and hides the lines after it
+- **PR #119**: fix: recognize arithmetic commands in the nesting scanner
+- **Issue #116** (closed): README rig table says 58 rules; the Rules table and src/rules.rs both have 62
+- **PR #118**: fix: correct the README rig row's rule count and test it
+- **PR #115**: docs: write the roadmap
+- **Issue #111** (closed): Evaluate the parity corpus once per test run
+- **PR #113**: test: check the corpus report freshness in corpus_agreement
+
 ### 2026-12-20
 
 - **Issue #107** (closed): Share corpus token decoding between parity tests and latency benchmark

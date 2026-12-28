@@ -148,21 +148,12 @@ bootstrap seed uses the same distinction).
 
 **#13909 stamp-on-write — the region carries its own generated-at line.** The
 spliced region's first line is a fixed-shape stamp,
-`_Generated: <UTC instant> (snapshot; compare against live labels)_` (the
-`plan_stamp_line()` helper below). It is written ONLY by the splice step at the
-bottom of `update_work_plan()`, never emitted by `render_plan_body()`. That
-split is load-bearing: `old_body` is normalized through `strip_plan_stamp()`
-before the `new_body = old_body` comparison, so wall-clock text participates in
-NEITHER side of the equality test and cannot make an unchanged tick look
-changed. Emitting the stamp from `render_plan_body()` instead would put a fresh
-timestamp into `new_body` on every tick, making that comparison permanently
-false — the #5413 dead-skip failure replayed as one content-free docs PR per
-debounce window (the #5930/#5890 churn class, throttled by the debounce but
-still pure noise). Because the stamp is written only when the body otherwise
-changed, it dates the last genuine label-state rewrite — never the last time
-Guide looked — so the committed snapshot is self-describing at zero churn
-cost. That is the line the `WORK_PLAN.md` header caveat (#13894) points readers
-at.
+`_Generated: <UTC instant> (snapshot; compare against live labels)_`.
+`update_work_plan()` builds the candidate with `plan_stamp_line()`. The
+splice compares the candidate after Git conversion with the committed region,
+ignoring the stamp. Only a substantive update that passes debounce and
+provenance publishes a fresh stamp. The committed stamp dates the last
+label-state rewrite referenced by the `WORK_PLAN.md` header (#13894).
 
 The generated region is never archived (`defaults/docs/work-docs-archive.md`, "WORK_PLAN").
 
@@ -207,10 +198,11 @@ defined in Step 2 above — reused verbatim here, via
 `last_work_plan_write_epoch()` below, so the two "is this a docs-maintenance
 PR" checks can never diverge) **AND** whose changed-files list includes
 `WORK_PLAN.md`. `update_work_plan()` only writes a rewritten body once at
-least `LOOM_WORK_PLAN_DEBOUNCE_SECS` (default 3600 = 1h, spanning 2-4 Guide
-ticks at the documented 15-30 minute cadence) have elapsed since that write;
-otherwise it skips this tick's rewrite exactly as if `new_body` had matched
-`old_body`.
+least `LOOM_WORK_PLAN_DEBOUNCE_SECS` (default 86400 = 24h) have elapsed since
+that write, or when this tick has already written `WORK_LOG.md` in the docs
+worktree. In that second case a docs PR is being filed anyway, so including the
+plan costs no extra PR and keeps the two clocks aligned. Otherwise it
+skips this tick's rewrite exactly as if `new_body` had matched `old_body`.
 
 **#5929 BUG, DO NOT REINTRODUCE:** an earlier version of this anchor
 (`last_docs_pr_merged_epoch()`) looked at the merge time of ANY

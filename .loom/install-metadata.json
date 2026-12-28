@@ -1,7 +1,7 @@
 {
-  "loom_version": "0.20.144",
-  "loom_commit": "c360ba3ab1dd45e61e470838eaa199f7d4c84ce7",
-  "requires_daemon": "0.20.141",
+  "loom_version": "0.20.192",
+  "loom_commit": "cbf5037919a849e02b2e1e29d7490098dc7677c3",
+  "requires_daemon": "0.20.189",
   "install_date": "2026-12-07",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
   "installed_files": [
@@ -30,7 +30,6 @@
     ".claude/commands/loom/champion-common.md",
     ".claude/commands/loom/champion-critical-file-hold.md",
     ".claude/commands/loom/champion-docs-only-fast-path.md",
-    ".claude/commands/loom/champion-epic-guard-invariants.md",
     ".claude/commands/loom/champion-epic-standdown.md",
     ".claude/commands/loom/champion-epic.md",
     ".claude/commands/loom/champion-held-pr-staleness.md",
@@ -201,7 +200,6 @@
     ".loom/docs/tracing.md",
     ".loom/docs/transcript-token-ingest.md",
     ".loom/docs/troubleshooting.md",
-    ".loom/docs/unnamed-block-review.md",
     ".loom/docs/untrusted-external-content.md",
     ".loom/docs/verification-ownership.md",
     ".loom/docs/verification-recipes.md",
@@ -899,7 +897,6 @@
     ".agents/skills/loom-champion/references/champion-common.md",
     ".agents/skills/loom-champion/references/champion-critical-file-hold.md",
     ".agents/skills/loom-champion/references/champion-docs-only-fast-path.md",
-    ".agents/skills/loom-champion/references/champion-epic-guard-invariants.md",
     ".agents/skills/loom-champion/references/champion-epic-part2.md",
     ".agents/skills/loom-champion/references/champion-epic-part3.md",
     ".agents/skills/loom-champion/references/champion-epic-standdown.md",
@@ -1083,7 +1080,25 @@
     ".loom/scripts/tests/test-spawn-sandbox-fallback.sh",
     ".loom/scripts/tests/test-spawn-sandbox.sh",
     ".agents/skills/loom-loom/SKILL.md",
-    ".loom/hooks/roll-pause.sh"
+    ".loom/hooks/roll-pause.sh",
+    ".agents/skills/loom-champion/references/champion-pr-merge-part13.md",
+    ".loom/docs/content-creation-budget.md",
+    ".loom/scripts/lib/guard-probes.sh",
+    ".loom/scripts/tests/test-champion-capped-hold-setup.sh",
+    ".loom/scripts/tests/test-champion-epic-umbrella-hash-normalization.sh",
+    ".loom/scripts/tests/test-install-verify-tree-links.sh",
+    ".loom/scripts/tests/test-verify-install-check-links-fds.sh",
+    ".loom/hooks/guard-destructive.sh",
+    ".loom/scripts/tests/test-check-shutdown.sh",
+    ".loom/scripts/tests/test-script-invocation-record.sh",
+    ".loom/scripts/tests/test-strict-mode-entry-points.sh",
+    ".loom/scripts/lib/agent-scope.sh",
+    ".loom/scripts/lib/spawn-codex-headless.sh",
+    ".loom/scripts/tests/test-spawn-agent-scope.sh",
+    ".loom/scripts/tests/test-sweep-lease-fence-native.sh",
+    ".loom/scripts/tests/test-sweep-lease-publish-native.sh",
+    ".loom/scripts/tests/test-sweep-lease-renew-native.sh",
+    ".loom/hooks/guard-background-subagents.sh"
   ],
-  "last_resync": "2026-12-16"
+  "last_resync": "2026-12-27"
 }
