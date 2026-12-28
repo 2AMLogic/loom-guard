@@ -163,11 +163,16 @@ its GitHub Release notes, so a tag cannot be released without one.
   remote program, and follows fd 0 inside it: a redirect on the su command,
   on the shell in the program, an `exec`, or an `xargs` that takes the pipe
   all drop it. With no `-c`, the shell su starts is a command of its own,
-  as the root shell of `sudo -s` is: named by `-s`, or by `$SHELL` where
-  `-p` keeps the environment, else the user's shell, which stands as `sh`.
-  The words after the user are its arguments. `--help` and `--version` end
-  su before it runs anything. The rule stays in log mode. The compatibility
-  corpus covers these cases in 46 rows.
+  as the root shell of `sudo -s` is. The executable su selects decides what
+  reads the pipe: the one `-s` names, `$SHELL` where `-p` keeps the
+  environment (the request now carries `SHELL`), else the user's shell,
+  which stands as `sh`. That executable takes `-c` and the program, so
+  `su -s /bin/echo -c bash` runs no shell. Where the selection cannot be
+  read, `su-shell` is recorded and the rule does not fire. Options are read
+  as util-linux 2.39 reads them: abbreviated long options count, and an
+  unknown or ambiguous one (`-C` among them), `--help` and `--version` end su
+  before it runs anything. The rule stays in log mode. The compatibility
+  corpus covers these cases in 54 rows.
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
   not by the branch checked out

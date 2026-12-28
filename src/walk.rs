@@ -595,6 +595,9 @@ struct Scope {
     spelled: Option<(String, String)>,
     /// Variables with known values. Absent means unset or unknown.
     vars: HashMap<String, String>,
+    /// `$SHELL` as the command inherited it, until the command changes it.
+    /// Kept out of `vars`: only `su -p` reads it.
+    inherited_shell: Option<String>,
     readonly: HashSet<String>,
     dirstack: Vec<Option<String>>,
     /// Each function's possible bodies (more than one after a definition in
@@ -640,6 +643,9 @@ impl Scope {
         if self.readonly.contains(name) {
             return; // the assignment fails
         }
+        if name == "SHELL" {
+            self.inherited_shell = None;
+        }
         match value {
             Some(v) => self.vars.insert(name.to_owned(), v),
             None => self.vars.remove(name),
@@ -683,6 +689,9 @@ impl Scope {
                 self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
+            if o.inherited_shell != self.inherited_shell {
+                self.inherited_shell = None;
+            }
             if o.dirstack != self.dirstack {
                 self.dirstack.clear();
             }
@@ -737,7 +746,8 @@ fn leaves_loop_early(node: &Node) -> bool {
     }
 }
 
-/// Walk a parsed program from `cwd` (absolute) with `home`. `exists` tells
+/// Walk a parsed program from `cwd` (absolute) with `home`, and `shell` the
+/// inherited `$SHELL` where the caller knows it. `exists` tells
 /// whether a path exists (a `cd` to a missing directory fails), and
 /// `enterable` whether it is a directory the process can enter (a `cd` to
 /// any other path that exists fails too). `physical` resolves the symlinks
@@ -747,11 +757,12 @@ pub fn walk(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
+    shell: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> Walk {
-    walk_flow(root, cwd, home, exists, enterable, physical).0
+    walk_flow(root, cwd, home, shell, exists, enterable, physical).0
 }
 
 /// [`walk`], also returning where control leaves the program.
@@ -759,12 +770,14 @@ fn walk_flow(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
+    shell: Option<&str>,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> (Walk, Flow) {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
+        inherited_shell: shell.map(str::to_owned),
         ..Scope::default()
     };
     if let Some(h) = home {
@@ -2106,6 +2119,7 @@ impl Walker<'_> {
                         self.out.note("source");
                         let home = sc.vars.get("HOME").cloned();
                         sc.vars.clear();
+                        sc.inherited_shell = None;
                         if let Some(h) = home {
                             sc.vars.insert("HOME".to_owned(), h);
                         }
@@ -2641,55 +2655,73 @@ impl Walker<'_> {
         }
     }
 
-    /// `su -c '…'`, `su`: a shell as another user. su hands its stdin to
-    /// what it runs, so the shell running the `-c` program, or with no `-c`
-    /// the shell itself reading its program from stdin, reads what this
-    /// command does: it is piped from the stage `stdin_from` names, and
-    /// inside the program the producer follows fd 0 as in an ssh remote
-    /// program. Without `-c` the shell is a command of its own, as the root
-    /// shell of `sudo -s` is: named by `-s`, or by `$SHELL` where the
-    /// environment is kept; else the user's shell is not known and stands
-    /// as `sh`, on purpose also where the walk cannot read what `-s` names.
-    /// The words after the user are the shell's own arguments.
+    /// `su -c '…'`, `su`: a shell as another user. su runs the executable it
+    /// selects: the one `-s` names, `$SHELL` where the environment is kept,
+    /// else the user's shell, which is not known and stands as `sh`. That
+    /// executable takes `-c` and the program, then the words after the user,
+    /// so a program is read as shell code only where it is a shell. su hands
+    /// its stdin on, so the shell running the program, or with no `-c` the
+    /// shell itself reading its program from stdin, is piped from the stage
+    /// `stdin_from` names, and inside the program the producer follows fd 0
+    /// as in an ssh remote program. Where `-s` or `$SHELL` selects an
+    /// executable the walk cannot name, `su-shell` is recorded: what it would
+    /// run is still judged, but not as reading the producer.
     fn su(&mut self, inv: &Invocation, sc: &mut Scope, stdin_from: Option<&str>) {
         let Some(run) = su_run(inv.args()) else {
             return;
         };
+        let shell = match run.shell {
+            Some(named) => named,
+            None if run.preserved => inv
+                .assign("SHELL")
+                .cloned()
+                .or_else(|| {
+                    sc.vars
+                        .get("SHELL")
+                        .or(sc.inherited_shell.as_ref())
+                        .map(|v| Arg::lit(v))
+                })
+                .unwrap_or_else(|| Arg::unknown("$SHELL")),
+            None => Arg::lit("sh"),
+        };
+        let known = shell.text.is_some();
+        if !known {
+            self.out.note("su-shell");
+        }
+        let mut started = Invocation::new(vec![shell], inv.cwd.clone());
+        started.via = inv.via.clone();
+        started.via.push("su");
+        started.stdin = inv.stdin.clone();
+        let is_shell = started.name().is_some_and(|n| SHELLS.contains(&n));
+        // Shells outside `SHELLS` that take a program with `-c` too.
+        let takes_program = is_shell
+            || started
+                .name()
+                .is_some_and(|n| ["rbash", "csh", "tcsh", "yash", "posh"].contains(&n));
+        let from = stdin_from.filter(|_| known);
         // Inside what su runs, the producer follows fd 0 as it does in an
         // ssh remote program.
         let outer = std::mem::replace(&mut sc.pipe_context, PipeContext::Forwarded);
-        if let Some(command) = run.command {
-            match command.as_str() {
+        match run.command {
+            Some(command) if takes_program || !known => match command.as_str() {
                 Some(src) => {
-                    self.payload(src, sc, false, "shell-payload", stdin_from);
+                    self.payload(src, sc, false, "shell-payload", from);
                 }
                 None => self.out.note("shell-payload-computed"),
+            },
+            command => {
+                if let Some(command) = command {
+                    started.argv.extend([Arg::lit("-c"), command]);
+                }
+                started.argv.extend(run.args);
+                started.piped_from = from.map(str::to_owned);
+                if is_shell {
+                    self.shell(&started, sc);
+                } else if !known {
+                    self.stdin_payload(&started, sc);
+                }
+                self.out.invocations.push(started);
             }
-        } else {
-            let shell = run
-                .shell
-                .filter(|a| a.text.is_some())
-                .or_else(|| {
-                    run.preserved
-                        .then(|| {
-                            inv.assign("SHELL")
-                                .cloned()
-                                .or_else(|| sc.vars.get("SHELL").map(|v| Arg::lit(v)))
-                        })
-                        .flatten()
-                })
-                .unwrap_or_else(|| Arg::lit("sh"));
-            let mut argv = vec![shell];
-            argv.extend(run.args);
-            let mut started = Invocation::new(argv, inv.cwd.clone());
-            started.via = inv.via.clone();
-            started.via.push("su");
-            started.stdin = inv.stdin.clone();
-            started.piped_from = stdin_from.map(str::to_owned);
-            if started.name().is_some_and(|n| SHELLS.contains(&n)) {
-                self.shell(&started, sc);
-            }
-            self.out.invocations.push(started);
         }
         sc.pipe_context = outer;
     }
@@ -3267,8 +3299,7 @@ fn ssh_config_option(option: &str) -> Option<SshConfigOption> {
 /// What `su` runs (util-linux): the shell, with the words after the user as
 /// its own arguments, or with `-c` and the program that option names.
 struct Su {
-    /// The program of `-c`, `-C` (the same, in the caller's session),
-    /// `--command` or `--session-command`.
+    /// The program of `-c`, `--command` or `--session-command`.
     command: Option<Arg>,
     /// The operand of `-s` / `--shell`.
     shell: Option<Arg>,
@@ -3279,11 +3310,38 @@ struct Su {
     preserved: bool,
 }
 
-/// What `su` runs. Options go anywhere before `--`, past the user too.
-/// `None`: su exits before running anything (`--help`, `--version`, `-u`,
-/// which only runuser takes, or an option left without its operand). Any
-/// other option su would reject is ignored, so what follows it is still
-/// judged.
+/// su's long options, and whether each takes an operand.
+const SU_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("command", true),
+    ("session-command", true),
+    ("shell", true),
+    ("group", true),
+    ("supp-group", true),
+    ("whitelist-environment", true),
+    ("user", true),
+    ("fast", false),
+    ("login", false),
+    ("preserve-environment", false),
+    ("pty", false),
+    ("help", false),
+    ("version", false),
+];
+
+/// The long option `name` spells, as `getopt_long` matches it: exactly, or
+/// as the prefix of one option only.
+fn su_long_option(name: &str) -> Option<(&'static str, bool)> {
+    if let Some(exact) = SU_LONG_OPTIONS.iter().find(|o| o.0 == name) {
+        return Some(*exact);
+    }
+    let mut matching = SU_LONG_OPTIONS.iter().filter(|o| o.0.starts_with(name));
+    let first = *matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+/// What `su` runs, reading options as util-linux 2.39 does: anywhere before
+/// `--`, past the user too. `None`: su exits before running anything
+/// (`--help`, `--version`, `-u`, which only runuser takes, an unknown or
+/// ambiguous option, or an operand missing or not wanted).
 fn su_run(args: &[Arg]) -> Option<Su> {
     let mut su = Su {
         command: None,
@@ -3311,16 +3369,19 @@ fn su_run(args: &[Arg]) -> Option<Su> {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            let operand = |i: &mut usize| option_operand(attached, args, i);
+            let (name, takes_operand) = su_long_option(name)?;
+            let operand = if takes_operand {
+                Some(option_operand(attached, args, &mut i)?)
+            } else if attached.is_some() {
+                return None;
+            } else {
+                None
+            };
             match name {
-                "command" | "session-command" => su.command = Some(operand(&mut i)?),
-                "shell" => su.shell = Some(operand(&mut i)?),
+                "command" | "session-command" => su.command = operand,
+                "shell" => su.shell = operand,
                 "preserve-environment" => su.preserved = true,
                 "login" => login = true,
-                "fast" | "pty" => {}
-                "group" | "supp-group" | "whitelist-environment" => {
-                    operand(&mut i)?;
-                }
                 "help" | "version" | "user" => return None,
                 _ => {}
             }
@@ -3332,12 +3393,12 @@ fn su_run(args: &[Arg]) -> Option<Su> {
                 let c = rest.chars().next().unwrap();
                 rest = &rest[c.len_utf8()..];
                 match c {
-                    'c' | 'C' | 's' | 'g' | 'G' | 'w' => {
+                    'c' | 's' | 'g' | 'G' | 'w' => {
                         let operand =
                             option_operand(Some(rest).filter(|r| !r.is_empty()), args, &mut i)?;
                         rest = "";
                         match c {
-                            'c' | 'C' => su.command = Some(operand),
+                            'c' => su.command = Some(operand),
                             's' => su.shell = Some(operand),
                             _ => {}
                         }
@@ -3345,8 +3406,7 @@ fn su_run(args: &[Arg]) -> Option<Su> {
                     'l' => login = true,
                     'm' | 'p' => su.preserved = true,
                     'f' | 'P' => {}
-                    'h' | 'V' | 'u' => return None,
-                    _ => {}
+                    _ => return None,
                 }
             }
         }
@@ -3389,6 +3449,7 @@ mod tests {
             &parse::parse_program(src).unwrap(),
             Some(cwd),
             Some("/home/u"),
+            None,
             &exists,
             &enterable,
             &|p: &str| p.to_owned(),
@@ -3450,6 +3511,7 @@ mod tests {
             &parse::parse_program(src).unwrap(),
             Some("/s"),
             Some("/home/u"),
+            None,
             &exists,
             &enterable,
             &|p: &str| p.to_owned(),
@@ -5611,9 +5673,8 @@ mod tests {
             "su - root -c 'bash'",
             "su root --command 'bash'",
             "su --session-command 'bash'",
-            "su -C 'bash'",
             "su -s /bin/zsh -c 'bash'",
-            "su -m -c 'bash'",
+            "SHELL=/bin/sh su -m -c 'bash'",
             "su -w HOME,LANG -c 'bash'",
             "su -g root -G wheel -c 'bash'",
             "su -P -c 'bash'",
@@ -5745,9 +5806,9 @@ mod tests {
             "su root",
             "su - root",
             "su -l root",
-            "su -m",
-            "su -p",
-            "su --preserve-environment",
+            "SHELL=/bin/sh su -m",
+            "SHELL=/bin/sh su -p",
+            "SHELL=/bin/sh su --preserve-environment",
             "su -P",
             "su -g root",
             "su -w HOME,LANG",

