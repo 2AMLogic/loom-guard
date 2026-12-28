@@ -1274,6 +1274,44 @@ impl Walker<'_> {
         (out, flow)
     }
 
+    /// Walk `run` with a command's prefix assignments in effect, and put the
+    /// shadowed values back where `run` goes on and at each exit it leaves
+    /// by. `HOME` keeps the caller's value: the rules that protect the home
+    /// directory must not lose it to a prefix.
+    fn with_assigns<T>(
+        &mut self,
+        sc: &mut Scope,
+        assigns: &[(String, Arg)],
+        run: impl FnOnce(&mut Self, &mut Scope) -> (T, Flow),
+    ) -> (T, Flow) {
+        let shadowed = || assigns.iter().filter(|(name, _)| name != "HOME");
+        let saved: Vec<_> = shadowed()
+            .map(|(name, _)| (name, sc.vars.get(name).cloned()))
+            .collect();
+        let inherited_shell = sc.inherited_shell.clone();
+        for (name, value) in shadowed() {
+            sc.set(name, value.text.clone());
+        }
+        let (out, mut flow) = run(self, sc);
+        if saved.is_empty() {
+            return (out, flow);
+        }
+        let restore = |s: &mut Scope| {
+            for (name, held) in &saved {
+                match held {
+                    Some(v) => s.vars.insert((*name).clone(), v.clone()),
+                    None => s.vars.remove(*name),
+                };
+                if *name == "SHELL" {
+                    s.inherited_shell = inherited_shell.clone();
+                }
+            }
+        };
+        restore(sc);
+        flow.at_exits(restore);
+        (out, flow)
+    }
+
     fn for_loop(
         &mut self,
         var: &str,
@@ -1959,38 +1997,49 @@ impl Walker<'_> {
                 },
             );
         }
+        // A prefix assignment lasts as long as the command, so the code it
+        // runs sees it. After a declaring builtin it stays.
+        let declares = func.is_none()
+            && inv.in_shell()
+            && matches!(
+                name.as_deref(),
+                Some("export" | "declare" | "typeset" | "local" | "readonly")
+            );
+        let temporary_assigns = if declares { &[][..] } else { &inv.assigns };
         let (feed, flow) = self.with_fds(sc, fds, |w, sc| {
-            if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
-                // A redirect that cannot be opened stops the command, if the
-                // filesystem is as it looks now: the cwd is uncertain.
-                w.out.note("cd-target");
-                sc.cwd = None;
-                (None, Flow::on(None))
-            } else if let Some(bodies) = func {
-                (None, w.call(&bodies, sc, inv.piped_from.as_deref()))
-            } else {
-                // SSH forwards the effective input, including redirects on
-                // an enclosing local group or function call.
-                let stdin_from = if reads_pipe {
-                    inv.piped_from.as_deref()
+            w.with_assigns(sc, temporary_assigns, |w, sc| {
+                if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
+                    // A redirect that cannot be opened stops the command, if the
+                    // filesystem is as it looks now: the cwd is uncertain.
+                    w.out.note("cd-target");
+                    sc.cwd = None;
+                    (None, Flow::on(None))
+                } else if let Some(bodies) = func {
+                    (None, w.call(&bodies, sc, inv.piped_from.as_deref()))
                 } else {
-                    None
-                };
-                let (feed, mut flow) = w.semantics(&inv, sc, stdin_from, r.fails);
-                // A `cd` that cannot enter its target reports it through the
-                // walker, as does `eval` or `source` for a payload ending in one.
-                let failed_cd = w.failed_cd.take();
-                flow.failed_cd = flow.failed_cd.or(failed_cd);
-                if flow.falls && flow.status.is_none() {
-                    // Such a `cd` fails; a bare `true` or `false` is its status.
-                    flow.status = if flow.failed_cd.is_some() {
-                        Some(false)
+                    // SSH forwards the effective input, including redirects on
+                    // an enclosing local group or function call.
+                    let stdin_from = if reads_pipe {
+                        inv.piped_from.as_deref()
                     } else {
-                        literal
+                        None
                     };
+                    let (feed, mut flow) = w.semantics(&inv, sc, stdin_from, r.fails);
+                    // A `cd` that cannot enter its target reports it through the
+                    // walker, as does `eval` or `source` for a payload ending in one.
+                    let failed_cd = w.failed_cd.take();
+                    flow.failed_cd = flow.failed_cd.or(failed_cd);
+                    if flow.falls && flow.status.is_none() {
+                        // Such a `cd` fails; a bare `true` or `false` is its status.
+                        flow.status = if flow.failed_cd.is_some() {
+                            Some(false)
+                        } else {
+                            literal
+                        };
+                    }
+                    (feed, flow)
                 }
-                (feed, flow)
-            }
+            })
         });
         // Known content written to a file (`cat > x.sh <<EOF`).
         if let Some(Stdin::Text(t)) = &feed {
@@ -6289,6 +6338,38 @@ mod tests {
                 format!(r#"exec 3<&0; su -s "{shell}" -c "bash <&3" </dev/null; bash <&3"#);
             assert_eq!(remote_shell_producers(&program), [expected, Some("curl".into())]);
         }
+    }
+
+    #[test]
+    fn prefix_assignments_last_while_the_command_runs_code() {
+        let curl = || Some("curl".to_owned());
+        for call in [
+            r#"f() { bash <&"$readfd"; }; readfd=0 f </dev/null"#,
+            r#"f() { bash <&"$readfd"; return; }; readfd=0 f </dev/null"#,
+            r#"readfd=0 eval "bash <&\"\$readfd\"" </dev/null"#,
+            r#"readfd=0 bash -c "bash <&\"\$readfd\"" </dev/null"#,
+            r#"env readfd=0 bash -c "bash <&\"\$readfd\"" </dev/null"#,
+        ] {
+            // The prefixed value selects the empty stdin; afterwards the
+            // caller's value selects the saved pipe again.
+            let program = format!(r#"exec 3<&0; readfd=3; {call}; bash <&"$readfd""#);
+            let producers = remote_shell_producers(&program);
+            let reads = producers.iter().filter(|p| p.is_some()).count();
+            assert_eq!(reads, 1, "{program}: {producers:?}");
+            assert!(producers.contains(&curl()), "{program}");
+        }
+        // The other way round, the prefix is what reaches the saved pipe.
+        let program = r#"exec 3<&0; readfd=0; f() { bash <&"$readfd"; }; readfd=3 f </dev/null"#;
+        assert_eq!(remote_shell_producers(program), [curl()]);
+        // An assignment in front of a declaring builtin stays.
+        let program = r#"exec 3<&0; readfd=3; readfd=0 export readfd; bash <&"$readfd" </dev/null"#;
+        assert_eq!(remote_shell_producers(program), [None]);
+        let w = run(r#"d=/a; f() { touch "$d"; }; d=/b f; touch "$d""#, "/s");
+        let touched: Vec<_> = names(&w)
+            .into_iter()
+            .filter(|n| n.starts_with("touch"))
+            .collect();
+        assert_eq!(touched, ["touch /b", "touch /a"]);
     }
 
     fn remote_shell_producers(program: &str) -> Vec<Option<String>> {
