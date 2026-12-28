@@ -172,7 +172,7 @@ its GitHub Release notes, so a tag cannot be released without one.
   as util-linux 2.39 reads them: abbreviated long options count, and an
   unknown or ambiguous one (`-C` among them), `--help` and `--version` end su
   before it runs anything. The rule stays in log mode. The compatibility
-  corpus covers these cases in 54 rows.
+  corpus covers these cases in 55 rows.
 
 - `force-op:protected` judges a force push by the branches its refspecs name,
   not by the branch checked out
