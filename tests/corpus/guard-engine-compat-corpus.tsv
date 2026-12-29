@@ -5241,3 +5241,14 @@ deny	primary-checkout	if x; then cd $OPTS {{WT}}; else cd $OPTS {{REPO}}; fi; gi
 allow	core	IFS=:; V=a:b; : < $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a changed IFS leaves a redirect operand unresolved
 allow	core	f() { local IFS=:; }; f; V=a:b; echo $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a local IFS ends with its function
 deny	write-confinement	cd $OPTS {{OUT}}; for label in a b c d; do :; :; :; :; done; touch {{REPO}}/fixture.out		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a definite output still enforces after the directory guess budget runs out	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	primary-checkout	V=; : "${V:=kept}"; cd ${V:-} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	the assigning default leaves a second cd operand
+deny	primary-checkout	V=; : "${V:-kept}"; cd ${V:-} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	the nonassigning default leaves V empty
+deny	primary-checkout	V=; B=; cd ${V:-$B} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	an empty fallback expansion leaves no field
+allow	primary-checkout	V=; B=; cd ${V:-"$B"} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a quoted fallback retains the empty field
+deny	primary-checkout	cd ${OPTS:--P} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	an inherited value can vanish even with a nonempty fallback
+deny	primary-checkout	cd $a {{REPO}}; cd $b {{OUT}}; git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	the second cd can fail in the primary checkout
+deny	write-confinement	cd $opts {{REPO}}; { :; } > "$PWD/note"		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a group expands PWD again in the guessed directory	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	core	V=a:b; f() { echo $V; }; IFS=: f; echo $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a prefix assignment changes splitting for the function call
+allow	core	V=a:b; f() { local IFS=:; local IFS; echo $V; }; f		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	redeclaring a local delimiter preserves it
+allow	core	IFS=2; echo $((123))		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	an unquoted arithmetic result can split on a digit
+allow	core	IFS=2; echo "$((123))"		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	quoting the arithmetic result preserves a single field

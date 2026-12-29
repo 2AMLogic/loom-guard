@@ -4402,6 +4402,9 @@ fn an_expansion_that_leaves_no_word_is_dropped_from_a_cd() {
         // Unknown: judged both ways.
         "cd $OPTS",
         "cd ${OPTS:-}",
+        "cd ${OPTS:--P}",
+        "V=; B=; cd ${V:-$B}",
+        r#"V=; : "${V:-kept}"; cd ${V:-}"#,
         "cd $A$B",
         "cd $(flags)",
         "pushd $OPTS",
@@ -4416,7 +4419,8 @@ fn an_expansion_that_leaves_no_word_is_dropped_from_a_cd() {
         r#"cd "$OPTS""#,
         r#"cd "${OPTS:-}""#,
         r#"cd $OPTS"""#,
-        "cd ${OPTS:--P}",
+        r#"V=; : "${V:=kept}"; cd ${V:-}"#,
+        r#"V=; B=; cd ${V:-"$B"}"#,
         "cd x",
     ] {
         let cmd = format!("{head} {REPO} && git commit -m x");
@@ -4443,6 +4447,31 @@ fn a_guessed_cwd_never_enforces_and_weakens_nothing() {
         };
         evaluate_with(&req, &cfg, &Probe)
     };
+    for head in [
+        "cd ${OPTS:--P}",
+        r#"V=; : "${V:=$(flags)}"; cd ${V:-}"#,
+        "V=; cd ${V:-$B}",
+    ] {
+        let v = run(format!("{head} {REPO} && git commit -m x"));
+        assert_eq!(v.decision, Decision::Allow, "{head}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Deny), "{head}: {v:?}");
+    }
+    for (cmd, rule) in [
+        (
+            format!("cd $a {REPO}; cd $b /tmp; git commit -m x"),
+            "primary-checkout-mutation:commit",
+        ),
+        (format!(r#"cd $a {REPO}; {{ :; }} > "$PWD/note""#), "worktree-write-confinement"),
+    ] {
+        let v = run(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert!(
+            v.matches
+                .iter()
+                .any(|m| m.rule == rule && m.mode == loom_guard::Mode::Log),
+            "{v:?}"
+        );
+    }
     let guessed = run(format!("cd $OPTS {REPO} && git commit -m x"));
     assert_eq!(guessed.decision, Decision::Allow, "{guessed:?}");
     assert_eq!(guessed.would, Some(Decision::Deny), "{guessed:?}");

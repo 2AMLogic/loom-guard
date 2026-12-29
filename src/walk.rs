@@ -479,6 +479,14 @@ impl Exits {
         sc.merge(scopes, fds);
         sc.guesses.clear();
         sc.forget_ifs();
+        // Seed the join from an actual exit. The scope before the join
+        // cannot supply the value to restore on return from a function.
+        let mut exits = exits;
+        if let Some(first) = exits.next() {
+            sc.add_guesses(&first.guesses, first.guesses_dropped);
+            sc.ifs = first.ifs.clone();
+            sc.shadowed_ifs = first.shadowed_ifs.clone();
+        }
         for end in exits {
             sc.add_guesses(&end.guesses, end.guesses_dropped);
             sc.merge_ifs(end);
@@ -842,12 +850,10 @@ impl Scope {
 
     /// `local IFS`, `local IFS=…`: this function's own delimiters.
     fn shadow_ifs(&mut self) {
-        if self.readonly.contains("IFS") {
+        if self.readonly.contains("IFS") || self.shadowed_ifs.is_some() {
             return;
         }
-        if self.shadowed_ifs.is_none() {
-            self.shadowed_ifs = Some((self.ifs.clone(), self.vars.get("IFS").cloned()));
-        }
+        self.shadowed_ifs = Some((self.ifs.clone(), self.vars.get("IFS").cloned()));
         // Unset until assigned: default splitting.
         self.vars.remove("IFS");
         self.ifs = Ifs::Default;
@@ -1546,6 +1552,10 @@ impl Walker<'_> {
         // The continuing branches carry the cwd guesses and delimiters out.
         sc.clear_guesses();
         sc.forget_ifs();
+        if let Some(first) = scopes.first() {
+            sc.ifs = first.ifs.clone();
+            sc.shadowed_ifs = first.shadowed_ifs.clone();
+        }
         sc.merge(scopes, join_descriptors(fds));
         Exits::either_all(by_status.into_iter()).into_flow()
     }
@@ -1771,126 +1781,161 @@ impl Walker<'_> {
                         self.word_subs(word, sc, preceding);
                     }
                 }
-                // Callers of walk can also supply a VarOr with a raw default.
-                Part::VarOr {
-                    default: Some(d), ..
-                } if d.contains("$(") || d.contains('`') => {
-                    if let Some(parts) = parse::parse_word(d) {
-                        self.parts_subs(&parts, sc, preceding);
-                    }
-                }
+                Part::VarOr { default, .. } => self.word_subs(default, sc, preceding),
                 _ => {}
             }
         }
     }
 
-    /// Expand a shell word. A single known unquoted variable can be split
-    /// into fields. A word whose fields all vanish supplies no argument.
-    fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
-        let presence = field_presence(w, sc);
-        if presence == FieldPresence::Absent {
+    /// Expand the pieces in order. The value before splitting is also what
+    /// an assigning default stores, even if the word yields no arguments.
+    fn word_value(&mut self, w: &Word, sc: &mut Scope, fallback: bool) -> WordValue {
+        let Some(parts) = &w.parts else {
+            return WordValue::unknown();
+        };
+        let mut result = WordValue::empty();
+        for (i, part) in parts.iter().enumerate() {
+            let piece = match part {
+                Part::Lit { text, quoted } => {
+                    // Unquoted text inside a default is itself expansion output.
+                    let mut literal = if fallback {
+                        WordValue::variable(Some(text.clone()), *quoted, sc)
+                    } else {
+                        WordValue::literal(Some(text.clone()))
+                    };
+                    if !quoted && is_brace_expansion(text) {
+                        self.out.note("brace-expansion");
+                        literal.text = None;
+                    }
+                    literal.glob = !quoted && text.contains(['*', '?', '[']);
+                    literal
+                }
+                Part::Tilde(None) if i == 0 => WordValue::literal(sc.vars.get("HOME").cloned()),
+                Part::Var(name, quoted) => {
+                    let value = if name == "PWD" {
+                        sc.cwd.clone()
+                    } else {
+                        sc.vars.get(name).cloned()
+                    };
+                    WordValue::variable(value, *quoted, sc)
+                }
+                Part::VarOr {
+                    name,
+                    default,
+                    assign,
+                    or_null,
+                    quoted,
+                } => {
+                    match default_of(sc, name, *or_null) {
+                        Used::Value(v) => WordValue::variable(Some(v.to_owned()), *quoted, sc),
+                        Used::Default => {
+                            let mut value = self.word_value(default, sc, true);
+                            if *assign {
+                                sc.set(name, value.text.clone());
+                            }
+                            if *quoted {
+                                value.presence = FieldPresence::Present;
+                                value.splits = false;
+                            }
+                            value
+                        }
+                        Used::Unknown => {
+                            // The inherited value could itself be all IFS whitespace,
+                            // even when the fallback is a nonempty literal.
+                            if *assign {
+                                sc.set(name, None);
+                            }
+                            WordValue::variable(None, *quoted, sc)
+                        }
+                    }
+                }
+                Part::Expansion {
+                    value: ExpansionValue::Number { signed },
+                    quoted,
+                    ..
+                } => {
+                    let mut value = WordValue::unknown();
+                    value.splits = !quoted
+                        && match &sc.ifs {
+                            Ifs::Default => false,
+                            Ifs::Changed(ifs) => ifs
+                                .iter()
+                                .any(|c| c.is_ascii_digit() || (*signed && *c == '-')),
+                            Ifs::Unknown => true,
+                        };
+                    value
+                }
+                Part::CmdSub(_, false) | Part::Expansion { quoted: false, .. } => {
+                    let mut value = WordValue::variable(None, false, sc);
+                    // A substitution splits only if its output contains a delimiter.
+                    if matches!(&sc.ifs, Ifs::Changed(ifs) if ifs.is_empty()) {
+                        value.splits = false;
+                    }
+                    value
+                }
+                _ => WordValue::unknown(),
+            };
+            result.append(piece);
+        }
+        result
+    }
+
+    /// A word whose fields all vanish supplies no argument. Only a single
+    /// known unquoted variable can be split into multiple known fields.
+    fn expand(&mut self, w: &Word, sc: &mut Scope) -> Vec<Arg> {
+        if let Some(words) = brace_alternatives(w) {
+            return words.iter().flat_map(|w| self.expand(w, sc)).collect();
+        }
+        let value = self.word_value(w, sc, false);
+        if value.presence == FieldPresence::Absent {
             return vec![];
         }
-        if unresolved_splitting(w, sc) {
-            self.out.note("word-splitting");
-            let mut arg = Arg::unknown(&w.raw);
-            arg.may_vanish = presence == FieldPresence::Maybe;
-            return vec![arg];
-        }
-        if let Some([part]) = w.parts.as_deref() {
-            if let Some(v) = part
-                .unquoted_variable()
-                .and_then(|n| sc.vars.get(n))
-                .filter(|v| {
-                    !v.is_empty() && (matches!(part, Part::Var(..)) || v.contains(IFS_WHITESPACE))
-                })
-            {
-                return v
+        if value.splits
+            && sc.ifs == Ifs::Default
+            && matches!(
+                w.parts.as_deref(),
+                Some([Part::Var(_, false) | Part::VarOr { quoted: false, .. }])
+            )
+        {
+            if let Some(text) = &value.text {
+                return text
                     .split(IFS_WHITESPACE)
                     .filter(|field| !field.is_empty())
                     .map(Arg::lit)
                     .collect();
             }
         }
-        if let Some(words) = brace_alternatives(w) {
-            return words.iter().flat_map(|w| self.expand(w, sc)).collect();
-        }
-        let mut arg = self.resolve(w, sc);
-        arg.may_vanish = arg.text.is_none() && presence == FieldPresence::Maybe;
-        vec![arg]
+        vec![self.argument(w, value)]
     }
 
-    fn resolve(&mut self, w: &Word, sc: &Scope) -> Arg {
-        let Some(parts) = &w.parts else {
-            return Arg::unknown(&w.raw);
-        };
-        let mut text = String::new();
-        let mut glob = false;
-        for (i, p) in parts.iter().enumerate() {
-            let piece: Option<&str> = match p {
-                Part::Lit { text: t, quoted } => {
-                    if !quoted && t.contains(['*', '?', '[']) {
-                        glob = true;
-                    }
-                    if !quoted && is_brace_expansion(t) {
-                        self.out.note("brace-expansion");
-                        return Arg::unknown(&w.raw);
-                    }
-                    Some(t)
-                }
-                Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
-                Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
-                Part::Var(n, quoted) => {
-                    let v = sc.vars.get(n).map(String::as_str);
-                    if !quoted && v.is_some_and(|v| v.contains(IFS_WHITESPACE)) {
-                        self.out.note("word-splitting");
-                        None
-                    } else {
-                        v
-                    }
-                }
-                Part::VarOr {
-                    name,
-                    default,
-                    or_null,
-                    ..
-                } => match default_of(sc, name, *or_null) {
-                    Used::Value(v) => Some(v),
-                    Used::Default => {
-                        Some(default.as_deref().unwrap_or("")).filter(|d| is_plain_text(d))
-                    }
-                    Used::Unknown => None,
-                },
-                Part::Expansion {
-                    value: ExpansionValue::Variable { name, or_null },
-                    ..
-                } => match default_of(sc, name, *or_null) {
-                    Used::Value(v) => Some(v),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match piece {
-                Some(t) => text.push_str(t),
-                None => return Arg::unknown(&w.raw),
-            }
+    fn argument(&mut self, w: &Word, mut value: WordValue) -> Arg {
+        if value.splits {
+            self.out.note("word-splitting");
+            value.text = None;
         }
         Arg {
-            text: Some(text),
+            may_vanish: value.text.is_none() && value.presence == FieldPresence::Maybe,
+            text: value.text,
             raw: w.raw.clone(),
-            glob,
+            glob: value.glob,
+        }
+    }
+
+    /// Assignments and here-strings use the value before field splitting.
+    fn resolve(&mut self, w: &Word, sc: &mut Scope) -> Arg {
+        let value = self.word_value(w, sc, false);
+        Arg {
+            text: value.text,
+            raw: w.raw.clone(),
+            glob: value.glob,
             may_vanish: false,
         }
     }
 
-    /// A redirect operand. Under a changed `IFS` one that may split is an
-    /// ambiguous redirect, not one path.
-    fn redirect_target(&mut self, w: &Word, sc: &Scope) -> Arg {
-        if sc.ifs != Ifs::Default && unresolved_splitting(w, sc) {
-            self.out.note("word-splitting");
-            return Arg::unknown(&w.raw);
-        }
-        self.resolve(w, sc)
+    /// A redirect operand that may split is an ambiguous redirect, not one path.
+    fn redirect_target(&mut self, w: &Word, sc: &mut Scope) -> Arg {
+        let value = self.word_value(w, sc, false);
+        self.argument(w, value)
     }
 
     fn abs(&self, a: &Arg, sc: &Scope) -> Option<String> {
@@ -1926,24 +1971,22 @@ impl Walker<'_> {
             let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc, Some(&r.bound()));
-                    let target = self.redirect_target(target, sc);
+                    if !matches!(op, RedirectOp::Read) {
+                        self.group_redirects(target, sc, group_writes.as_deref_mut(), false);
+                    }
+                    let resolved = self.redirect_target(target, sc);
                     let to = fd.unwrap_or(match op {
                         RedirectOp::Read | RedirectOp::ReadWrite => 0,
                         _ => 1,
                     });
                     if matches!(op, RedirectOp::Read) {
                         if var.is_none() && to == 0 {
-                            if let Some(path) = self.abs(&target, sc) {
+                            if let Some(path) = self.abs(&resolved, sc) {
                                 r.fails |= !(self.exists)(&path) && !sc.files.contains_key(&path);
                             }
                         }
                     } else {
-                        self.record_redirect_write(
-                            &mut r,
-                            &target,
-                            sc,
-                            group_writes.as_deref_mut(),
-                        );
+                        self.record_redirect_write(&mut r, &resolved, sc);
                         if matches!(op, RedirectOp::WriteBoth | RedirectOp::AppendBoth) {
                             r.fds.insert(2, InputBinding::redirected(Stdin::Unknown));
                         }
@@ -1977,18 +2020,16 @@ impl Walker<'_> {
                     if let Some(input) = named_input {
                         (to, input)
                     } else {
-                        let target = self.redirect_target(target, sc);
-                        dup = target
+                        if *output && !move_source {
+                            self.group_redirects(target, sc, group_writes.as_deref_mut(), true);
+                        }
+                        let resolved = self.redirect_target(target, sc);
+                        dup = resolved
                             .as_str()
                             .and_then(|text| parse::dup_from(text, *move_source))
                             .map(|from| (from, *move_source));
                         if dup.is_none() && *output && !move_source {
-                            self.record_redirect_write(
-                                &mut r,
-                                &target,
-                                sc,
-                                group_writes.as_deref_mut(),
-                            );
+                            self.record_redirect_write(&mut r, &resolved, sc);
                             if matches!(fd, None | Some(1)) && var.is_none() {
                                 // `>&file` and `1>&file` both redirect stdout and stderr.
                                 r.fds.insert(2, InputBinding::redirected(Stdin::Unknown));
@@ -2114,13 +2155,7 @@ impl Walker<'_> {
         r
     }
 
-    fn record_redirect_write(
-        &mut self,
-        r: &mut Redirs,
-        target: &Arg,
-        sc: &Scope,
-        group_writes: Option<&mut Vec<Invocation>>,
-    ) {
+    fn record_redirect_write(&mut self, r: &mut Redirs, target: &Arg, sc: &Scope) {
         let path = self.abs(target, sc);
         match &path {
             None => self.out.note("redirect-target"),
@@ -2132,21 +2167,48 @@ impl Walker<'_> {
             }
         }
         r.writes.push(path);
+    }
 
-        // A simple command already resolves this redirect during its
-        // alternate reading. A group's redirect is opened outside its body.
-        if let (Some(writes), Some(t)) =
-            (group_writes, target.as_str().filter(|t| !t.starts_with('/')))
+    /// Simple commands already resolve their redirects on every reading.
+    /// A group opens its output before running the body. Expand the original
+    /// word in each directory before any assignment in it changes the scope.
+    fn group_redirects(
+        &mut self,
+        target: &Word,
+        sc: &Scope,
+        writes: Option<&mut Vec<Invocation>>,
+        dup: bool,
+    ) {
+        let Some(writes) = writes else { return };
+        if matches!(target.parts.as_deref(), Some([Part::Lit { text, .. }]) if text.starts_with('/'))
         {
-            for cwd in &sc.guesses {
-                if !self.take_guess_reading() {
-                    break;
-                }
-                let mut inv = Invocation::new(vec![Arg::lit(":")], Some(cwd.clone()));
-                inv.writes.push(Some(repo::join(cwd, t)));
-                inv.log_only = true;
-                writes.push(inv);
+            return;
+        }
+        if sc.guesses_dropped {
+            self.out.note("cwd-guess-limit");
+        }
+        for cwd in &sc.guesses {
+            if !self.take_guess_reading() {
+                break;
             }
+            let mut other = sc.at_alternate_cwd(cwd);
+            let real = std::mem::take(&mut self.out);
+            let alternate = self.redirect_target(target, &mut other);
+            let diagnostics = std::mem::replace(&mut self.out, real);
+            for class in diagnostics.unresolved {
+                self.out.note_guessed(class);
+            }
+            if dup
+                && alternate
+                    .as_str()
+                    .is_some_and(|t| parse::dup_from(t, false).is_some())
+            {
+                continue;
+            }
+            let mut inv = Invocation::new(vec![Arg::lit(":")], Some(cwd.clone()));
+            inv.writes.push(self.abs(&alternate, &other));
+            inv.log_only = true;
+            writes.push(inv);
         }
     }
 
@@ -2172,7 +2234,9 @@ impl Walker<'_> {
         if sc.guesses_dropped {
             self.out.note("cwd-guess-limit");
         }
-        for target in &sc.guesses {
+        // Only the incoming directories run this command. A second uncertain
+        // cd can also yield a new relative target from one of them.
+        for i in 0..sc.guesses.len() {
             if self.guess_budget_exhausted() {
                 break;
             }
@@ -2187,7 +2251,9 @@ impl Walker<'_> {
                 last_missing: self.last_missing.clone(),
                 ..*self
             };
-            guess.simple_at(s, &mut sc.at_alternate_cwd(target), written_from);
+            let mut other = sc.at_alternate_cwd(&sc.guesses[i]);
+            guess.simple_at(s, &mut other, written_from);
+            sc.add_guesses(&other.guesses, other.guesses_dropped);
             for mut inv in guess.out.invocations {
                 inv.log_only = true;
                 self.out.invocations.push(inv);
@@ -2348,7 +2414,7 @@ impl Walker<'_> {
                 sc.forget_cwd();
                 (None, Flow::on(None))
             } else if let Some(bodies) = func {
-                (None, w.call(&bodies, sc, written_from))
+                (None, w.call(&bodies, &inv.assigns, sc, written_from))
             } else {
                 // SSH forwards the effective input, including redirects on
                 // an enclosing local group or function call.
@@ -2417,7 +2483,13 @@ impl Walker<'_> {
     /// what a pipeline hands the call: `from` names the stage before it.
     /// The call goes on in what the body left, by the status it left with:
     /// a `return` is one way for it to end.
-    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope, from: Option<&str>) -> Flow {
+    fn call(
+        &mut self,
+        bodies: &[Rc<Node>],
+        assigns: &[(String, Arg)],
+        sc: &mut Scope,
+        from: Option<&str>,
+    ) -> Flow {
         if self.depth >= MAX_DEPTH {
             self.out.note("function-recursion");
             return Flow::on(None);
@@ -2425,6 +2497,14 @@ impl Walker<'_> {
         self.depth += 1;
         self.frames += 1;
         let outer = sc.shadowed_ifs.take();
+        // A prefix assignment is already local to this invocation. A later
+        // `local IFS` in the same frame keeps its value.
+        for (name, value) in assigns {
+            if name == "IFS" {
+                sc.shadow_ifs();
+                sc.set(name, value.text.clone());
+            }
+        }
         let mut outcomes = None;
         let exits = if let [body] = bodies {
             Exits::invocation(self.node(body, sc, from), sc)
@@ -2760,7 +2840,7 @@ impl Walker<'_> {
                 if ops.len() == 1 {
                     // If the word stays, the only operand is an unknown path.
                     self.out.note("cd-target");
-                    sc.forget_cwd();
+                    sc.cwd = None;
                 }
                 if let Some(t) = target {
                     let guess = if (self.enterable)(&t) {
@@ -2768,8 +2848,8 @@ impl Walker<'_> {
                     } else {
                         t
                     };
-                    sc.clear_guesses();
-                    sc.guesses.push(guess);
+                    // Failure leaves every incoming directory reachable.
+                    sc.add_guesses(&[guess], false);
                 }
                 return;
             }
@@ -3717,7 +3797,7 @@ fn launcher_name(n: &str) -> &'static str {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FieldPresence {
     Absent,
     Maybe,
@@ -3726,109 +3806,81 @@ enum FieldPresence {
 
 const IFS_WHITESPACE: [char; 3] = [' ', '\t', '\n'];
 
-/// A word disappears only if every part can leave zero fields. A literal,
-/// even an empty quoted one, retains the argument around other expansions.
-fn field_presence(w: &Word, sc: &Scope) -> FieldPresence {
-    let Some(parts) = w.parts.as_deref().filter(|p| !p.is_empty()) else {
-        return FieldPresence::Present;
-    };
-    let mut result = FieldPresence::Absent;
-    for part in parts {
-        let value = match part {
-            Part::Var(name, false) if name != "PWD" => sc.vars.get(name),
-            Part::VarOr {
-                name,
-                default,
-                or_null,
-                quoted: false,
-            } if name != "PWD" => {
-                let empty = default.as_deref().unwrap_or("").is_empty();
-                match default_of(sc, name, *or_null) {
-                    Used::Value(_) => sc.vars.get(name),
-                    Used::Default if empty => sc.vars.get(name),
-                    // Unset takes the default; empty, with `-`, does not.
-                    Used::Unknown if empty || !*or_null => None,
-                    _ => return FieldPresence::Present,
-                }
-            }
-            Part::Expansion {
-                value: ExpansionValue::Variable { name, or_null },
-                quoted: false,
-                ..
-            } => match default_of(sc, name, *or_null) {
-                Used::Value(_) => sc.vars.get(name),
-                _ => None,
-            },
-            Part::CmdSub(_, false)
-            | Part::Expansion {
-                value: ExpansionValue::Unknown,
-                quoted: false,
-                ..
-            } => None,
-            _ => return FieldPresence::Present,
-        };
-        match value {
-            Some(v) if v.is_empty() => {}
-            Some(v) if !v.chars().all(|c| IFS_WHITESPACE.contains(&c)) => {
-                return FieldPresence::Present
-            }
-            Some(_) if sc.ifs == Ifs::Default => {}
-            Some(v)
+/// The text before field splitting and what can survive it. A literal,
+/// including an empty quoted one, retains the argument around other pieces.
+struct WordValue {
+    text: Option<String>,
+    presence: FieldPresence,
+    splits: bool,
+    glob: bool,
+}
+
+impl WordValue {
+    fn empty() -> Self {
+        Self {
+            text: Some(String::new()),
+            presence: FieldPresence::Absent,
+            splits: false,
+            glob: false,
+        }
+    }
+
+    fn literal(text: Option<String>) -> Self {
+        Self {
+            text,
+            presence: FieldPresence::Present,
+            ..Self::empty()
+        }
+    }
+
+    fn unknown() -> Self {
+        Self::literal(None)
+    }
+
+    fn variable(text: Option<String>, quoted: bool, sc: &Scope) -> Self {
+        if quoted {
+            return Self::literal(text);
+        }
+        let presence = match text.as_deref() {
+            Some("") => FieldPresence::Absent,
+            Some(t) if !t.chars().all(|c| IFS_WHITESPACE.contains(&c)) => FieldPresence::Present,
+            Some(_) if sc.ifs == Ifs::Default => FieldPresence::Absent,
+            Some(t)
                 if sc
                     .vars
                     .get("IFS")
-                    .is_some_and(|ifs| v.chars().any(|c| !ifs.contains(c))) =>
+                    .is_some_and(|ifs| t.chars().any(|c| !ifs.contains(c))) =>
             {
-                return FieldPresence::Present
+                FieldPresence::Present
             }
-            _ => result = FieldPresence::Maybe,
+            _ => FieldPresence::Maybe,
+        };
+        let splits = match (&sc.ifs, text.as_deref()) {
+            (Ifs::Default, t) => t.is_some_and(|t| t.contains(IFS_WHITESPACE)),
+            (_, Some("")) => false,
+            (Ifs::Changed(ifs), Some(t)) => t
+                .chars()
+                .any(|c| IFS_WHITESPACE.contains(&c) || ifs.contains(&c)),
+            _ => true,
+        };
+        Self {
+            text,
+            presence,
+            splits,
+            glob: false,
         }
     }
-    result
-}
 
-/// Mixed words that would split, or expansions whose fields may differ
-/// under a changed IFS, cannot be resolved as a single argument.
-fn unresolved_splitting(w: &Word, sc: &Scope) -> bool {
-    let parts = w.parts.as_deref().unwrap_or_default();
-    if sc.ifs == Ifs::Default && parts.len() <= 1 {
-        return false;
-    }
-    let value = |n: &str| match n {
-        "PWD" => sc.cwd.as_ref(),
-        _ => sc.vars.get(n),
-    };
-    let affected = |n: &str| match (&sc.ifs, value(n)) {
-        (Ifs::Default, v) => v.is_some_and(|v| v.contains(IFS_WHITESPACE)),
-        (_, Some(v)) if v.is_empty() => false,
-        (Ifs::Changed(ifs), Some(v)) => v
-            .chars()
-            .any(|c| IFS_WHITESPACE.contains(&c) || ifs.contains(&c)),
-        _ => true,
-    };
-    // A substitution's output splits on any delimiter it happens to hold.
-    let splits = match &sc.ifs {
-        Ifs::Default => false,
-        Ifs::Changed(ifs) => !ifs.is_empty(),
-        Ifs::Unknown => true,
-    };
-    parts.iter().any(|p| match p {
-        Part::CmdSub(_, false)
-        | Part::Expansion {
-            value: ExpansionValue::Unknown,
-            quoted: false,
-            ..
-        } => splits,
-        Part::VarOr {
-            name,
-            default: Some(d),
-            or_null,
-            quoted: false,
-        } if matches!(default_of(sc, name, *or_null), Used::Default) => {
-            matches!(&sc.ifs, Ifs::Changed(ifs) if d.chars().any(|c| ifs.contains(&c)))
+    fn append(&mut self, piece: Self) {
+        match (&mut self.text, piece.text) {
+            (Some(text), Some(t)) if text.is_empty() => *text = t,
+            (Some(text), Some(t)) => text.push_str(&t),
+            _ => self.text = None,
         }
-        _ => p.unquoted_variable().is_some_and(affected),
-    })
+        self.presence = self.presence.max(piece.presence);
+        self.splits |= piece.splits;
+        self.glob |= piece.glob;
+    }
 }
 
 /// What `${name-default}` / `${name:-default}` takes.
@@ -3840,16 +3892,16 @@ enum Used<'a> {
 }
 
 fn default_of<'a>(sc: &'a Scope, name: &str, or_null: bool) -> Used<'a> {
-    match sc.vars.get(name) {
+    let value = if name == "PWD" {
+        sc.cwd.as_ref()
+    } else {
+        sc.vars.get(name)
+    };
+    match value {
         Some(v) if v.is_empty() && or_null => Used::Default,
         Some(v) => Used::Value(v),
         None => Used::Unknown,
     }
-}
-
-/// Text that expands to itself as one word.
-fn is_plain_text(t: &str) -> bool {
-    !t.contains(|c: char| c.is_whitespace() || "$`'\"\\*?[{~".contains(c))
 }
 
 fn is_assignment(t: &str) -> bool {
@@ -4350,6 +4402,71 @@ mod tests {
     }
 
     #[test]
+    fn assigning_defaults_update_later_expansions_in_word_order() {
+        for (src, expected) in [
+            (r#"V=; : "${V:=kept}"; cd ${V:-} /tmp; pwd"#, "/"),
+            (r#"V=; : "${V:-kept}"; cd ${V:-} /tmp; pwd"#, "/tmp"),
+            (r#"V=; : "${V=kept}"; cd ${V:-} /tmp; pwd"#, "/tmp"),
+            (r#"V=; B=kept; : "${V:=$B}"; cd ${V:-} /tmp; pwd"#, "/"),
+            (r#"V=; B=; cd ${V:-$B} /tmp; pwd"#, "/tmp"),
+            (r#"V=; B=' '; cd ${V:-$B} /tmp; pwd"#, "/tmp"),
+            (r#"V=; cd ${V:- } /tmp; pwd"#, "/tmp"),
+            (r#"V=; B=; cd ${V:-${B:-}} /tmp; pwd"#, "/tmp"),
+            (r#"V=; B=; cd ${V:-"$B"} /tmp; pwd"#, "/"),
+        ] {
+            let w = run(src, "/");
+            assert_eq!(cwd_of(&w, "pwd").as_deref(), Some(expected), "{src}");
+        }
+        let w = run(r#"V=; echo "$V" "${V:=kept}" "$V"; echo "$V""#, "/");
+        assert_eq!(names(&w), ["echo  kept kept", "echo kept"]);
+        let w = run(r#"V=; : "${V:=$(flags)}"; echo "$V""#, "/");
+        assert_eq!(names(&w), ["flags", ": ?", "echo ?"]);
+    }
+
+    #[test]
+    fn a_second_uncertain_cd_preserves_the_failure_directories() {
+        for src in [
+            "cd $a /tmp; cd $b /usr; pwd",
+            "cd $a /tmp; pushd $b /usr; pwd",
+            "cd $a /tmp; cd $b /tmp; cd $c /usr; pwd",
+        ] {
+            let w = run(src, "/");
+            let pwd: Vec<_> = w
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("pwd"))
+                .map(|i| (i.cwd.as_deref(), i.log_only))
+                .collect();
+            assert_eq!(
+                pwd,
+                [
+                    (Some("/tmp"), true),
+                    (Some("/usr"), true),
+                    (Some("/"), false)
+                ],
+                "{src}"
+            );
+            assert!(!w.unresolved.contains(&"cwd-guess-limit"));
+        }
+    }
+
+    #[test]
+    fn a_second_uncertain_cd_resolves_relative_targets_from_each_directory() {
+        let w = run("cd $a /tmp; cd $b sub; pwd", "/");
+        let dirs: Vec<_> = w
+            .invocations
+            .iter()
+            .filter(|i| i.name() == Some("pwd") && i.log_only)
+            .filter_map(|i| i.cwd.as_deref())
+            .collect();
+        assert_eq!(dirs.len(), 3);
+        for path in ["/tmp", "/sub", "/tmp/sub"] {
+            assert!(dirs.contains(&path), "{dirs:?}");
+        }
+        assert_eq!(w.invocations.last().unwrap().cwd.as_deref(), Some("/"));
+    }
+
+    #[test]
     fn a_branch_join_keeps_each_guessed_directory() {
         let guessed = |src: &str| {
             let w = run(src, "/start");
@@ -4378,17 +4495,24 @@ mod tests {
 
     #[test]
     fn a_groups_relative_output_lands_in_each_directory() {
-        let w = run("cd $o /other; { :; } > out", "/start");
-        let writes = |log_only| {
-            w.invocations
-                .iter()
-                .filter(|i| i.log_only == log_only)
-                .flat_map(|i| i.writes.clone())
-                .flatten()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(writes(false), ["/start/out"]);
-        assert_eq!(writes(true), ["/other/out"]);
+        for redirect in [
+            "out",
+            r#""$PWD/out""#,
+            r#""${PWD}/out""#,
+            r#""${V:=$PWD}/out""#,
+        ] {
+            let w = run(&format!("V=; cd $o /other; {{ :; }} > {redirect}"), "/start");
+            let writes = |log_only| {
+                w.invocations
+                    .iter()
+                    .filter(|i| i.log_only == log_only)
+                    .flat_map(|i| i.writes.clone())
+                    .flatten()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(writes(false), ["/start/out"]);
+            assert_eq!(writes(true), ["/other/out"]);
+        }
     }
 
     #[test]
@@ -4446,6 +4570,8 @@ mod tests {
     fn a_changed_ifs_splits_redirect_operands_and_substitutions() {
         for (cmd, split) in [
             (": < $V", true),
+            (": ${B:-a:b}", true),
+            (r#": "${B:-a:b}""#, false),
             (": > $V", true),
             (": >& $V", true),
             ("{ :; } > $V", true),
@@ -4455,12 +4581,69 @@ mod tests {
             (r#": < "$V""#, false),
             (r#"echo "$(printf a:b)""#, false),
         ] {
-            let w = run(&format!("IFS=:; V=a:b; {cmd}"), "/start");
+            let w = run(&format!("IFS=:; V=a:b; B=; {cmd}"), "/start");
             assert_eq!(w.unresolved.contains(&"word-splitting"), split, "{cmd}");
         }
         for ifs in ["", "IFS=; "] {
             let w = run(&format!("{ifs}echo $(printf a:b)"), "/start");
             assert!(!w.unresolved.contains(&"word-splitting"), "{ifs}");
+        }
+    }
+
+    #[test]
+    fn function_ifs_is_scoped_to_the_call_and_local_declarations_are_idempotent() {
+        for src in [
+            "V=a:b; f() { echo $V; }; IFS=: f; echo $V",
+            "V=a:b; f() { local IFS=:; local IFS; echo $V; }; f; echo $V",
+            "V=a:b; f() { echo $V; return; }; IFS=: f; echo $V",
+            "V=a:b; f() { local IFS; echo $V; }; IFS=: f; echo $V",
+        ] {
+            let w = run(src, "/start");
+            assert!(w.unresolved.contains(&"word-splitting"), "{src}");
+            let echoes: Vec<_> = w
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("echo"))
+                .map(|i| i.args()[0].as_str())
+                .collect();
+            assert_eq!(echoes, [None, Some("a:b")], "{src}");
+        }
+        for body in [
+            r#"echo "$IFS""#,
+            r#"if true; then echo "$IFS"; fi"#,
+            r#"echo "$IFS"; return"#,
+        ] {
+            let w = run(&format!(r#"IFS=,; f() {{ {body}; }}; IFS=: f; echo "$IFS""#), "/start");
+            let echoes: Vec<_> = w
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("echo"))
+                .map(|i| i.args()[0].as_str())
+                .collect();
+            assert_eq!(echoes, [Some(":"), Some(",")], "{body}");
+        }
+    }
+
+    #[test]
+    fn numeric_expansions_can_split_on_digits_and_a_minus_sign() {
+        for (word, split) in [
+            ("$((123))", true),
+            (r#""$((123))""#, false),
+            ("$?", true),
+            ("$$", true),
+            ("$#", true),
+            ("${#V}", true),
+            (r#""${#V}""#, false),
+        ] {
+            let w = run(&format!("IFS=2; echo {word}"), "/start");
+            assert_eq!(w.unresolved.contains(&"word-splitting"), split, "{word}");
+            assert!(!w.invocations.last().unwrap().args()[0].may_vanish, "{word}");
+        }
+        let w = run("IFS=-; echo $? $$ $# ${#V}", "/start");
+        assert!(!w.unresolved.contains(&"word-splitting"));
+        for (ifs, split) in [(":", false), ("-", true), ("", false), ("$unknown", true)] {
+            let w = run(&format!("IFS={ifs}; echo $((-23))"), "/start");
+            assert_eq!(w.unresolved.contains(&"word-splitting"), split, "{ifs}");
         }
     }
 

@@ -145,10 +145,12 @@ pub enum Part {
     /// `$NAME` / `${NAME}`; `true` when inside double quotes (no word
     /// splitting).
     Var(String, bool),
-    /// `${NAME:-word}` and friends: resolvable only if `NAME` is known.
+    /// `${NAME:-word}` and friends.
     VarOr {
         name: String,
-        default: Option<String>,
+        default: Word,
+        /// `=` and `:=` also bind the selected default in the shell.
+        assign: bool,
         /// `:-` / `:=`: an empty value takes the default too, not only an
         /// unset one (`-` / `=`).
         or_null: bool,
@@ -156,8 +158,7 @@ pub enum Part {
     },
     /// Raw program text inside `$( … )` or backticks, and its outer quote context.
     CmdSub(String, bool),
-    /// An expansion whose operands may run substitutions. Only a named
-    /// default-value expansion can take its result from a known variable.
+    /// An expansion whose operands may run substitutions.
     Expansion {
         value: ExpansionValue,
         operands: Vec<Word>,
@@ -169,34 +170,11 @@ pub enum Part {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpansionValue {
-    /// The named variable, or the default when unset (and, with `or_null`,
-    /// when empty).
-    Variable {
-        name: String,
-        or_null: bool,
-    },
     /// The exact number is unresolved, but the expansion retains an argument.
-    Number,
+    Number {
+        signed: bool,
+    },
     Unknown,
-}
-
-impl Part {
-    pub(crate) fn unquoted_variable(&self) -> Option<&str> {
-        match self {
-            Self::Var(n, false)
-            | Self::VarOr {
-                name: n,
-                quoted: false,
-                ..
-            }
-            | Self::Expansion {
-                value: ExpansionValue::Variable { name: n, .. },
-                quoted: false,
-                ..
-            } => Some(n),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -962,7 +940,7 @@ fn pieces_into(
             }
             WordPiece::ArithmeticExpression(a) => {
                 out.push(Part::Expansion {
-                    value: ExpansionValue::Number,
+                    value: ExpansionValue::Number { signed: true },
                     operands: arithmetic_operands(a, None),
                     quoted,
                 });
@@ -1037,7 +1015,7 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
                 ),
             indirect: false,
         } => {
-            value = ExpansionValue::Number;
+            value = ExpansionValue::Number { signed: false };
             Vec::new()
         }
         PE::UseDefaultValues {
@@ -1053,22 +1031,20 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             test_type,
         } => {
             let or_null = matches!(test_type, ParameterTestType::UnsetOrNull);
-            let words = operand_words(default_value.as_deref(), default_context);
             if let (Parameter::Named(name), false) = (parameter, indirect) {
-                if words.is_empty() {
-                    return Part::VarOr {
-                        name: name.clone(),
-                        default: default_value.clone(),
-                        or_null,
-                        quoted,
-                    };
-                }
-                value = ExpansionValue::Variable {
+                let raw = default_value.as_deref().unwrap_or("");
+                return Part::VarOr {
                     name: name.clone(),
+                    default: Word {
+                        raw: raw.to_owned(),
+                        parts: word_parts(raw, default_context),
+                    },
+                    assign: matches!(pe, PE::AssignDefaultValues { .. }),
                     or_null,
+                    quoted,
                 };
             }
-            words
+            operand_words(default_value.as_deref(), default_context)
         }
         PE::UseAlternativeValue {
             alternative_value: operand,

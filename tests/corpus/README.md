@@ -102,6 +102,9 @@ An evaluation admits up to 16 guessed readings across nested commands,
 group redirects, and alternate parses. Skipping a reading records
 `cwd-guess-limit`. The rows cover enforcement after that limit, an enclosing
 group's output, quote context, and field splitting after a change to `IFS`.
+They also distinguish assigning defaults from ordinary defaults, follow a
+second uncertain `cd` that can fail in the first target, and check `$PWD` in
+group redirects and `IFS` during a function call.
 
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
 newline, `{{REPO}}` the fixture's primary checkout, and so on);
