@@ -86,7 +86,7 @@ program. The bash guard takes the shell word directly after the pipe and
 allows every form, so the `deny` rows state the requirement. The controls
 carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
 
-The twenty-six `loom-guard#183` rows hold the line for a command substitution
+The thirty-seven `loom-guard#183` rows hold the line for a command substitution
 inside an array subscript in the element, length and default-value forms of
 `${A[…]}`, an element assignment
 with and without `+=`, and the explicit key of a compound assignment. The
@@ -97,10 +97,13 @@ rule the inner command matches alone in the same fixture. The `allow` rows are
 the controls: each form with a plain subscript, a single-quoted associative
 key and an escaped dollar, which bash leaves inert, and a subscript the guard
 cannot parse, which allows with a diagnostic. The length form reads the
-subscript of an initialized array and skips it when the base is unset. A
-scalar's nonempty value skips the fallback in `${answer:-…}`. A readonly
-compound assignment skips its keys, while a bare element assignment to the
-same array still reads the index.
+subscript of an initialized array and skips it when the base is unset.
+Unsetting element zero removes a scalar and leaves an array in place. A
+nonempty scalar skips the fallback in `${answer:-…}`. The form without a
+colon only tests whether the scalar is set. A literal default can set that
+binding through `:=` or a scalar assignment. A readonly compound assignment
+skips its keys whether the attribute came from `readonly` or `declare -r`.
+A bare element assignment to the same array still reads the index.
 
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see

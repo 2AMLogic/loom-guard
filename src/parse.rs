@@ -150,14 +150,15 @@ pub enum Part {
     /// `$NAME` / `${NAME}`; `true` when inside double quotes (no word
     /// splitting).
     Var(String, bool),
-    /// `${NAME:-word}` and friends: resolvable only if `NAME` is known.
+    /// A named default with a raw operand, for callers constructing words.
     VarOr {
         name: String,
         default: Option<String>,
     },
     /// `$( … )` or backticks: raw program text.
     CmdSub(String),
-    /// An expansion whose operands may run substitutions.
+    /// An expansion whose operands may run substitutions. A named
+    /// conditional expansion has at most one word operand.
     Expansion {
         condition: Option<OperandCondition>,
         operands: Vec<Word>,
@@ -184,6 +185,7 @@ pub struct OperandCondition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperandKind {
     Default,
+    AssignDefault,
     Error,
     Alternative,
 }
@@ -1028,27 +1030,27 @@ fn push_lit(out: &mut Vec<Part>, t: &str, quoted: bool) {
     });
 }
 
-/// Keep operand boundaries and quote context. Only operands that might hold
-/// a substitution need a second word parse.
+/// Keep quote context for operands that affect traversal or a named result.
 fn with_operands<'a>(
-    value: Part,
     operands: impl IntoIterator<Item = &'a str>,
     context: Option<DoubleQuotedTextKind>,
-    condition: impl FnOnce() -> Option<OperandCondition>,
+    condition: Option<OperandCondition>,
 ) -> Part {
     let words: Vec<_> = operands
         .into_iter()
-        .filter(|raw| raw.contains("$(") || raw.contains('`'))
+        .filter(|raw| {
+            condition.is_some() || raw.contains("$(") || raw.contains("${") || raw.contains('`')
+        })
         .map(|raw| Word {
             raw: raw.to_owned(),
             parts: word_parts(raw, context),
         })
         .collect();
-    if words.is_empty() {
-        value
+    if words.is_empty() && condition.is_none() {
+        Part::Opaque
     } else {
         Part::Expansion {
-            condition: condition(),
+            condition,
             operands: words,
         }
     }
@@ -1063,7 +1065,7 @@ fn arithmetic_operands(
     let values = std::iter::once(first)
         .chain(second)
         .map(|e| e.value.as_str());
-    with_operands(Part::Opaque, values, Some(DoubleQuotedTextKind::HereDoc), || None)
+    with_operands(values, Some(DoubleQuotedTextKind::HereDoc), None)
 }
 
 fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
@@ -1090,16 +1092,16 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             default_value,
             test_type,
         } => {
-            let value = match (parameter, indirect) {
-                (Parameter::Named(name), false) => Part::VarOr {
-                    name: name.clone(),
-                    default: default_value.clone(),
-                },
-                _ => Part::Opaque,
+            let kind = if matches!(pe, PE::AssignDefaultValues { .. }) {
+                OperandKind::AssignDefault
+            } else {
+                OperandKind::Default
             };
-            with_operands(value, default_value.as_deref(), default_context, || {
-                operand_condition(parameter, *indirect, test_type, OperandKind::Default)
-            })
+            with_operands(
+                default_value.as_deref(),
+                default_context,
+                operand_condition(parameter, *indirect, test_type, kind),
+            )
         }
         PE::UseAlternativeValue {
             parameter,
@@ -1118,9 +1120,11 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             } else {
                 OperandKind::Error
             };
-            with_operands(Part::Opaque, operand.as_deref(), default_context, || {
-                operand_condition(parameter, *indirect, test_type, kind)
-            })
+            with_operands(
+                operand.as_deref(),
+                default_context,
+                operand_condition(parameter, *indirect, test_type, kind),
+            )
         }
         PE::RemoveSmallestSuffixPattern { pattern, .. }
         | PE::RemoveLargestSuffixPattern { pattern, .. }
@@ -1129,18 +1133,15 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
         | PE::UppercaseFirstChar { pattern, .. }
         | PE::UppercasePattern { pattern, .. }
         | PE::LowercaseFirstChar { pattern, .. }
-        | PE::LowercasePattern { pattern, .. } => {
-            with_operands(Part::Opaque, pattern.as_deref(), None, || None)
-        }
+        | PE::LowercasePattern { pattern, .. } => with_operands(pattern.as_deref(), None, None),
         PE::ReplaceSubstring {
             pattern,
             replacement,
             ..
         } => with_operands(
-            Part::Opaque,
             std::iter::once(pattern.as_str()).chain(replacement.as_deref()),
             None,
-            || None,
+            None,
         ),
         PE::Substring { offset, length, .. } => arithmetic_operands(offset, length.as_ref()),
         // The other forms (`${#x}`, `${!x}`, …) have no word operand.
@@ -1292,14 +1293,23 @@ mod tests {
                 },
             ]
         );
-        // A plain name has no subscript, and a known default still resolves.
-        assert_eq!(
-            parse_word("\"${A:-x}\"").unwrap(),
-            [Part::VarOr {
-                name: "A".into(),
-                default: Some("x".into()),
-            }]
-        );
+        // A named default records the operator even without substitutions.
+        for (raw, kind) in [
+            (r#""${A:-x}""#, OperandKind::Default),
+            (r#""${A:=x}""#, OperandKind::AssignDefault),
+        ] {
+            assert_eq!(
+                parse_word(raw).unwrap(),
+                [Part::Expansion {
+                    condition: Some(OperandCondition {
+                        name: "A".into(),
+                        test_null: true,
+                        kind,
+                    }),
+                    operands: vec![word("x", vec![lit("x", true)])],
+                }]
+            );
+        }
         // An arithmetic key keeps its inner substitution reachable.
         assert_eq!(
             parse_word("${A[$(( $(x) + 0 ))]}").unwrap(),

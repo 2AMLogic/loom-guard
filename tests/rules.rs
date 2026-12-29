@@ -273,7 +273,11 @@ fn length_subscripts_require_a_set_base() {
         ("A=()", true),
         ("A=", true),
         ("A=(seed); unset -f A", true),
+        (r#"A=seed; unset 'A[0]'"#, false),
+        (r#"A=seed; unset 'A[1]'"#, true),
         (r#"A=(seed); unset 'A[0]'"#, true),
+        (r#"declare -a A; A=seed; unset 'A[0]'"#, true),
+        ("declare -a A", false),
     ] {
         let cmd = format!(r#"{setup}; echo "${{#A[$(git checkout nosuchref)]}}""#);
         assert_checkout_substitution(&cmd, runs);
@@ -299,6 +303,10 @@ fn a_conditional_parameter_operand_only_walks_a_selected_subscript() {
         ("answer=", ":+", false),
         ("answer=", "+", true),
         ("unset answer", "+", false),
+        ("answer=$(printf ready)", "-", false),
+        ("answer=$(printf '')", "-", false),
+        ("answer=$(printf ready)", "+", true),
+        ("answer=initial; if probe; then answer=left; else answer=right; fi", "-", false),
     ] {
         let cmd = format!(
             r#"A=(seed); {binding}; echo "${{answer{operator}${{A[$(git checkout nosuchref)]}}}}""#,
@@ -308,10 +316,56 @@ fn a_conditional_parameter_operand_only_walks_a_selected_subscript() {
 }
 
 #[test]
+fn parameter_defaults_update_later_operand_selection() {
+    for (setup, runs) in [
+        (r#"unset answer; : "${answer:=ready}""#, false),
+        (r#"unset answer; : "${answer=ready}""#, false),
+        (r#"unset answer; : "${answer:=}""#, true),
+        (r#"answer=; answer=${answer:-ready}"#, false),
+        (r#"unset answer; answer=${answer-ready}"#, false),
+        (r#"unset answer; first=x second=${answer:=ready} true"#, false),
+        (r#"unset answer; : "${answer:-ready}""#, true),
+        (r#"answer=; answer=${answer-ready}"#, true),
+        (r#"answer=; : "${answer=ready}""#, true),
+        (r#"unset answer; ( : "${answer:=ready}" )"#, true),
+        (r#"unset answer; : "${unknown:-${answer:=ready}}""#, true),
+    ] {
+        let cmd =
+            format!(r#"A=(seed); {setup}; : "${{answer:-${{A[$(git checkout nosuchref)]}}}}""#);
+        assert_checkout_substitution(&cmd, runs);
+    }
+    assert_checkout_substitution(
+        r#"unset answer; : "${answer:=ready}" "${answer:-${A[$(git checkout nosuchref)]}}""#,
+        false,
+    );
+    assert_checkout_substitution(
+        r#"unset answer; : "${answer:=ready}${answer:-${A[$(git checkout nosuchref)]}}""#,
+        false,
+    );
+}
+
+#[test]
 fn readonly_arrays_skip_compound_keys_but_read_bare_element_indexes() {
     for (command, runs) in [
         (r#"A=(seed); readonly A; A=([$(git checkout nosuchref)]=x) true"#, false),
         (r#"A=(seed); readonly A; A+=([$(git checkout nosuchref)]=x)"#, false),
+        (r#"A=(seed); declare -r A; A=([$(git checkout nosuchref)]=x) true"#, false),
+        (r#"declare -ar A=(seed); A=([$(git checkout nosuchref)]=x) true"#, false),
+        (r#"A=(seed); typeset -r -- A; A=([$(git checkout nosuchref)]=x) true"#, false),
+        (
+            r#"A=(seed); f() { local -r A=(seed); A=([$(git checkout nosuchref)]=x) true; }; f"#,
+            false,
+        ),
+        (
+            r#"A=(seed); f() { declare -r A; return; }; f; A=([$(git checkout nosuchref)]=x) true"#,
+            true,
+        ),
+        (
+            r#"A=(seed); f() { declare -gr A; }; f; A=([$(git checkout nosuchref)]=x) true"#,
+            false,
+        ),
+        (r#"A=(seed); declare -pr A; A=([$(git checkout nosuchref)]=x) true"#, true),
+        (r#"A=(seed); declare -- B=-r A; A=([$(git checkout nosuchref)]=x) true"#, true),
         (r#"A=(seed); A=([$(git checkout nosuchref)]=x) true"#, true),
         (r#"A=(seed); readonly A; A[$(git checkout nosuchref)]=x"#, true),
         (r#"A=(seed); false && readonly A; A=([$(git checkout nosuchref)]=x) true"#, true),
