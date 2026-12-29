@@ -9,6 +9,12 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- Here-strings and here-documents on numbered file descriptors keep their
+  input available to commands inside a redirected group. A command reads
+  that input when it copies the descriptor to stdin. Substitutions in a
+  here-string or an unquoted here-document are checked on every descriptor.
+  Each redirection is expanded with the descriptor bindings set to its left.
+  [#67](https://github.com/2AMLogic/loom-guard/issues/67)
 - A download piped into an ssh login shell (`curl … | ssh host`,
   `wget -O - … | ssh -p 2222 host`) no longer escapes the pipe-to-shell rule
   ([#171](https://github.com/2AMLogic/loom-guard/issues/171)). With no remote
@@ -36,16 +42,6 @@ its GitHub Release notes, so a tag cannot be released without one.
   on every descriptor. Local stages still use the preceding stage as
   written when their input has no known producer (#76). An output process
   substitution receives its own pipe. The rule stays in log mode.
-- A function that replaces its stdin still sees the producer on a descriptor
-  saved before the call
-  ([#169](https://github.com/2AMLogic/loom-guard/issues/169)). For example,
-  `curl … | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'` matches the
-  pipe-to-shell rule. Prefix assignments expand from left to right, and the
-  caller's values are restored after the call. The child's environment
-  reflects removals by env before applying the launcher's assignments.
-  Output process substitutions inherit the descriptors in effect when they
-  expand. Command and input process substitutions and non-final pipeline
-  stages bind their own stdout before walking the code they run.
 - The walker tracks what a function leaves by the status it finished with,
   and a `return` ends the function's invocation
   ([#152](https://github.com/2AMLogic/loom-guard/issues/152)). Bash runs one

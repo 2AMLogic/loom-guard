@@ -10,6 +10,24 @@ _None yet._
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #71**: fix: carry a here-string's fd and judge a here-document on any fd
+- **PR #180**: refactor: reuse production heredoc normalization in UTF-8 parser tests
+- **PR #178**: fix: keep the producer on a descriptor a later pipeline stage reads
+- **PR #177**: fix: fire the pipe-to-shell rule through su
+- **PR #175**: fix: fire the pipe-to-shell rule for a download piped into an ssh login shell
+- **PR #174**: refactor: drop two ignored parameters from private rule helpers
+- **PR #94**: fix: fire the pipe-to-shell rule through an ssh remote program
+- **Issue #67** (closed): A numbered here-string loses its fd, and a here-document on one skips its body
+- **Issue #179** (closed): Reuse production here-document normalization in UTF-8 parser tests
+- **Issue #170** (closed): pipe-to-shell: a later stage of a nested pipeline loses the producer of a saved descriptor
+- **Issue #172** (closed): pipe-to-shell: curl piped into su -c 'bash' does not fire
+- **Issue #112** (closed): SSH options are parsed after the destination, so a flag in the remote command fires the pipe-to-shell rule
+- **Issue #171** (closed): pipe-to-shell: curl piped into ssh with no remote command does not fire
+- **Issue #173** (closed): Remove two ignored parameters from private rule helpers (is_repo_destruction glob, write_target inv)
+- **Issue #91** (closed): A download piped into a shell behind ssh does not fire the pipe-to-shell rule
+
 ### 2026-12-27
 
 - **PR #167**: fix: track a function's definitions by the status it finished with

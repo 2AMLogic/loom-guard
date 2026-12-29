@@ -4873,6 +4873,70 @@ allow	stash-scope	git --help stash		worktree			loom-guard#102	global help dispat
 allow	stash-scope	git --version stash		worktree			loom-guard#102	global version dispatches to Git version
 allow	stash-scope	git --exec-path stash		worktree			loom-guard#102	global exec-path query prints a path and exits
 allow	stash-scope	git --list-cmds=main stash		worktree			loom-guard#102	global command listing exits before stash dispatch
+#
+# --- loom-guard#67: a here-string or here-document on a numbered fd (source = loom-guard#67) ---
+# `N<<<word` and `N<<EOF` feed fd N, which is the command's stdin only when N is 0 or absent.
+# The word, and the body of a document with an unquoted delimiter, are expanded before they are
+# written, wherever they go, so a command substitution in them runs. The parser dropped a
+# here-string's fd, so `{ bash; } 10<<<...` fed bash's stdin; the walk skipped a here-document on
+# fd 1 or above whole, so a substitution in its body was never judged.
+allow	catastrophic	{ bash; } 10<<<'r{{}}m -rf {{}}/'					loom-guard#67	a here-string on fd 10 is not bash's stdin: nothing of it runs
+allow	catastrophic	{ bash; } 1<<<'r{{}}m -rf {{}}/'					loom-guard#67	same on fd 1
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	same for a simple command
+allow	catastrophic	xargs -I{} sh -c {} 10<<<'r{{}}m -rf {{}}/'					loom-guard#67	same for a command that reads its stdin: xargs reads its own, not fd 10
+deny	catastrophic	{ bash; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	control: with no fd, the here-string is bash's stdin and its text runs
+deny	catastrophic	{ bash; } 0<<<'r{{}}m -rf {{}}/'					loom-guard#67	control: fd 0 is stdin
+deny	catastrophic	{ bash; } 3<<<"$(r{{}}m -rf {{}}/)"					loom-guard#67	the word of a here-string is expanded before it is written: the substitution runs
+deny	catastrophic	{ :; } 3<<EOF{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	a here-document on fd 3 is expanded before it is written: the substitution runs
+deny	catastrophic	cat 3<<EOF{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	same for cat
+allow	catastrophic	{ bash; } 3<<EOF{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	the body is expanded and written to fd 3: bash still reads its own stdin
+deny	catastrophic	bash <<EOF{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	control: an unquoted here-document on stdin runs its body
+allow	catastrophic	{ :; } 3<<'EOF'{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: a quoted delimiter is not expanded
+allow	catastrophic	cat 3<<'EOF'{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: same for cat
+deny	catastrophic	{f}<<EOF bash{{NL}}$(r{{}}m -rf {{}}/){{NL}}EOF					loom-guard#67	control: a named fd is not stdin either, and its body is still expanded
+deny	write-confinement	cp /tmp/a /tmp/outside.txt 3<<EOF{{NL}}$(cp /tmp/a {{REPO}}/b){{NL}}EOF		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the substitution runs from the cwd, and its own write is confined	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	write-confinement	bash 3<<<"$(cp /tmp/a {{REPO}}/b)"		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	same from the word of a here-string on fd 3	{"guards":{"modes":{"worktree-write-confinement":"deny","worktree-write-confinement-unresolved-var":"deny"}}}
+deny	catastrophic	{ bash; } 3<<<'r{{}}m -rf {{}}/' 0<&3					loom-guard#67	a here-string on fd 3 copied to stdin is bash's stdin: its text runs
+deny	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' <&3					loom-guard#67	same with `<&3`
+deny	catastrophic	bash 3<<'EOF' 0<&3{{NL}}r{{}}m -rf {{}}/{{NL}}EOF					loom-guard#67	a here-document on fd 3 copied to stdin runs
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' 3<&- 0<&3					loom-guard#67	control: fd 3 closed before the copy, so nothing is fed
+allow	catastrophic	bash 3<<<'r{{}}m -rf {{}}/' 0<&4					loom-guard#67	control: fd 4 holds no text
+deny	heredoc	bash 3<<<'touch {{REPO}}/marker' 4<&3- <&4		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	moving fd 3 to fd 4 preserves the text copied to stdin	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+deny	heredoc	{ bash <&3; } 3<<<'touch {{REPO}}/marker'		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the command explicitly reads the group's descriptor	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	{ bash; } 3<<<'touch {{REPO}}/marker'		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the group's numbered descriptor leaves ordinary stdin alone	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	{ :; } 3<<<'touch {{REPO}}/marker'; bash <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	the group's binding expires before the next command	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+allow	heredoc	bash 3<<<'touch {{REPO}}/marker' 4</dev/null 3<&4 <&3		worktree	LOOM_WORKTREE_PATH={{WT}}		loom-guard#67	an unknown source replaces the known text on fd 3	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
+# Compound commands pass redirected stdin to their bodies and retain pipe input through stderr redirects.
+deny	catastrophic	for i in 1; do bash; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	a for loop passes the here-string to bash
+deny	catastrophic	while [ -z "$d" ]; do d=1; bash; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	a while loop passes the here-string to bash
+deny	catastrophic	until false; do bash; break; done <<<'r{{}}m -rf {{}}/'					loom-guard#67	an until loop passes the here-string to bash
+deny	catastrophic	case x in x) bash;; esac <<<'r{{}}m -rf {{}}/'					loom-guard#67	the matching case arm inherits stdin
+deny	catastrophic	if :; then bash; fi 0<<<'r{{}}m -rf {{}}/'					loom-guard#67	the then branch inherits the here-string on fd 0
+allow	catastrophic	if :; then bash; fi 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	the here-string on fd 3 leaves the then branch's stdin alone
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | { bash; } 2>/dev/null					loom-guard#67	the brace group retains pipe input when stderr is redirected
+deny	catastrophic	echo 'r{{}}m -rf {{}}/' | for i in 1; do bash; done 2>/dev/null					loom-guard#67	the for loop also retains pipe input when stderr is redirected
+any	core	bash < <(echo 'printf marker')					loom-guard#67	input from a process substitution is unresolved with shell-stdin
+deny	catastrophic	{ bash -c 'bash <&3'; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a nested shell inherits the group's descriptor
+allow	catastrophic	{ bash -c 'bash <&3' 3</dev/null; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a descriptor replaced on the command is what the nested shell reads
+allow	catastrophic	f() { bash <&3; }; { f 3</dev/null; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a descriptor replaced on a function call is what its body reads
+# Nested commands use their own redirects; inherited move sources close only in the shell executing them.
+deny	catastrophic	{ bash -c bash; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	a nested shell reads the enclosing stdin
+allow	catastrophic	{ bash -c bash </dev/null; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	a nested shell reads its replacement stdin
+deny	catastrophic	f() { bash; }; { f; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	a function reads the enclosing stdin
+allow	catastrophic	f() { bash; }; { f </dev/null; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	a function reads its replacement stdin
+deny	catastrophic	{ eval bash; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	eval reads the enclosing stdin
+allow	catastrophic	{ eval bash </dev/null; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	eval reads its replacement stdin
+deny	catastrophic	{ bash -c bash </dev/null; bash; } <<<'r{{}}m -rf {{}}/'					loom-guard#67	the outer stdin is restored after a nested command
+allow	catastrophic	{ : 4<&3-; bash <&3; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a builtin moves the inherited descriptor away
+allow	catastrophic	f() { :; }; { f 4<&3-; bash <&3; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a function moves the inherited descriptor away
+deny	catastrophic	{ /bin/true 4<&3-; bash <&3; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	an external command moves the descriptor only in its child
+deny	catastrophic	{ ( : ) 4<&3-; bash <&3; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	the subshell also moves the descriptor only in its child
+deny	catastrophic	exec 3<<<'r{{}}m -rf {{}}/'; : 3<<<marker 4<&3-; bash <&3					loom-guard#67	a redirect of the source before the move saves the prior binding
+allow	catastrophic	exec 3<<<'r{{}}m -rf {{}}/'; : 4<&3- 3<<<marker; bash <&3					loom-guard#67	a redirect of the source after the move saves a closed binding
+deny	catastrophic	f() { exec 3<<<'r{{}}m -rf {{}}/'; }; exec 3<<<marker; f 4<&3-; bash <&3					loom-guard#67	a function can reopen the descriptor it moved
+allow	catastrophic	{ : 3<<<inner <<<"$(bash <&3)"; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	a here-string's substitution reads the binding set to its left, not the group's
+deny	catastrophic	{ : 3<<<'r{{}}m -rf {{}}/' <<<"$(bash <&3)"; } 3<<<marker					loom-guard#67	the same substitution runs what the left binding holds
+deny	catastrophic	{ : 3<<<inner <<<"$(cat <&3)"; bash <&3; } 3<<<'r{{}}m -rf {{}}/'					loom-guard#67	the group's binding is back for the next command
 ask	heredoc-subst	(( n = 1 << 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic shift before a quoted delimiter and a read-only rule marker
 ask	heredoc-subst	(( n = 1 + 2 )){{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic command control
 ask	heredoc-subst	for (( i = 1 << 2; i < 9; i++ )); do :; done{{NL}}cat <<$'E\x41'{{NL}}hello{{NL}}EA{{NL}}printenv LOOM_GUARD_FIXTURE_KEY		worktree			loom-guard#117	arithmetic for header before a quoted delimiter and a read-only rule marker
@@ -5125,67 +5189,27 @@ deny	core	cu{{}}rl --version | { exec 3<&0; cat <<<':' | { if check; then exec 4
 deny	core	cu{{}}rl --version | { exec 3<&0; cat <<<':' | { if check; then exec 4<&0; else exec 4<&3; fi; su <&4; }; }		worktree			loom-guard#170	su forwards all possible producers to the shell it starts	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 deny	core	cu{{}}rl --version | { exec 3<&0; cat <<<':' | { if check; then exec 4<&3; else exec 4<&0; fi; su -c 'sh' <&4; }; }		worktree			loom-guard#170	su forwards all possible producers into its program	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 allow	core	cu{{}}rl --version | { exec 3<&0; echo : | su -p -c 'sh <&3'; }		worktree			loom-guard#170	an unknown su executable does not establish producer attribution	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-# --- loom-guard#169: a function call that redirects fd 0 keeps the producer of a saved pipe (source = loom-guard#169) ---
-# `exec 3<&0` saves the pipe that a pipeline stage or the ssh command forwards, and a function body
-# reads it back with `bash <&3`. When the call redirects its own fd 0 (`f </dev/null`, a here-string, a
-# closed descriptor, or a remote `exec` before it), the walk gave the body no producer: the shell had
-# `piped_from = None`, and the pipe-to-shell rule did not fire where it does for `exec 3<&0; bash <&3`.
-# The producer now travels with the descriptor, so the shell in the body is piped from the stage that
-# wrote the pipe, also when the call is the first stage of a nested local pipeline. The name is not
-# restored when the body reads what the call put on fd 0, or when the call rebinds the saved descriptor.
-# The bash guard's pattern takes the shell word directly after the pipe, so it allows every form here:
-# these rows state the requirement.
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	a redirect on the call replaces fd 0, and the body reads the saved pipe	
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <<< x'		worktree			loom-guard#169	a here-string on the call	
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <&-'		worktree			loom-guard#169	a closed fd 0 on the call	
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; exec </dev/null; f'		worktree			loom-guard#169	a remote exec replaced fd 0 before the call	
-deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the call is the first stage of a nested local pipeline	
-deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	wget as the producer	
+# --- loom-guard#169: a function reads a pipe saved on a descriptor before its call ---
+# The call can replace fd 0 while fd 3 still refers to the forwarded pipe.
+# A redirect on fd 3 itself replaces that input for the duration of the call.
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	a redirect on the call replaces fd 0, and the body reads the saved pipe
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <<< x'		worktree			loom-guard#169	a here-string on the call
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <&-'		worktree			loom-guard#169	a closed fd 0 on the call
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; exec </dev/null; f'		worktree			loom-guard#169	a remote exec replaced fd 0 before the call
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the call is the first stage of a nested local pipeline
+deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	wget as the producer
 deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the rule enforced: the first stage of a nested local pipeline	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	the rule enforced: wget as the producer	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f'		worktree			loom-guard#169	control: the call reads the pipe on fd 0	
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; bash <&3'		worktree			loom-guard#169	control: no function: the shell reads the saved pipe	
-deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null; }		worktree			loom-guard#169	control: a local compound stage with the redirected call	
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced	
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor	
-allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor	
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f'		worktree			loom-guard#169	control: the call reads the pipe on fd 0
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; bash <&3'		worktree			loom-guard#169	control: no function: the shell reads the saved pipe
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null; }		worktree			loom-guard#169	control: a local compound stage with the redirected call
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor
+allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor
 allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-# PR #176 review coverage for the descriptors nested commands read.
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; eval "bash <&3" 3</dev/null'		worktree			loom-guard#169	eval reads fd 3 while the redirect holds	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; eval "cat <&3" 3</dev/null; bash <&3'		worktree			loom-guard#169	eval restores fd 3 for the next command
-deny	core	cur{{}}l --version | ssh h 'eval "bash <&3" 3<&0 </dev/null'		worktree			loom-guard#169	eval reads the pipe saved by its redirect
-allow	core	cur{{}}l --version | ssh h 'tee >(bash) </dev/null'		worktree			loom-guard#169	the output process substitution has its own stdin	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'cat <(bash) </dev/null'		worktree			loom-guard#169	the input process substitution inherits stdin before the redirect
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; tee >(bash <&3) </dev/null'		worktree			loom-guard#169	the output process substitution reads the saved fd 3
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; cat 3</dev/null < <(bash <&3)'		worktree			loom-guard#169	fd 3 is replaced before the input substitution starts	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; cat < <(bash <&3) 3</dev/null'		worktree			loom-guard#169	the input substitution starts before fd 3 is replaced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; cat 3</dev/null > >(bash <&3)'		worktree			loom-guard#169	fd 3 is replaced before the output substitution starts	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; cat > >(bash <&3) 3</dev/null'		worktree			loom-guard#169	the output substitution starts before fd 3 is replaced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; cat 3</dev/null <<< "$(bash <&3)"'		worktree			loom-guard#169	fd 3 is replaced before the here-string expands	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; cat <<< "$(bash <&3)" 3</dev/null'		worktree			loom-guard#169	the here-string expands before fd 3 is replaced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=0; { readfd=3; } > >(bash <&"$readfd"); wait'		worktree			loom-guard#169	the output substitution starts before the group changes readfd	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; { readfd=0; } > >(bash <&"$readfd"); wait'		worktree			loom-guard#169	the output substitution inherits readfd=3 at expansion	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=0; eval "readfd=3" > >(bash <&"$readfd"); wait'		worktree			loom-guard#169	the output substitution starts before eval changes readfd	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; eval "readfd=0" > >(bash <&"$readfd"); wait'		worktree			loom-guard#169	the output substitution inherits readfd=3 before eval runs	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 1<&0; value=$(bash <&1)'		worktree			loom-guard#169	the command substitution captures stdout on fd 1	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 1<&0 3<&0; value=$(bash <&3)'		worktree			loom-guard#169	the command substitution still inherits fd 3	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 1<&0; cat <(bash <&1)'		worktree			loom-guard#169	the input process substitution pipes stdout on fd 1	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 1<&0 3<&0; cat < <(bash <&3)'		worktree			loom-guard#169	the input process substitution still inherits fd 3	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | su -m -c bash		worktree			loom-guard#169	a preserved but unknown shell leaves the payload's pipe reader unresolved	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | su -s "$runner" -c bash		worktree			loom-guard#169	the executable that would receive the program is unknown	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 1<&0; f() { bash <&1 | cat; }; f </dev/null'		worktree			loom-guard#169	the pipeline replaces the writer's saved fd 1	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3 | cat; }; f </dev/null'		worktree			loom-guard#169	the pipeline writer still has its saved fd 3	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; f() { bash <&"$readfd"; }; readfd=0 f </dev/null'		worktree			loom-guard#169	the call's prefix assignment selects the empty stdin inside the function	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; f() { bash <&"$readfd"; }; f </dev/null'		worktree			loom-guard#169	without the prefix the function reads the saved pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; f() { bash <&"$readfd"; }; readfd=0 f </dev/null; f </dev/null'		worktree			loom-guard#169	the prefix assignment ends with its call	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; f() { bash <&"$readfd"; return 1; }; echo inner | { readfd=0 f </dev/null; }'		worktree			loom-guard#169	a later stage's prefixed call reads the redirected fd 0	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; f() { bash <&"$readfd"; return 1; }; echo inner | { readfd=0 f </dev/null || f </dev/null; }'		worktree			loom-guard#169	after return a later stage can still read the saved outer pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; sourcefd=3; f() { bash <&"$readfd"; }; sourcefd=0 readfd=$sourcefd f </dev/null'		worktree			loom-guard#169	the dependent assignment sees sourcefd=0 and selects the redirected stdin	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; sourcefd=3; f() { bash <&"$readfd"; }; sourcefd=0 readfd=$sourcefd f </dev/null; f </dev/null'		worktree			loom-guard#169	the caller retains readfd=3 after the dependent prefix assignments end	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3; sourcefd=3; f() { bash <&"$readfd"; }; sourcefd=3 readfd=$sourcefd f </dev/null'		worktree			loom-guard#169	the dependent assignment can select the saved pipe	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3 env -i bash -c "bash <&\"\${readfd:-0}\"" </dev/null'		worktree			loom-guard#169	env -i removes the prefix assignment from the child's environment	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-allow	core	cur{{}}l --version | ssh h 'exec 3<&0; readfd=3 env -u readfd bash -c "bash <&\"\${readfd:-0}\"" </dev/null'		worktree			loom-guard#169	env -u removes only the requested variable before the child runs	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
-deny	core	cur{{}}l --version | ssh h 'exec 3<&0; env -i readfd=3 bash -c "bash <&\"\${readfd:-0}\"" </dev/null'		worktree			loom-guard#169	env can assign readfd after clearing the environment	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+# PR #176: in both cleanup cases the child uses its relative fallback path.
+allow	core	f() { local target="$src"; bash -c 'r{{}}m -rf "${target:-./build-output}"'; }; src=/ f		worktree			loom-guard#169	the child uses its fallback when the function local is unexported
+allow	core	target=/ exec -c bash -c 'r{{}}m -rf "${target:-./build-output}"'		worktree			loom-guard#169	exec -c clears the prefix assignment before the child uses its fallback

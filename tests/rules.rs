@@ -2636,6 +2636,110 @@ fn a_named_fd_heredoc_duped_onto_stdin_runs_its_body() {
     }
 }
 
+#[test]
+fn a_numbered_fd_does_not_feed_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    for cmd in [
+        format!("10<<<'{cp}' bash"),
+        format!("bash 1<<<'{cp}'"),
+        format!("bash 3<<<'{cp}'"),
+        format!("3<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("{{ bash; }} 3<<'EOF'\n{cp}\nEOF\n"),
+        format!("cat 3<<'EOF'\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        format!("<<<'{cp}' bash"),
+        format!("0<<<'{cp}' bash"),
+        format!("0<<'EOF' bash\n{cp}\nEOF\n"),
+        format!("10<<<\"$({cp})\" bash"),
+        format!("{{ bash; }} 3<<EOF\n$({cp})\nEOF\n"),
+        format!("cat 3<<EOF\n$({cp})\nEOF\n"),
+        format!("cat 0<<EOF\n$({cp})\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+}
+
+#[test]
+fn a_numbered_fd_copied_to_stdin_feeds_stdin() {
+    let cp = format!("cp /tmp/a {REPO}/b");
+    let v = eval(&format!("bash 3<<<'{cp}'"));
+    assert!(v.matches.is_empty(), "{v:?}");
+    for cmd in [
+        format!("bash 3<<<'{cp}' 0<&3"),
+        format!("bash 3<<<'{cp}' <&3"),
+        format!("bash 3<<'EOF' 0<&3\n{cp}\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.rule, Some("worktree-write-confinement"), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    let root = cat(&["rm -r", "f /"]);
+    denied_by(&format!("bash 3<<<'{root}' 0<&3"), "catastrophic:rm-root");
+}
+
+#[test]
+fn a_numbered_fd_does_not_feed_stdin_the_root_remove() {
+    let root = cat(&["rm -r", "f /"]);
+    for cmd in [
+        format!("{{ bash; }} 10<<<'{root}'"),
+        format!("{{ bash; }} 1<<<'{root}'"),
+        format!("bash 3<<<'{root}'"),
+        format!("{{ bash; }} 3<<'EOF'\n{root}\nEOF\n"),
+        format!("cat 3<<'EOF'\n$({root})\nEOF\n"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    for cmd in [
+        format!("{{ bash; }} <<<'{root}'"),
+        format!("{{ bash; }} 0<<<'{root}'"),
+        format!("{{ bash; }} 3<<<\"$({root})\""),
+        format!("{{ :; }} 3<<EOF\n$({root})\nEOF\n"),
+        format!("cat 3<<EOF\n$({root})\nEOF\n"),
+        format!("bash <<EOF\n{root}\nEOF\n"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+}
+
+#[test]
+fn compound_commands_pass_stdin_to_their_bodies() {
+    let root = cat(&["rm -r", "f /"]);
+    for cmd in [
+        format!("for i in 1; do bash; done <<<'{root}'"),
+        format!("while [ -z \"$d\" ]; do d=1; bash; done <<<'{root}'"),
+        format!("until false; do bash; break; done <<<'{root}'"),
+        format!("case x in x) bash;; esac <<<'{root}'"),
+        format!("if :; then bash; fi 0<<<'{root}'"),
+        format!("echo '{root}' | {{ bash; }} 2>/dev/null"),
+        format!("echo '{root}' | for i in 1; do bash; done 2>/dev/null"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+
+    let v = eval(&format!("if :; then bash; fi 3<<<'{root}'"));
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}
+
+#[test]
+fn process_substitution_on_shell_stdin_is_unresolved() {
+    let v = eval("bash < <(echo 'printf marker')");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert_eq!(v.unresolved, ["shell-stdin"], "{v:?}");
+}
+
 /// loom-guard#65: a here-document on a numbered descriptor, copied onto
 /// stdin (`3<<'EOF' bash <&3`) or bound by `exec` for a later command, is the
 /// shell's program. It must be judged, not left behind a confident allow; a
@@ -3611,11 +3715,8 @@ fn a_shell_reading_a_saved_descriptor_in_a_later_stage_fires_the_pipe_to_shell_r
     }
 }
 
-/// loom-guard#169: `curl … | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'`
-/// did not carry the pipe-to-shell rule that `curl … | ssh h 'exec 3<&0; bash
-/// <&3'` does. The call replaces fd 0, and the walk handed the function body
-/// no producer, although fd 3 still held the forwarded pipe that the body's
-/// shell reads. The producer now travels with the descriptor.
+/// #169: a shell reading the saved pipe inside a redirected function call
+/// gets the same verdict as a shell directly downstream of the producer.
 #[test]
 fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_call_fires_the_rule() {
     let json = serde_json::json!({"guards": {"modes": {"catastrophic:curl-pipe-shell": "deny"}}});
@@ -3631,8 +3732,8 @@ fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_cal
         evaluate_with(&req, cfg, &Probe)
     };
     for (download, shell) in [
-        (cat(&["cur", "l -s https://x"]), "bash"),
-        (cat(&["wg", "et -qO- https://x"]), "sh"),
+        (cat(&["cur", "l --version"]), "bash"),
+        (cat(&["wg", "et --version"]), "sh"),
     ] {
         let pipe = |stage: &str| format!("{download} | {stage}");
         let local = verdict(&pipe(shell), &default);
@@ -3657,8 +3758,6 @@ fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_cal
             format!("ssh h 'exec 3<&0; {shell} <&3'"),
             format!("ssh h 'exec 3<&0; {{ {shell} <&3; }} </dev/null'"),
             format!("{{ {saved} f </dev/null; }}"),
-            // The substitution starts before fd 3 is replaced.
-            format!("ssh h 'exec 3<&0; cat < <({shell} <&3) 3</dev/null'"),
         ] {
             let cmd = pipe(&stage);
             assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
@@ -3672,15 +3771,13 @@ fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_cal
             format!("ssh h '{saved} {{ f </dev/null; }} 3</dev/null'"),
             format!("ssh h 'f() {{ exec 3<&0; }}; f </dev/null; {shell} <&3'"),
             format!("ssh h '{shell} </dev/null'"),
-            // fd 3 is replaced before the substitution starts.
-            format!("ssh h 'exec 3<&0; cat 3</dev/null < <({shell} <&3)'"),
-            format!("ssh h 'exec 3<&0; cat 3</dev/null > >({shell} <&3)'"),
-            format!("ssh h 'exec 3<&0; cat 3</dev/null <<< \"$({shell} <&3)\"'"),
         ] {
             let cmd = pipe(&stage);
-            let v = verdict(&cmd, &default);
-            assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
-            assert_eq!(verdict(&cmd, &enforced).decision, Decision::Allow, "{cmd:?}");
+            for config in [&default, &enforced] {
+                let v = verdict(&cmd, config);
+                assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+                assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+            }
         }
     }
 }

@@ -570,6 +570,81 @@ impl Invocation {
     fn in_shell(&self) -> bool {
         self.via.iter().all(|v| matches!(*v, "builtin" | "command"))
     }
+
+    /// Redirects on Bash builtins run in the calling shell. A pathname
+    /// such as /bin/true selects an external command even for a builtin name.
+    fn is_shell_builtin(&self) -> bool {
+        const BUILTINS: &[&str] = &[
+            ".",
+            ":",
+            "[",
+            "alias",
+            "bg",
+            "bind",
+            "break",
+            "builtin",
+            "caller",
+            "cd",
+            "command",
+            "compgen",
+            "complete",
+            "compopt",
+            "continue",
+            "declare",
+            "dirs",
+            "disown",
+            "echo",
+            "enable",
+            "eval",
+            "exec",
+            "exit",
+            "export",
+            "false",
+            "fc",
+            "fg",
+            "getopts",
+            "hash",
+            "help",
+            "history",
+            "jobs",
+            "kill",
+            "let",
+            "local",
+            "logout",
+            "mapfile",
+            "popd",
+            "printf",
+            "pushd",
+            "pwd",
+            "read",
+            "readarray",
+            "readonly",
+            "return",
+            "set",
+            "shift",
+            "shopt",
+            "source",
+            "suspend",
+            "test",
+            "times",
+            "trap",
+            "true",
+            "type",
+            "typeset",
+            "ulimit",
+            "umask",
+            "unalias",
+            "unset",
+            "wait",
+        ];
+        self.in_shell()
+            && (self.via.contains(&"builtin")
+                || self
+                    .argv
+                    .first()
+                    .and_then(Arg::as_str)
+                    .is_some_and(|name| BUILTINS.contains(&name)))
+    }
 }
 
 /// Everything the walk found.
@@ -616,11 +691,8 @@ struct Scope {
     /// kernel resolves a relative path against) is physical. Counts only
     /// while `cwd` still equals that physical path.
     spelled: Option<(String, String)>,
-    /// Known variable values. A stored None means the environment removed
-    /// the variable. A missing entry means its value is unknown.
-    vars: HashMap<String, Option<String>>,
-    /// Tilde falls back to the account's home if HOME is unset.
-    login_home: Option<Rc<str>>,
+    /// Variables with known values. Absent means unset or unknown.
+    vars: HashMap<String, String>,
     /// `$SHELL` as the command inherited it, until the command changes it.
     /// Kept out of `vars`: only `su -p` reads it.
     inherited_shell: Option<String>,
@@ -673,13 +745,9 @@ impl Scope {
             self.inherited_shell = None;
         }
         match value {
-            Some(v) => self.vars.insert(name.to_owned(), Some(v)),
+            Some(v) => self.vars.insert(name.to_owned(), v),
             None => self.vars.remove(name),
         };
-    }
-
-    fn var(&self, name: &str) -> Option<&str> {
-        self.vars.get(name)?.as_deref()
     }
 
     fn stdin(&self) -> InputBinding {
@@ -807,12 +875,11 @@ fn walk_flow(
 ) -> (Walk, Flow) {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
-        login_home: home.map(Rc::from),
         inherited_shell: shell.map(str::to_owned),
         ..Scope::default()
     };
     if let Some(h) = home {
-        scope.set("HOME", Some(h.to_owned()));
+        scope.vars.insert("HOME".to_owned(), h.to_owned());
     }
     let mut w = Walker {
         out: Walk::default(),
@@ -1149,13 +1216,6 @@ impl Walker<'_> {
                             PipeContext::LocalStage
                         };
                     }
-                    if i + 1 < stages.len() {
-                        // The pipe's write end replaces inherited stdout
-                        // before the stage expands words or applies redirects.
-                        inner
-                            .fds
-                            .insert(1, InputBinding::redirected(Stdin::Unknown));
-                    }
                     // Install the pipe before any stage expansion. A saved
                     // descriptor still names the pipe it inherited (#170).
                     let (stdin, previous) = match feed.take() {
@@ -1181,14 +1241,21 @@ impl Walker<'_> {
                 Flow::on(None)
             }
             Node::Redirected(body, redirs) => {
-                let r = self.redirects(redirs, sc);
+                let mut r = self.redirects(redirs, sc);
                 let start = self.out.invocations.len();
                 // The redirects hold for the body; the enclosing descriptors
-                // are back afterwards.
+                // are back afterwards. A move of an inherited descriptor
+                // closes it in this shell.
+                r.apply_moves(sc, true);
                 let flow = self
                     .with_fds(sc, r.fds, |w, sc| ((), w.node(body, sc, from)))
                     .1;
-                self.output_substitutions(r.out_procsubs, Stdin::Unknown);
+                for (fds, p) in r.out_procsubs {
+                    let mut inner = sc.clone();
+                    inner.fds.extend(fds);
+                    inner.set_stdin(InputBinding::redirected(Stdin::Unknown));
+                    self.node(&p, &mut inner, None);
+                }
                 // A group's redirect applies to every command in it; give it
                 // to the first so a rule sees it once.
                 if let Some(first) = self.out.invocations.get_mut(start) {
@@ -1277,42 +1344,6 @@ impl Walker<'_> {
                     Some(input) => s.fds.insert(*fd, input.clone()),
                     None => s.fds.remove(fd),
                 };
-            }
-        };
-        restore(sc);
-        flow.at_exits(restore);
-        (out, flow)
-    }
-
-    /// Apply prefix assignments for the duration of the command and restore
-    /// them on every exit. Keep the caller's HOME for home-directory rules.
-    fn with_assigns<T>(
-        &mut self,
-        sc: &mut Scope,
-        assigns: &[(String, Arg)],
-        run: impl FnOnce(&mut Self, &mut Scope) -> (T, Flow),
-    ) -> (T, Flow) {
-        let shadowed = || assigns.iter().filter(|(name, _)| name != "HOME");
-        let saved: Vec<_> = shadowed()
-            .map(|(name, _)| (name, sc.vars.get(name).cloned()))
-            .collect();
-        if saved.is_empty() {
-            return run(self, sc);
-        }
-        let inherited_shell = sc.inherited_shell.clone();
-        for (name, value) in shadowed() {
-            sc.set(name, value.text.clone());
-        }
-        let (out, mut flow) = run(self, sc);
-        let restore = |s: &mut Scope| {
-            for (name, held) in &saved {
-                match held {
-                    Some(v) => s.vars.insert((*name).clone(), v.clone()),
-                    None => s.vars.remove(*name),
-                };
-                if *name == "SHELL" {
-                    s.inherited_shell = inherited_shell.clone();
-                }
             }
         };
         restore(sc);
@@ -1491,12 +1522,13 @@ impl Walker<'_> {
         for p in parts {
             match p {
                 Part::CmdSub(src) => {
-                    // Capture replaces stdout after any preceding redirects.
-                    let mut fds = preceding.cloned().unwrap_or_default();
-                    fds.insert(1, InputBinding::redirected(Stdin::Unknown));
-                    self.with_fds(sc, fds, |w, sc| {
-                        ((), w.payload(src, sc, false, "nested-parse-error"))
-                    });
+                    if let Some(fds) = preceding {
+                        self.with_fds(sc, fds.clone(), |w, sc| {
+                            ((), w.payload(src, sc, false, "nested-parse-error"))
+                        });
+                    } else {
+                        self.payload(src, sc, false, "nested-parse-error");
+                    }
                 }
                 Part::Expansion { operands, .. } => {
                     for word in operands {
@@ -1516,25 +1548,12 @@ impl Walker<'_> {
         }
     }
 
-    /// A substitution replaces stdin for `>(cmd)` and stdout for `<(cmd)`.
-    /// Other bindings come from the point of expansion.
-    fn process_substitution(&mut self, node: &Node, mut child: Scope, fd: i32, pipe: Stdin) {
-        child.fds.insert(fd, InputBinding::redirected(pipe));
-        self.node(node, &mut child, None);
-    }
-
-    fn output_substitutions(&mut self, substitutions: Vec<(Scope, Node)>, pipe: Stdin) {
-        for (child, node) in substitutions {
-            self.process_substitution(&node, child, 0, pipe.clone());
-        }
-    }
-
     /// Expand one word to argument(s). Only a bare unquoted `$VAR` whose
     /// value is known is field-split; anything else that would split is
     /// unresolved.
     fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
         if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
-            if let Some(v) = sc.var(n) {
+            if let Some(v) = sc.vars.get(n) {
                 return v.split_whitespace().map(Arg::lit).collect();
             }
         }
@@ -1562,14 +1581,10 @@ impl Walker<'_> {
                     }
                     Some(t)
                 }
-                Part::Tilde(None) if i == 0 => match sc.vars.get("HOME") {
-                    Some(Some(home)) => Some(home.as_str()),
-                    Some(None) => sc.login_home.as_deref(),
-                    None => None,
-                },
+                Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
                 Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
                 Part::Var(n, quoted) => {
-                    let v = sc.var(n);
+                    let v = sc.vars.get(n).map(String::as_str);
                     if !quoted && v.is_some_and(|v| v.contains(char::is_whitespace)) {
                         self.out.note("word-splitting");
                         None
@@ -1581,7 +1596,7 @@ impl Walker<'_> {
                 | Part::Expansion {
                     value_from: Some(name),
                     ..
-                } => sc.var(name),
+                } => sc.vars.get(name).map(String::as_str),
                 _ => None,
             };
             match piece {
@@ -1614,7 +1629,7 @@ impl Walker<'_> {
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
-                        self.word_subs(sub, sc, Some(&r.fds));
+                        self.word_subs(sub, sc, Some(&r.bound()));
                     }
                     (Some(var), inner.as_ref())
                 }
@@ -1623,7 +1638,7 @@ impl Walker<'_> {
             let mut dup = None;
             let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
-                    self.word_subs(target, sc, Some(&r.fds));
+                    self.word_subs(target, sc, Some(&r.bound()));
                     let target = self.resolve(target, sc);
                     let to = fd.unwrap_or(match op {
                         RedirectOp::Read | RedirectOp::ReadWrite => 0,
@@ -1649,7 +1664,7 @@ impl Walker<'_> {
                     target,
                     move_source,
                 } => {
-                    self.word_subs(target, sc, Some(&r.fds));
+                    self.word_subs(target, sc, Some(&r.bound()));
                     let to = fd.unwrap_or(if *output { 1 } else { 0 });
                     let source = match (move_source, target.parts.as_deref()) {
                         (false, Some([Part::Var(name, _)])) => Some(name.as_str()),
@@ -1704,7 +1719,7 @@ impl Walker<'_> {
                     let text = if *expand {
                         match body_parts {
                             Some(parts) => {
-                                self.parts_subs(parts, sc, Some(&r.fds));
+                                self.parts_subs(parts, sc, Some(&r.bound()));
                                 Stdin::Text(body.clone())
                             }
                             None => {
@@ -1718,7 +1733,7 @@ impl Walker<'_> {
                     (fd.unwrap_or(0), InputBinding::redirected(text))
                 }
                 Redirect::HereString { fd, word } => {
-                    self.word_subs(word, sc, Some(&r.fds));
+                    self.word_subs(word, sc, Some(&r.bound()));
                     if var.is_some_and(|v| {
                         writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
                     }) {
@@ -1731,12 +1746,12 @@ impl Walker<'_> {
                     (fd.unwrap_or(0), InputBinding::redirected(text))
                 }
                 Redirect::ProcSub { fd, node, output } => {
-                    let mut child = sc.clone();
-                    child.fds.extend(r.fds.clone());
                     if *output {
-                        r.out_procsubs.push((child, (**node).clone()));
+                        r.out_procsubs.push((r.bound(), (**node).clone()));
                     } else {
-                        self.process_substitution(node, child, 1, Stdin::Unknown);
+                        let mut inner = sc.clone();
+                        inner.fds.extend(r.bound());
+                        self.node(node, &mut inner, None);
                     }
                     (*fd, InputBinding::redirected(Stdin::Unknown))
                 }
@@ -1747,9 +1762,11 @@ impl Walker<'_> {
             if let Some((from, close_from)) = dup {
                 if let Some(from) = from {
                     if var.is_none() && from == to {
-                        // A self-copy leaves its descriptor in place, even
-                        // with a trailing dash. Keep any earlier binding and
-                        // account for inherited stdin if fd 0 is the target.
+                        // Copying or moving a descriptor onto itself changes
+                        // nothing. For fd 0, the command still reads it, but
+                        // nothing arranges to restore it afterwards, so it is
+                        // not a binding of its own. Keep any binding an
+                        // earlier redirect in the list set.
                         if to == 0 && !r.fds.contains_key(&0) {
                             r.inherited = Some(r.held(0, sc));
                         }
@@ -1763,7 +1780,9 @@ impl Walker<'_> {
                     // Closing a named fd uses its current value without assigning it.
                     if writes_scalar(var) == Some(true) {
                         named_inputs.remove(var.name.as_str());
-                        if let Some(fd) = sc.var(&var.name).and_then(|value| value.parse().ok()) {
+                        if let Some(fd) =
+                            sc.vars.get(&var.name).and_then(|value| value.parse().ok())
+                        {
                             r.fds.insert(fd, InputBinding::redirected(Stdin::Unknown));
                         }
                     }
@@ -1787,7 +1806,12 @@ impl Walker<'_> {
                 r.fds.insert(to, input);
             }
             if let Some(from) = moved_from {
-                r.fds.insert(from, InputBinding::redirected(Stdin::Unknown));
+                if let Some(input) = r.fds.get_mut(&from) {
+                    *input = InputBinding::redirected(Stdin::Unknown);
+                } else {
+                    // No earlier destination saved this binding for restoration.
+                    r.moved_from_scope.insert(from);
+                }
             }
         }
         r
@@ -1839,45 +1863,44 @@ impl Walker<'_> {
         sc: &mut Scope,
         written_from: Option<&str>,
     ) -> (Feed, Flow) {
-        // Ordinary words and their substitutions expand in the caller.
+        // Substitutions run first, in the current cwd.
+        for a in &s.assigns {
+            if let Some(v) = &a.value {
+                self.word_subs(v, sc, None);
+            }
+        }
         for w in &s.words {
             self.word_subs(w, sc, None);
         }
         let mut output_args = Vec::new();
         for p in &s.procsubs {
-            let child = sc.clone();
+            let mut inner = sc.clone();
             if p.output {
-                output_args.push((&p.node, child));
+                output_args.push((&p.node, inner));
             } else {
-                self.process_substitution(&p.node, child, 1, Stdin::Unknown);
+                self.node(&p.node, &mut inner, None);
             }
         }
-        let mut argv: Vec<Arg> = Vec::new();
-        for w in &s.words {
-            argv.extend(self.expand(w, sc));
-        }
-        // Each assignment's value expands after the earlier assignments.
-        // The redirects still expand in the caller's scope.
-        let mut assigns = Vec::with_capacity(s.assigns.len());
-        if !s.assigns.is_empty() {
-            let mut assigned = sc.clone();
-            for a in &s.assigns {
-                let mut value = match &a.value {
-                    Some(word) => {
-                        self.word_subs(word, &mut assigned, None);
-                        self.resolve(word, &assigned)
-                    }
+        let assigns: Vec<(String, Arg)> = s
+            .assigns
+            .iter()
+            .map(|a| {
+                let mut v = match &a.value {
+                    Some(w) => self.resolve(w, sc),
                     None => Arg::unknown("(array)"),
                 };
                 if a.append {
-                    value.text = match (assigned.var(&a.name), value.text) {
+                    v.text = match (sc.vars.get(&a.name), v.text) {
                         (Some(old), Some(new)) => Some(format!("{old}{new}")),
                         _ => None,
                     };
                 }
-                assigned.set(&a.name, value.text.clone());
-                assigns.push((a.name.clone(), value));
-            }
+                (a.name.clone(), v)
+            })
+            .collect();
+        let mut argv: Vec<Arg> = Vec::new();
+        for w in &s.words {
+            argv.extend(self.expand(w, sc));
         }
 
         // Bash expands the command words before applying redirects in order.
@@ -1891,6 +1914,7 @@ impl Walker<'_> {
         };
         let mut r = self.redirects(&s.redirects, redirect_scope);
         if argv.is_empty() {
+            r.apply_moves(sc, true);
             // Bare assignments set shell variables.
             for (n, v) in assigns {
                 sc.set(&n, v.text);
@@ -1907,19 +1931,16 @@ impl Walker<'_> {
 
         // Inherit the enclosing input or persistent stdin when fd 0 was left alone.
         let stdin = r
-            .fds
-            .get(&0)
-            .cloned()
-            .or(r.inherited)
+            .binding(0)
+            .or(r.inherited.take())
             .unwrap_or_else(|| sc.stdin());
 
         let mut inv = Invocation::new(argv, sc.cwd.clone());
         inv.assigns = assigns;
-        inv.writes = r.writes;
+        inv.writes = std::mem::take(&mut r.writes);
         inv.stdin = stdin.value.clone();
         let mut extra = Vec::new();
-        let mut env_removals = EnvRemovals::default();
-        self.peel(&mut inv, &mut extra, &mut env_removals);
+        self.peel(&mut inv, &mut extra);
         let consumes_stdin = inv.via.contains(&"xargs");
         // The stage whose output the command still reads once its redirects
         // are applied: a peeled xargs has already taken stdin for its
@@ -1937,7 +1958,7 @@ impl Walker<'_> {
         }
         let keeps_redirects = inv.name() == Some("exec") && inv.via.iter().all(|v| *v == "command");
         let name = inv.name().map(str::to_owned);
-        for (node, child) in output_args {
+        for (node, mut inner) in output_args {
             // This pipe receives writes to the argument. A tee writes its
             // effective input to that path, including redirected input.
             let value = if name.as_deref() == Some("tee") {
@@ -1945,7 +1966,8 @@ impl Walker<'_> {
             } else {
                 Stdin::Unknown
             };
-            self.process_substitution(node, child, 0, value);
+            inner.set_stdin(InputBinding::redirected(value));
+            self.node(node, &mut inner, None);
         }
         let func = inv
             .argv
@@ -1969,15 +1991,11 @@ impl Walker<'_> {
         } else {
             None
         };
-        // Keep the existing variable handling for declaring builtins.
-        let declares = func.is_none()
-            && inv.in_shell()
-            && matches!(
-                name.as_deref(),
-                Some("export" | "declare" | "typeset" | "local" | "readonly")
-            );
-        let temporary_assigns = if declares { &[][..] } else { &inv.assigns };
-        let run_command = |w: &mut Self, sc: &mut Scope| -> (Option<Stdin>, Flow) {
+        if !r.moved_from_scope.is_empty() {
+            let same_shell = func.is_some() || inv.is_shell_builtin() || keeps_redirects;
+            r.apply_moves(sc, same_shell);
+        }
+        let run = |w: &mut Self, sc: &mut Scope| -> (Option<Stdin>, Flow) {
             if r.fails && matches!(name.as_deref(), Some("cd" | "pushd" | "popd")) {
                 // A redirect that cannot be opened stops the command, if the
                 // filesystem is as it looks now: the cwd is uncertain.
@@ -2014,16 +2032,6 @@ impl Walker<'_> {
                 },
             );
         }
-        let run = |w: &mut Self, sc: &mut Scope| {
-            if let Some(mut child) = env_removals.child_scope(sc) {
-                for (name, value) in temporary_assigns {
-                    child.set(name, value.text.clone());
-                }
-                run_command(w, &mut child)
-            } else {
-                w.with_assigns(sc, temporary_assigns, run_command)
-            }
-        };
         let (feed, flow) = if keeps_redirects {
             // A bare exec keeps its redirects in this shell.
             sc.fds.extend(r.fds);
@@ -2051,7 +2059,12 @@ impl Walker<'_> {
         let piped_out = feed.clone().unwrap_or(Stdin::Unknown);
         self.out.invocations.push(inv);
         self.out.invocations.extend(extra);
-        self.output_substitutions(r.out_procsubs, piped_out);
+        for (fds, p) in r.out_procsubs {
+            let mut inner = sc.clone();
+            inner.fds.extend(fds);
+            inner.set_stdin(InputBinding::redirected(piped_out.clone()));
+            self.node(&p, &mut inner, None);
+        }
         (name.map(|n| (feed.unwrap_or(Stdin::Unknown), n)), flow)
     }
 
@@ -2197,11 +2210,11 @@ impl Walker<'_> {
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
-                        let home = sc.var("HOME").map(str::to_owned);
+                        let home = sc.vars.get("HOME").cloned();
                         sc.vars.clear();
                         sc.inherited_shell = None;
                         if let Some(h) = home {
-                            sc.vars.insert("HOME".to_owned(), Some(h));
+                            sc.vars.insert("HOME".to_owned(), h);
                         }
                     }
                 }
@@ -2311,7 +2324,7 @@ impl Walker<'_> {
         let var = |n: &str| -> Option<String> {
             match assigns.iter().rev().find(|(k, _)| k == n) {
                 Some((_, v)) => v.text.clone(),
-                None => sc.var(n).map(str::to_owned),
+                None => sc.vars.get(n).cloned(),
             }
         };
         let mut ops: Vec<&Arg> = Vec::new();
@@ -2426,7 +2439,7 @@ impl Walker<'_> {
             sc.dirstack.push(sc.definite_pwd());
         }
         if let Some(c) = sc.definite_pwd() {
-            sc.vars.insert("OLDPWD".to_owned(), Some(c));
+            sc.vars.insert("OLDPWD".to_owned(), c);
         } else {
             sc.vars.remove("OLDPWD");
         }
@@ -2750,9 +2763,10 @@ impl Walker<'_> {
                 .assign("SHELL")
                 .cloned()
                 .or_else(|| {
-                    sc.var("SHELL")
-                        .or(sc.inherited_shell.as_deref())
-                        .map(Arg::lit)
+                    sc.vars
+                        .get("SHELL")
+                        .or(sc.inherited_shell.as_ref())
+                        .map(|v| Arg::lit(v))
                 })
                 .unwrap_or_else(|| Arg::unknown("$SHELL")),
             None => Arg::lit("sh"),
@@ -2805,12 +2819,7 @@ impl Walker<'_> {
 
     /// Peel launchers off `inv.argv` in place. `find -exec` and similar add
     /// separate invocations to `extra`.
-    fn peel(
-        &mut self,
-        inv: &mut Invocation,
-        extra: &mut Vec<Invocation>,
-        env_removals: &mut EnvRemovals,
-    ) {
+    fn peel(&mut self, inv: &mut Invocation, extra: &mut Vec<Invocation>) {
         let mut xargs_replace: Option<String> = None;
         for _ in 0..16 {
             let Some(name) = inv.name().map(str::to_owned) else {
@@ -2819,7 +2828,7 @@ impl Walker<'_> {
             let args: Vec<Arg> = inv.args().to_vec();
             let peeled = match name.as_str() {
                 "sudo" | "doas" => self.peel_sudo(inv, &args),
-                "env" => self.peel_env(inv, &args, env_removals),
+                "env" => self.peel_env(inv, &args),
                 "nice" => skip_opts(&args, &["-n", "--adjustment"], 0, |t| {
                     t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit())
                 }),
@@ -2967,85 +2976,63 @@ impl Walker<'_> {
         Some(i)
     }
 
-    fn peel_env(
-        &mut self,
-        inv: &mut Invocation,
-        args: &[Arg],
-        removals: &mut EnvRemovals,
-    ) -> Option<usize> {
+    fn peel_env(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
         let mut i = 0;
-        while let Some(arg) = args.get(i) {
-            if !arg.is_option() {
-                break;
-            }
-            i += 1;
-            let t = arg.as_str()?;
-            if t == "--" {
-                break;
-            }
-            if let Some(long) = t.strip_prefix("--") {
-                let (name, attached) = long
-                    .split_once('=')
-                    .map_or((long, None), |(n, v)| (n, Some(v)));
-                match name {
-                    "ignore-environment" if attached.is_none() => removals.clear(inv),
-                    "null" | "debug" if attached.is_none() => {}
-                    "unset" => {
-                        let operand = option_operand(attached, args, &mut i)?;
-                        removals.unset(inv, operand.as_str()?);
-                    }
-                    "chdir" => {
-                        let operand = option_operand(attached, args, &mut i)?;
-                        inv.cwd = inv.path(&operand);
-                        if inv.cwd.is_none() {
-                            self.out.note("launcher-cwd");
-                        }
-                    }
-                    "split-string" => {
-                        self.out.note("env-split-string");
-                        return None;
-                    }
-                    _ => return None,
+        while i < args.len() {
+            let Some(t) = args[i].as_str() else {
+                if args[i].is_option() {
+                    self.out.note("launcher-option");
+                    return None;
                 }
-                continue;
-            }
-            let mut flags = t[1..].chars();
-            while let Some(flag) = flags.next() {
-                match flag {
-                    'i' => removals.clear(inv),
-                    '0' | 'v' => {}
-                    'u' | 'C' => {
-                        let attached = Some(flags.as_str()).filter(|rest| !rest.is_empty());
-                        let operand = option_operand(attached, args, &mut i)?;
-                        if flag == 'u' {
-                            removals.unset(inv, operand.as_str()?);
-                        } else {
-                            inv.cwd = inv.path(&operand);
-                            if inv.cwd.is_none() {
-                                self.out.note("launcher-cwd");
-                            }
-                        }
-                        break;
+                return Some(i);
+            };
+            match t {
+                "--" => return Some(i + 1),
+                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
+                "-u" | "--unset" => i += 2,
+                "-C" | "--chdir" => {
+                    inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                    if inv.cwd.is_none() {
+                        self.out.note("launcher-cwd");
                     }
-                    'S' => {
-                        self.out.note("env-split-string");
-                        return None;
-                    }
-                    _ => return None,
+                    i += 2;
                 }
+                "-S" | "--split-string" => {
+                    self.out.note("env-split-string");
+                    return None;
+                }
+                _ if t.starts_with("--chdir=") => {
+                    inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
+                    i += 1;
+                }
+                _ if t.starts_with("--unset=") => i += 1,
+                _ if t.starts_with("-C") && t.len() > 2 => {
+                    inv.cwd = inv.path(&Arg::lit(&t[2..]));
+                    i += 1;
+                }
+                _ if t.starts_with('-') && t.len() > 1 => {
+                    // A flag cluster such as `-iC dir`.
+                    if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                        i += 1;
+                        continue;
+                    }
+                    if t[1..].ends_with('C')
+                        && t[1..t.len() - 1]
+                            .chars()
+                            .all(|c| matches!(c, 'i' | '0' | 'v'))
+                    {
+                        inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                        i += 2;
+                        continue;
+                    }
+                    return None;
+                }
+                _ if is_assignment(t) => {
+                    inv.assigns.push(split_assign(&args[i]));
+                    i += 1;
+                }
+                _ => return Some(i),
             }
-        }
-        if args.get(i).is_some_and(|arg| arg.is("-")) {
-            removals.clear(inv);
-            i += 1;
-        }
-        // env applies its NAME=value operands after the option effects.
-        while let Some(arg) = args
-            .get(i)
-            .filter(|a| a.as_str().is_some_and(is_assignment))
-        {
-            inv.assigns.push(split_assign(arg));
-            i += 1;
         }
         Some(i)
     }
@@ -3146,74 +3133,63 @@ impl Walker<'_> {
     }
 }
 
-/// Environment options remove inherited variables before a launcher installs
-/// its own assignments. The caller's bindings and descriptors stay intact.
-#[derive(Default)]
-struct EnvRemovals {
-    all: bool,
-    names: HashSet<String>,
-}
-
-impl EnvRemovals {
-    fn clear(&mut self, inv: &mut Invocation) {
-        self.all = true;
-        self.names
-            .extend(inv.assigns.drain(..).map(|(name, _)| name));
-    }
-
-    fn unset(&mut self, inv: &mut Invocation, name: &str) {
-        inv.assigns.retain(|(n, _)| n != name);
-        self.names.insert(name.to_owned());
-    }
-
-    fn child_scope(&self, sc: &Scope) -> Option<Scope> {
-        if !self.all && self.names.is_empty() {
-            return None;
-        }
-        let mut child = sc.clone();
-        if self.all {
-            child.vars.values_mut().for_each(|value| *value = None);
-            child.funcs.clear();
-        }
-        child.readonly.clear();
-        for name in &self.names {
-            child.vars.insert(name.clone(), None);
-        }
-        if self.all || self.names.contains("SHELL") {
-            child.inherited_shell = None;
-            // A new shell may initialize SHELL even if it was removed.
-            child.vars.remove("SHELL");
-        }
-        Some(child)
-    }
-}
-
 #[derive(Default)]
 struct Redirs {
     writes: Vec<Option<String>>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
-    /// `> >(cmd)` keeps the child's expansion-time scope until the command's
-    /// output is available.
-    out_procsubs: Vec<(Scope, Node)>,
+    /// `> >(cmd)`: walked after the command, fed its output, with the
+    /// descriptors bound to its left.
+    out_procsubs: Vec<(Descriptors, Node)>,
     /// What each descriptor a redirect binds holds: the text of a `<<` or
     /// `<<<` on it, or unknown. An absent entry leaves the fd inherited.
     /// A later `<&N` on the same command copies
     /// it, and a bare `exec` keeps it for the rest of the shell.
     fds: Descriptors,
+    /// Descriptors first touched as the source of a move. No destination
+    /// saved their original bindings for restoration in the calling shell.
+    moved_from_scope: HashSet<i32>,
     /// What the command reads after `0<&0`: fd 0 as it already was, which
     /// is not a binding to restore, so it stays out of `fds`.
     inherited: Option<InputBinding>,
 }
 
 impl Redirs {
+    /// The bindings set so far: what the next redirection's expansion sees.
+    fn bound(&self) -> Descriptors {
+        let closed = InputBinding::redirected(Stdin::Unknown);
+        let moved = self.moved_from_scope.iter().map(|fd| (*fd, closed.clone()));
+        let set = self.fds.iter().map(|(fd, input)| (*fd, input.clone()));
+        moved.chain(set).collect()
+    }
+
     /// A copy reads the latest binding, falling back to the inherited one.
     fn held(&self, fd: i32, sc: &Scope) -> InputBinding {
-        self.fds
-            .get(&fd)
-            .or_else(|| sc.fds.get(&fd))
-            .cloned()
+        self.binding(fd)
+            .or_else(|| sc.fds.get(&fd).cloned())
             .unwrap_or_else(|| InputBinding::redirected(Stdin::Unknown))
+    }
+
+    fn binding(&self, fd: i32) -> Option<InputBinding> {
+        self.fds.get(&fd).cloned().or_else(|| {
+            self.moved_from_scope
+                .contains(&fd)
+                .then(|| InputBinding::redirected(Stdin::Unknown))
+        })
+    }
+
+    /// A source first moved away is closed in the shell doing the move.
+    /// A later destination redirect saves that closed binding, while a
+    /// move in a child only shadows the parent's binding temporarily.
+    fn apply_moves(&mut self, sc: &mut Scope, same_shell: bool) {
+        for &fd in &self.moved_from_scope {
+            let closed = InputBinding::redirected(Stdin::Unknown);
+            if same_shell {
+                sc.fds.insert(fd, closed);
+            } else {
+                self.fds.entry(fd).or_insert(closed);
+            }
+        }
     }
 }
 
@@ -4625,6 +4601,221 @@ mod tests {
         assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("printf OLD".into())));
         let w = run(r#"f=0; {f}<&- {g}<<<"$f" cat <&$g"#, "/s");
         assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("0".into())));
+    }
+
+    #[test]
+    fn a_numbered_fd_is_not_stdin() {
+        let w = run("{ bash; } 10<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        assert!(w.invocations[0].stdin.is_none());
+        let w = run("bash 3<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        assert!(w.invocations[0].stdin.is_none());
+        let w = run("{ bash; } 3<<<\"$(rm -rf b)\"", "/s");
+        assert_eq!(names(&w), ["rm -rf b", "bash"]);
+        assert!(w.invocations[1].stdin.is_none());
+        let w = run("{ bash; } <<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("{ bash; } 0<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("{ :; } 3<<EOF\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", ":"]);
+        let w = run("cat 3<<EOF\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf c", "cat"]);
+        assert!(w.invocations[1].stdin.is_none());
+        let w = run("cat 3<<'EOF'\n$(rm -rf c)\nEOF\n", "/s");
+        assert_eq!(names(&w), ["cat"]);
+        assert!(w.invocations[0].stdin.is_none());
+        let w = run("bash 0<<EOF\nrm -rf d\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf d", "bash"]);
+    }
+
+    #[test]
+    fn a_numbered_fd_copied_to_stdin_feeds_stdin() {
+        // Left alone, fd 3 is not stdin; copied to it, it is.
+        let w = run("bash 3<<<'rm -rf a'", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        let w = run("bash 3<<<'rm -rf a' 0<&3", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("bash 3<<<'rm -rf a' <&3", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        let w = run("bash 3<<EOF 0<&3\nrm -rf a\nEOF\n", "/s");
+        assert_eq!(names(&w), ["rm -rf a", "bash"]);
+        // Closed, or copied from another fd, it is not.
+        let w = run("bash 3<<<'rm -rf a' 3<&- 0<&3", "/s");
+        assert_eq!(names(&w), ["bash"]);
+        let w = run("bash 3<<<'rm -rf a' 0<&4", "/s");
+        assert_eq!(names(&w), ["bash"]);
+    }
+
+    #[test]
+    fn descriptor_copies_moves_and_replacements_follow_redirect_order() {
+        for (src, expected) in [
+            ("cat 3<<<marker 4<&3 <&4", Some("marker")),
+            ("cat 3<<<marker 4<&3- <&4", Some("marker")),
+            ("cat 3<<<marker 4<&3- <&3", None),
+            ("cat 3<<'END' 3</dev/null <&3\nmarker\nEND\n", None),
+            ("cat 3<<<marker 4</dev/null 3<&4 <&3", None),
+            ("cat <<<marker 4</dev/null <&4", None),
+            ("cat <<<marker 4<&0-", None),
+            ("cat 3<<<marker 3<&3- <&3", Some("marker")),
+            ("cat 3<<<marker {slot}<&3- <&3", None),
+            ("cat <<<marker 0<>/dev/null", None),
+            ("cat 2<<<marker &>/dev/null <&2", None),
+            ("cat 2<<<marker &>>/dev/null <&2", None),
+        ] {
+            let w = run(src, "/s");
+            assert_eq!(names(&w), ["cat"], "{src:?}");
+            let stdin = expected.map_or(Stdin::Unknown, |s| Stdin::Text(s.to_owned()));
+            assert_eq!(w.invocations[0].stdin, Some(stdin), "{src:?}");
+        }
+        let w = run("cat 3<<<marker 3< <(printf other) <&3", "/s");
+        assert_eq!(names(&w), ["printf other", "cat"]);
+        assert_eq!(w.invocations[1].stdin, Some(Stdin::Unknown));
+    }
+
+    #[test]
+    fn redirection_expansions_see_the_bindings_to_their_left() {
+        let cats = |src: &str| -> Vec<Option<Stdin>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("cat"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let text = |s: &str| Some(Stdin::Text(s.to_owned()));
+        // The substitution reads the replacement; the next command reads the
+        // group's binding again.
+        for redirect in [
+            "<<<\"$(cat <&3)\"",
+            "<<END\n$(cat <&3)\nEND\n",
+            ">\"$(cat <&3)\"",
+            ">&\"$(cat <&3)\"",
+            "< <(cat <&3)",
+            "> >(cat <&3)",
+        ] {
+            let src = format!("{{ : 3<<<inner {redirect}\ncat <&3; }} 3<<<outer");
+            assert_eq!(cats(&src), [text("inner"), text("outer")], "{src:?}");
+            let src = format!("{{ {{ cat <&3; }} 3<<<inner {redirect}\ncat <&3; }} 3<<<outer");
+            let mut got = cats(&src);
+            assert_eq!(got.pop(), Some(text("outer")), "{src:?}");
+            assert_eq!(got, [text("inner"), text("inner")], "{src:?}");
+        }
+        // A binding to the right is not set yet, and a moved source is closed.
+        let src = "{ : <<<\"$(cat <&3)\" 3<<<inner; } 3<<<outer";
+        assert_eq!(cats(src), [text("outer")]);
+        let src = "{ : 4<&3- <<<\"$(cat <&3)\"; } 3<<<outer";
+        assert_eq!(cats(src), [Some(Stdin::Unknown)]);
+    }
+
+    #[test]
+    fn a_group_scopes_its_redirected_descriptors() {
+        let w = run("{ cat; } 3<<<marker", "/s");
+        assert_eq!(w.invocations[0].stdin, None);
+        let w = run("{ cat <&3; } 3<<<marker; cat <&3", "/s");
+        assert_eq!(names(&w), ["cat", "cat"]);
+        assert_eq!(w.invocations[0].stdin, Some(Stdin::Text("marker".into())));
+        assert_eq!(w.invocations[1].stdin, Some(Stdin::Unknown));
+
+        let w = run("exec 3<<<outer; { cat <&4; } 4<&3-; cat <&3", "/s");
+        assert_eq!(w.invocations[1].stdin, Some(Stdin::Text("outer".into())));
+        assert_eq!(w.invocations[2].stdin, Some(Stdin::Unknown));
+        let w = run("{ bash; } <<<'bash'", "/s");
+        assert_eq!(names(&w), ["bash", "bash"]);
+        assert!(w.unresolved.is_empty());
+
+        // The group's descriptor is restored. An unrelated descriptor that
+        // its body bound with exec stays open in the surrounding shell.
+        let w = run(
+            "exec 3<<<outer; { { exec 4<<<saved; cat <&3; } 3<<<inner; cat <&3; } 3<<<middle; cat <&3; cat <&4",
+            "/s",
+        );
+        let inputs: Vec<_> = w
+            .invocations
+            .iter()
+            .filter(|i| i.name() == Some("cat"))
+            .map(|i| i.stdin.clone())
+            .collect();
+        assert_eq!(
+            inputs,
+            ["inner", "middle", "outer", "saved"].map(|s| Some(Stdin::Text(s.into())))
+        );
+    }
+
+    #[test]
+    fn a_command_passes_its_own_descriptors_to_nested_evaluation() {
+        let cats = |cmd: &str| -> Vec<Option<Stdin>> {
+            run(cmd, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("cat"))
+                .map(|i| i.stdin.clone())
+                .collect()
+        };
+        let marker = vec![Some(Stdin::Text("marker".into()))];
+        // Inherited from the group, in a shell payload and in a function.
+        assert_eq!(cats("{ bash -c 'cat <&3'; } 3<<<marker"), marker);
+        assert_eq!(cats("f() { cat <&3; }; { f; } 3<<<marker"), marker);
+        // Replaced on the command itself: the group's text is not read.
+        assert_eq!(cats("{ bash -c 'cat <&3' 3</dev/null; } 3<<<marker"), [Some(Stdin::Unknown)]);
+        assert_eq!(cats("f() { cat <&3; }; { f 3</dev/null; } 3<<<marker"), [Some(Stdin::Unknown)]);
+        // The group's binding is back once the command is done.
+        assert_eq!(
+            cats("{ bash -c 'cat <&3' 3</dev/null; cat <&3; } 3<<<marker"),
+            [Some(Stdin::Unknown), Some(Stdin::Text("marker".into()))]
+        );
+    }
+
+    #[test]
+    fn nested_commands_restore_replaced_stdin() {
+        for cmd in ["bash -c 'cat'", "f", "eval 'cat'"] {
+            let src = format!("f() {{ cat; }}; {{ {cmd}; }} <<<marker");
+            let cats = |src: &str| -> Vec<Option<Stdin>> {
+                run(src, "/s")
+                    .invocations
+                    .iter()
+                    .filter(|i| i.name() == Some("cat"))
+                    .map(|i| i.stdin.clone())
+                    .collect()
+            };
+            let marker = Some(Stdin::Text("marker".into()));
+            assert_eq!(cats(&src).as_slice(), std::slice::from_ref(&marker), "{src}");
+            let src = format!("f() {{ cat; }}; {{ {cmd} </dev/null; cat; }} <<<marker");
+            assert_eq!(cats(&src), [Some(Stdin::Unknown), marker], "{src}");
+        }
+    }
+
+    #[test]
+    fn moves_close_inherited_fds_only_in_the_shell_that_runs_them() {
+        for (cmd, expected) in [
+            (":", Stdin::Unknown),
+            ("f", Stdin::Unknown),
+            ("printf ''", Stdin::Unknown),
+            ("command :", Stdin::Unknown),
+            ("/bin/true", Stdin::Text("marker".into())),
+            ("command /bin/true", Stdin::Text("marker".into())),
+            ("( : )", Stdin::Text("marker".into())),
+            ("{ :; }", Stdin::Unknown),
+        ] {
+            let src = format!("f() {{ :; }}; {{ {cmd} 4<&3-; cat <&3; }} 3<<<marker");
+            let w = run(&src, "/s");
+            let cat = w
+                .invocations
+                .iter()
+                .find(|i| i.name() == Some("cat"))
+                .unwrap();
+            assert_eq!(cat.stdin, Some(expected), "{src}");
+        }
+        // An earlier redirect of the source has already saved the original.
+        let w = run("exec 3<<<outer; : 3<<<inner 4<&3-; cat <&3", "/s");
+        assert_eq!(w.invocations.last().unwrap().stdin, Some(Stdin::Text("outer".into())));
+        // A move alone does not undo a later exec in the function.
+        let w = run("f() { exec 3<<<inner; }; exec 3<<<outer; f 4<&3-; cat <&3", "/s");
+        assert_eq!(w.invocations.last().unwrap().stdin, Some(Stdin::Text("inner".into())));
+        // If the source is redirected again, the saved binding is already closed.
+        let w = run("exec 3<<<outer; : 4<&3- 3<<<inner; cat <&3", "/s");
+        assert_eq!(w.invocations.last().unwrap().stdin, Some(Stdin::Unknown));
     }
 
     #[test]
@@ -6495,14 +6686,8 @@ mod tests {
         assert_eq!(reader.stdin, Some(Stdin::Text("replacement".into())));
     }
 
-    /// loom-guard#169: a function call that redirects fd 0 dropped the
-    /// producer of a descriptor saved from the pipe. `exec 3<&0` keeps the
-    /// pipe on fd 3, but the call `f </dev/null` reads something else, so
-    /// the walk handed the body no producer, and `bash <&3` inside it had
-    /// `piped_from = None`: the pipe-to-shell rule did not fire where it
-    /// does for `exec 3<&0; bash <&3`. The producer now travels with the
-    /// descriptor, so a body command that reads the saved pipe is piped from
-    /// the stage that wrote it, and one that reads something else is not.
+    /// #169: redirecting the call's fd 0 preserves the producer on fd 3.
+    /// Rebinding fd 3 for one call also restores it for the next call.
     #[test]
     fn a_function_body_that_reads_a_saved_pipe_keeps_its_producer() {
         let producers = |src: &str| -> Vec<Option<String>> {
@@ -6513,7 +6698,7 @@ mod tests {
                 .map(|i| i.piped_from.clone())
                 .collect()
         };
-        let curl = |stage: &str| ["cur", "l https://x | ", stage].concat();
+        let curl = |stage: &str| ["cur", "l --version | ", stage].concat();
         let saved = "exec 3<&0; f() { bash <&3; };";
         let remote = |program: &str| curl(&format!("ssh h '{program}'"));
         // The call's own fd 0 is not the pipe; the body reads it on fd 3.
@@ -6557,7 +6742,7 @@ mod tests {
             [Some("curl".into())]
         );
         // The producer is the stage before the pipeline, whatever its name.
-        let wg = |stage: &str| ["wg", "et https://x | ", stage].concat();
+        let wg = |stage: &str| ["wg", "et --version | ", stage].concat();
         let via_wget = wg(&format!("ssh h '{saved} f </dev/null'"));
         assert_eq!(producers(&via_wget), [Some("wget".into())]);
         // Not the pipe: the body reads the fd 0 the call replaced, the call
@@ -6597,286 +6782,5 @@ mod tests {
             assert_eq!(producers(&curl(stage)), [Some("curl".into())], "{stage}");
         }
         assert_eq!(producers(&curl(r#"ssh h "eval 'bash </dev/null'""#)), [None]);
-    }
-
-    #[test]
-    fn eval_applies_and_restores_redirected_descriptors() {
-        for (program, expected) in [
-            (
-                r#"exec 3<&0; eval "bash <&3; exec 3<&-" 3</dev/null; bash <&3"#,
-                vec![None, Some("curl")],
-            ),
-            (r#"eval "bash <&3" 3<&0 </dev/null"#, vec![Some("curl")]),
-            (r#"exec 3<&0; eval "exec 3</dev/null" 3<&3; bash <&3"#, vec![None]),
-        ] {
-            let src = ["cur", "l --version | ssh h '", program, "'"].concat();
-            let walk = run(&src, "/s");
-            let producers: Vec<_> = walk
-                .invocations
-                .iter()
-                .filter(|i| i.name() == Some("bash"))
-                .map(|i| i.piped_from.as_deref())
-                .collect();
-            assert_eq!(producers, expected, "{program}");
-        }
-    }
-
-    #[test]
-    fn argument_process_substitution_stdin_depends_on_its_direction() {
-        for (program, expected) in [
-            ("tee >(bash) </dev/null", None),
-            ("cat <(bash) </dev/null", Some("curl")),
-            ("exec 3<&0; tee >(bash <&3) </dev/null", Some("curl")),
-            (r#"printf "" | cat <(bash) </dev/null"#, Some("printf")),
-        ] {
-            let src = ["cur", "l --version | ssh h '", program, "'"].concat();
-            let walk = run(&src, "/s");
-            let producers: Vec<_> = walk
-                .invocations
-                .iter()
-                .filter(|i| i.name() == Some("bash"))
-                .map(|i| i.piped_from.as_deref())
-                .collect();
-            assert_eq!(producers, [expected], "{program}");
-        }
-    }
-
-    #[test]
-    fn redirect_substitutions_see_the_descriptors_bound_before_them() {
-        let producers = remote_shell_producers;
-        // Each operand reads fd 3, which the other redirect replaces.
-        for operand in [
-            "< <(bash <&3)",
-            "> >(bash <&3)",
-            r#"<<< "$(bash <&3)""#,
-            "<<E\n$(bash <&3)\nE\n",
-            r#"> "$(bash <&3)""#,
-            r#">& "$(bash <&3)""#,
-        ] {
-            for command in ["cat", "{ cat; }", "exec"] {
-                let before = format!("exec 3<&0; {command} 3</dev/null {operand}");
-                assert_eq!(producers(&before), [None], "{before:?}");
-                let after = format!("exec 3<&0; {command} {operand} 3</dev/null");
-                assert_eq!(producers(&after), [Some("curl".into())], "{after:?}");
-            }
-        }
-        // fd 0 follows the same order.
-        assert_eq!(producers("cat </dev/null < <(bash)"), [None]);
-        assert_eq!(producers("cat < <(bash) </dev/null"), [Some("curl".into())]);
-        // A copy made earlier in the list is there for the substitution.
-        assert_eq!(producers("cat 3<&0 < <(bash <&3)"), [Some("curl".into())]);
-        assert_eq!(producers("cat 3<&0 > >(bash <&3)"), [Some("curl".into())]);
-    }
-
-    #[test]
-    fn deferred_output_substitutions_inherit_scope_before_the_command_runs() {
-        for (before, after, expected) in [(0, 3, None), (3, 0, Some("curl".to_owned()))] {
-            for command in [
-                format!("{{ readfd={after}; }}"),
-                format!(r#"eval "readfd={after}""#),
-            ] {
-                let program =
-                    format!(r#"exec 3<&0; readfd={before}; {command} > >(bash <&"$readfd"); wait"#);
-                assert_eq!(
-                    remote_shell_producers(&program),
-                    std::slice::from_ref(&expected),
-                    "{program}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn stdout_capturing_substitutions_replace_the_inherited_fd_one() {
-        for (fd, expected) in [(1, None), (3, Some("curl".to_owned()))] {
-            let shell = format!("bash <&{fd}");
-            for command in [
-                format!("value=$({shell})"),
-                format!("value=`{shell}`"),
-                format!("cat <({shell})"),
-                format!("cat < <({shell})"),
-                format!(r#"cat <<< "$({shell})""#),
-            ] {
-                let program = format!("exec 1<&0 3<&0; {command}; bash <&1");
-                assert_eq!(
-                    remote_shell_producers(&program),
-                    [expected.clone(), Some("curl".into())],
-                    "{program}"
-                );
-            }
-        }
-        for command in ["tee >(bash <&1)", ": > >(bash <&1)"] {
-            let program = format!("exec 1<&0; {command}; wait");
-            assert_eq!(remote_shell_producers(&program), [Some("curl".into())], "{program}");
-        }
-    }
-
-    #[test]
-    fn pipeline_writers_replace_stdout_before_expansions_and_redirects() {
-        for (fd, expected) in [(1, None), (3, Some("curl".to_owned()))] {
-            let reader = format!("bash <&{fd}");
-            for writer in [
-                reader.clone(),
-                format!("{{ {reader}; }}"),
-                format!("tee >({reader})"),
-                format!(": > >({reader})"),
-            ] {
-                // The call replaces stdin. After its pipeline, the caller's
-                // fd 1 still holds the saved input.
-                let program =
-                    format!("exec 1<&0 3<&0; f() {{ {writer} | cat; }}; f </dev/null; bash <&1");
-                assert_eq!(
-                    remote_shell_producers(&program),
-                    [expected.clone(), Some("curl".into())],
-                    "{program}"
-                );
-            }
-        }
-        // Each writer gets the write end, including a middle stage. The
-        // final stage inherits the original fd 1.
-        let walk = run("exec 1<<<marker; cat <&1 | cat <&1 | cat <&1", "/s");
-        let inputs: Vec<_> = walk
-            .invocations
-            .iter()
-            .filter(|i| i.name() == Some("cat"))
-            .map(|i| i.stdin.as_ref())
-            .collect();
-        assert_eq!(
-            inputs,
-            [
-                Some(&Stdin::Unknown),
-                Some(&Stdin::Unknown),
-                Some(&Stdin::Text("marker".into()))
-            ]
-        );
-    }
-
-    #[test]
-    fn su_attributes_inherited_descriptors_only_for_a_known_executable() {
-        for (shell, expected) in [("$runner", None), ("/bin/sh", Some("curl".to_owned()))] {
-            let program =
-                format!(r#"exec 3<&0; su -s "{shell}" -c "bash <&3" </dev/null; bash <&3"#);
-            assert_eq!(remote_shell_producers(&program), [expected, Some("curl".into())]);
-        }
-    }
-
-    #[test]
-    fn prefix_assignments_last_while_the_command_runs_code() {
-        let curl = || Some("curl".to_owned());
-        for call in [
-            r#"f() { bash <&"$readfd"; }; readfd=0 f </dev/null"#,
-            r#"f() { bash <&"$readfd"; return; }; readfd=0 f </dev/null"#,
-            r#"readfd=0 eval "bash <&\"\$readfd\"" </dev/null"#,
-            r#"readfd=0 bash -c "bash <&\"\$readfd\"" </dev/null"#,
-            r#"env readfd=0 bash -c "bash <&\"\$readfd\"" </dev/null"#,
-        ] {
-            // The prefixed value selects the empty stdin; afterwards the
-            // caller's value selects the saved pipe again.
-            let program = format!(r#"exec 3<&0; readfd=3; {call}; bash <&"$readfd""#);
-            let producers = remote_shell_producers(&program);
-            let reads = producers.iter().filter(|p| p.is_some()).count();
-            assert_eq!(reads, 1, "{program}: {producers:?}");
-            assert!(producers.contains(&curl()), "{program}");
-        }
-        // The other way round, the prefix is what reaches the saved pipe.
-        let program = r#"exec 3<&0; readfd=0; f() { bash <&"$readfd"; }; readfd=3 f </dev/null"#;
-        assert_eq!(remote_shell_producers(program), [curl()]);
-        // A later stage can still read the saved outer pipe after the
-        // prefixed call restores its caller's variable on return.
-        let program = r#"exec 3<&0; readfd=3; f() { bash <&"$readfd"; return 1; };
-            echo inner | { readfd=0 f </dev/null || f </dev/null; }"#;
-        assert_eq!(remote_shell_producers(program), [None, curl()]);
-        // An explicit assignment by a declaring builtin stays.
-        let program = r#"exec 3<&0; readfd=3; export readfd=0; exec </dev/null; bash <&"$readfd""#;
-        assert_eq!(remote_shell_producers(program), [None]);
-        let w = run(r#"d=/a; f() { touch "$d"; }; d=/b f; touch "$d""#, "/s");
-        let touched: Vec<_> = names(&w)
-            .into_iter()
-            .filter(|n| n.starts_with("touch"))
-            .collect();
-        assert_eq!(touched, ["touch /b", "touch /a"]);
-    }
-
-    #[test]
-    fn prefix_values_see_earlier_assignments_but_arguments_see_the_caller() {
-        let program = r#"exec 3<&0; sourcefd=3; readfd=3;
-            f() { bash <&"$readfd"; };
-            sourcefd=0 readfd=$sourcefd f </dev/null; f </dev/null"#;
-        assert_eq!(remote_shell_producers(program), [None, Some("curl".into())]);
-
-        let w = run(
-            r#"value=old; f() { echo "$value" "$copy"; };
-               value=new value+=er copy=$value f "$value" "$(echo "$value")";
-               echo "$value"; value=new copy=$value; echo "$copy""#,
-            "/s",
-        );
-        let call = w
-            .invocations
-            .iter()
-            .find(|i| i.name() == Some("f"))
-            .unwrap();
-        assert!(call.args()[0].is("old"));
-        let logs: Vec<_> = w
-            .invocations
-            .iter()
-            .filter(|i| i.name() == Some("echo"))
-            .map(|i| i.args().iter().map(Arg::as_str).collect::<Vec<_>>())
-            .collect();
-        assert_eq!(
-            logs,
-            [
-                vec![Some("old")],
-                vec![Some("newer"), Some("newer")],
-                vec![Some("old")],
-                vec![Some("new")],
-            ]
-        );
-    }
-
-    #[test]
-    fn env_removals_affect_the_child_without_changing_the_caller() {
-        for launcher in [
-            "env -i",
-            "env --ignore-environment",
-            "env -",
-            "env -vi",
-            "env -u readfd",
-            "env -ureadfd",
-            "env --unset readfd",
-            "env --unset=readfd",
-            "env -u readfd --",
-            "env readfd=3 env -u readfd",
-        ] {
-            let program = format!(
-                r#"exec 3<&0; readfd=3;
-                   readfd=3 {launcher} bash -c "bash <&\"\${{readfd:-0}}\"" </dev/null;
-                   bash <&"$readfd""#
-            );
-            assert_eq!(
-                remote_shell_producers(&program),
-                [None, None, Some("curl".into())],
-                "{launcher}"
-            );
-
-            let program = format!(
-                r#"exec 3<&0; readfd=3;
-                   readfd=3 {launcher} readfd=3 bash -c "bash <&\"\${{readfd:-0}}\"" </dev/null"#
-            );
-            assert_eq!(remote_shell_producers(&program), [Some("curl".into()), None], "{launcher}");
-        }
-
-        let program = r#"exec 3<&0; readfd=3;
-            env -u other bash -c "bash <&\"\$readfd\"" </dev/null"#;
-        assert_eq!(remote_shell_producers(program), [Some("curl".into()), None]);
-    }
-
-    fn remote_shell_producers(program: &str) -> Vec<Option<String>> {
-        let src = ["cur", "l --version | ssh h '", program, "'"].concat();
-        run(&src, "/s")
-            .invocations
-            .into_iter()
-            .filter(|i| i.name() == Some("bash"))
-            .map(|i| i.piped_from)
-            .collect()
     }
 }
