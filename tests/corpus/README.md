@@ -1,5 +1,9 @@
 # Guard parity corpus
 
+`standalone-verdicts.json` contains the decision and parse outcomes for the
+binary wrapper interface. `tests/hook.rs` runs those commands through
+`--verdict` and checks completion and reason types.
+
 `guard-engine-compat-corpus.tsv` is the bash guard's parity corpus, copied
 from `2AMLogic/loom` `tests/hooks/fixtures/guard-engine-compat-corpus.tsv`,
 with one local change: 60 rows that still held a catastrophic command, or

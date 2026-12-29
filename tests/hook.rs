@@ -1,9 +1,11 @@
-//! The binary as Claude Code runs it: whatever the input, exit 0.
+//! Exercise the default hook and the opt-in standalone verdict protocol.
 //!
 //! Catastrophic commands are assembled from fragments, never written
 //! literally.
 
+use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn run_hook(command: &str) -> (i32, String) {
@@ -28,15 +30,22 @@ fn run_as(
         "cwd": cwd,
     })
     .to_string();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom-guard"));
-    cmd.args(args)
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = binary();
+    cmd.args(args).envs(env.iter().copied());
     for k in unset {
         cmd.env_remove(k);
     }
+    run_input(&mut cmd, &input)
+}
+
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_loom-guard"))
+}
+
+fn run_input(cmd: &mut Command, input: &str) -> (i32, String) {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn loom-guard");
     child
         .stdin
@@ -432,21 +441,177 @@ fn a_force_push_naming_the_configured_default_branch_is_recorded() {
 }
 
 #[test]
-fn malformed_input_exits_zero() {
-    for input in ["", "not json", "{}", "{\"tool_input\":{}}"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_loom-guard"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{input:?}");
-        assert!(out.stdout.is_empty(), "{input:?}");
+fn missing_or_malformed_input_has_no_completed_verdict() {
+    for input in [
+        "",
+        "not json",
+        "{}",
+        r#"{"tool_input":{}}"#,
+        r#"{"tool_input":{"command":3}}"#,
+        r#"{"cwd":42,"tool_input":{"command":"pwd"}}"#,
+        r#"{"cwd":"relative","tool_input":{"command":"pwd"}}"#,
+    ] {
+        assert_eq!(run_input(&mut binary(), input), (0, String::new()), "{input:?}");
+        let (status, stdout) = run_input(binary().arg("--verdict"), input);
+        assert_ne!(status, 0, "{input:?}");
+        assert!(stdout.is_empty(), "{input:?}: {stdout}");
     }
+}
+
+fn standalone_verdict(cwd: &Path, command: &str, env: &[(&str, &str)]) -> serde_json::Value {
+    let input = serde_json::json!({"cwd": cwd, "tool_input": {"command": command}});
+    let (status, stdout) = run_input(
+        binary()
+            .env_clear()
+            .envs(env.iter().copied())
+            .arg("--verdict"),
+        &input.to_string(),
+    );
+    assert_eq!(status, 0, "{command}: {stdout}");
+    serde_json::from_str(&stdout).expect("one JSON verdict")
+}
+
+#[test]
+fn standalone_completion_contract() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("corpus/standalone-verdicts.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let v = standalone_verdict(
+            Path::new("/"),
+            case["command"].as_str().unwrap(),
+            &[
+                ("REPO_GUARD_REVERSIBLE_GH", "true"),
+                ("REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE", "ask"),
+                ("REPO_GUARD_MODE_GIT_READ_TREE", "deny"),
+            ],
+        );
+        assert_eq!(v["schema_version"], 1, "{v}");
+        assert_eq!(v["decision"], case["decision"], "{v}");
+        assert_eq!(v["parse"], case["parse"], "{v}");
+        let reason = v.get("reason").expect("required even when null");
+        if v["decision"] == "allow" {
+            assert!(reason.is_null(), "{v}");
+        } else {
+            assert!(reason.is_string(), "{v}");
+        }
+    }
+}
+
+const LINKED: &str = ".repo/config.json";
+const COPY: &str = ".claude/skills/repo/config.json";
+const PROJECT: &str = ".loom-project/project.json";
+const LOOM: &str = ".loom/config.json";
+
+fn write_guards(repo: &Path, file: &str, guards: serde_json::Value) {
+    let path = repo.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::json!({"guards": guards}).to_string()).unwrap();
+}
+
+#[test]
+fn standalone_config_precedence() {
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!("loom-guard-config-{}", std::process::id()));
+    let ask = ("REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE", "ask");
+    let command = "gh pr close 42";
+
+    // Each location alone, including the project file's limited set of keys.
+    for (index, path) in [LINKED, COPY, PROJECT, LOOM].into_iter().enumerate() {
+        let repo = root.join(index.to_string());
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        write_guards(&repo, path, json!({"reversibleGh": true, "gitReadTree": false}));
+        let v = standalone_verdict(&repo, command, &[ask]);
+        if path == PROJECT {
+            assert_eq!(v["matches"], json!([]), "{path}: {v}");
+        } else {
+            assert_eq!(v["decision"], "ask", "{path}: {v}");
+            assert_eq!(v["rule"], "reversible-gh:pr-close", "{path}: {v}");
+            let logged = standalone_verdict(&repo, command, &[]);
+            assert_eq!(logged["decision"], "allow", "{path}: {logged}");
+            assert_eq!(logged["would"], "ask", "{path}: {logged}");
+        }
+        let read_tree = standalone_verdict(&repo, "git read-tree HEAD", &[]);
+        assert_eq!(read_tree["matches"], json!([]), "{path}: {read_tree}");
+    }
+
+    let repo = root.join("conflicts");
+    let nested = repo.join("src");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_guards(
+        &repo,
+        LOOM,
+        json!({
+            "reversibleGh": true, "gitReadTree": true,
+            "modes": {"reversible-gh:pr-close": "deny", "git-read-tree": "ask"}
+        }),
+    );
+    write_guards(&repo, PROJECT, json!({"gitReadTree": false, "primaryCheckoutMutation": false}));
+    write_guards(&repo, COPY, json!({"reversibleGh": true}));
+    write_guards(&repo, LINKED, json!({"modes": {"reversible-gh:pr-close": "ask"}}));
+    let check = |cmd, env: &[(&str, &str)]| standalone_verdict(&nested, cmd, env);
+    assert_eq!(check(command, &[])["decision"], "ask");
+    write_guards(&repo, COPY, json!({"reversibleGh": false}));
+    assert_eq!(check(command, &[ask])["matches"], json!([]));
+    assert_eq!(check("git read-tree HEAD", &[])["matches"], json!([]));
+    let step = [("LOOM_SWEEP_ID", "step-builder-1-1")];
+    assert_eq!(check("git commit -m x", &step)["matches"], json!([]));
+
+    write_guards(
+        &repo,
+        LINKED,
+        json!({
+            "reversibleGh": true, "gitReadTree": true, "primaryCheckoutMutation": true,
+            "modes": {"reversible-gh:pr-close": "ask", "catastrophic:rm-root": "log"}
+        }),
+    );
+    assert_eq!(check(command, &[])["decision"], "ask");
+    assert_eq!(check("git read-tree HEAD", &[])["decision"], "ask");
+    assert_eq!(check("git commit -m x", &step)["rule"], "primary-checkout-mutation:commit");
+    let env = [
+        ("REPO_GUARD_REVERSIBLE_GH", "false"),
+        ("LOOM_GUARD_REVERSIBLE_GH", "true"),
+        ask,
+    ];
+    assert_eq!(check(command, &env)["matches"], json!([]));
+    assert_eq!(check(&["rm -r", "f /"].concat(), &[])["decision"], "deny");
+
+    // The default hook uses the process cwd when the payload omits it.
+    let (status, stdout) = run_input(
+        binary().current_dir(&nested).env_clear(),
+        &json!({"tool_input": {"command": command}}).to_string(),
+    );
+    assert_eq!(status, 0);
+    let hook: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(hook["hookSpecificOutput"]["permissionDecision"], "ask");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn standalone_worktree_config_falls_back_to_primary() {
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!("loom-guard-config-wt-{}", std::process::id()));
+    let primary = root.join("primary");
+    let gitdir = primary.join(".git/worktrees/topic");
+    let worktree = root.join("topic");
+    fs::create_dir_all(&gitdir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+
+    let check = || {
+        standalone_verdict(
+            &worktree,
+            "gh pr close 42",
+            &[("REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE", "ask")],
+        )
+    };
+    write_guards(&primary, LOOM, json!({"reversibleGh": true}));
+    assert_eq!(check()["decision"], "ask");
+    write_guards(&worktree, LOOM, json!({}));
+    assert_eq!(check()["matches"], json!([]));
+    write_guards(&primary, LINKED, json!({"reversibleGh": true}));
+    assert_eq!(check()["decision"], "ask");
+    write_guards(&worktree, LINKED, json!({"reversibleGh": false}));
+    assert_eq!(check()["matches"], json!([]));
+    fs::remove_dir_all(root).unwrap();
 }

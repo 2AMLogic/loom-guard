@@ -1,5 +1,5 @@
-//! Guard configuration: environment override, then `.loom/config.json`
-//! `guards.<name>`, then the shipped default.
+//! Guard configuration: environment override, then the checkout's
+//! `guards.<name>` settings in precedence order, then the shipped default.
 //!
 //! Every knob is read under both spellings: Loom's (`LOOM_GUARD_*`,
 //! `LOOM_RM_SCOPE`, `LOOM_FORCE_SCOPE`) and Repo Skills' (`REPO_GUARD_*`,
@@ -7,7 +7,7 @@
 //! spelling wins.
 //!
 //! [`Config::resolve`] is pure (it takes an env lookup and the parsed JSON);
-//! [`load_config_json`] is the one file read, for callers that want it.
+//! [`Config::for_checkout`] also reads the standalone binary's config sources.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -112,15 +112,60 @@ impl Config {
         self.enabled.get(&f).copied().unwrap_or(f.keys().3)
     }
 
-    /// Build from an env lookup and the parsed `.loom/config.json`.
+    /// Build from an env lookup and one parsed guard config.
     pub fn resolve(env: impl Fn(&str) -> Option<String>, json: Option<&Value>) -> Config {
-        let guards = json.and_then(|j| j.get("guards"));
+        Self::resolve_sources(env, json)
+    }
+
+    /// Resolve the standalone config. A worktree's copy of a file shadows the
+    /// same file in the primary checkout, as it does for legacy Loom installs.
+    pub fn for_checkout(
+        env: impl Fn(&str) -> Option<String>,
+        checkout: &Path,
+        primary: &Path,
+    ) -> Config {
+        let load = |relative: &str| {
+            read_json(&checkout.join(relative)).or_else(|| {
+                if checkout == primary {
+                    None
+                } else {
+                    read_json(&primary.join(relative))
+                }
+            })
+        };
+        let mut project = load(".loom-project/project.json");
+        if let Some(guards) = project
+            .as_mut()
+            .and_then(|j| j.get_mut("guards"))
+            .and_then(Value::as_object_mut)
+        {
+            guards
+                .retain(|key, _| matches!(key.as_str(), "primaryCheckoutMutation" | "gitReadTree"));
+        }
+        let sources = [
+            load(".repo/config.json"),
+            load(".claude/skills/repo/config.json"),
+            project,
+            load(".loom/config.json"),
+        ];
+        Self::resolve_sources(env, sources.iter().flatten())
+    }
+
+    fn resolve_sources<'a>(
+        env: impl Fn(&str) -> Option<String>,
+        sources: impl IntoIterator<Item = &'a Value>,
+    ) -> Config {
+        let guards: Vec<_> = sources
+            .into_iter()
+            .filter_map(|j| j.get("guards"))
+            .collect();
+        let setting = |key: &str| guards.iter().find_map(|g| g.get(key));
         let get_env = |loom: &str, repo: &str| env(repo).or_else(|| env(loom));
         let mut enabled = HashMap::new();
         for f in Family::ALL {
             let (key, loom, repo, default) = f.keys();
             let from_env = get_env(loom, repo).and_then(|v| parse_toggle(f, &v));
-            let from_json = guards.and_then(|g| g.get(key)).and_then(|v| match v {
+            let from_json = setting(key).and_then(|v| match v {
                 Value::Bool(b) => Some(*b),
                 Value::String(s) => parse_toggle(f, s),
                 _ => None,
@@ -128,8 +173,7 @@ impl Config {
             enabled.insert(f, from_env.or(from_json).unwrap_or(default));
         }
         let force_raw = get_env("LOOM_FORCE_SCOPE", "REPO_FORCE_SCOPE").or_else(|| {
-            guards
-                .and_then(|g| g.get("forceScope"))
+            setting("forceScope")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
@@ -139,7 +183,12 @@ impl Config {
             _ => ForceScope::All,
         };
         let mut modes = HashMap::new();
-        if let Some(Value::Object(m)) = guards.and_then(|g| g.get("modes")) {
+        // Overlay individual rule ids, from lowest to highest priority.
+        for m in guards
+            .iter()
+            .rev()
+            .filter_map(|g| g.get("modes")?.as_object())
+        {
             for (k, v) in m {
                 if let Some(mode) = v.as_str().and_then(Mode::parse) {
                     modes.insert(k.clone(), mode);
@@ -190,7 +239,11 @@ fn parse_toggle(f: Family, v: &str) -> Option<bool> {
 
 /// Read `<dir>/.loom/config.json`, if it exists and parses.
 pub fn load_config_json(dir: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(dir.join(".loom/config.json")).ok()?;
+    read_json(&dir.join(".loom/config.json"))
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 

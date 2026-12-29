@@ -51,25 +51,117 @@ Five composable tools for agent-driven software and hardware engineering — **[
   decision, the deciding rule id, `would` (what a `log`-mode rule would have
   done), the parse status (`understood`, `unresolved`, `failed`), every rule
   that matched, and the construct classes that could not be resolved.
-- Binary `loom-guard`: stdin is the Claude Code `PreToolUse` JSON
-  (`tool_input.command`, `cwd`); stdout is nothing (allow) or the
-  `hookSpecificOutput` decision JSON. The exit code is always 0.
-  `loom-guard --verdict` prints the full verdict JSON instead.
-- Config: env override, then `.loom/config.json` `guards.<name>`, then the
-  shipped default. The Repo Skills spellings (`REPO_GUARD_*`, `REPO_RM_SCOPE`,
-  `REPO_FORCE_SCOPE`) are read too and win over the `LOOM_*` ones. One rule's
-  mode can be set with `guards.modes.<rule-id>` or
-  `LOOM_GUARD_MODE_<RULE_ID>` (non-alphanumerics become `_`). The catastrophic
-  tier is never weakened by configuration.
-- `guards.forceScope` (`LOOM_FORCE_SCOPE`, `REPO_FORCE_SCOPE`) scopes the
-  force-op rules: `all`, the shipped default, records every force operation
-  as `force-op:all`; `off` records none; `protected` records one only when it
-  targets a protected branch (`force-op:protected`) or a target that names no
-  single branch (`force-op:detached`). A push with refspecs is judged by the
-  branches they name, `git push --force` with no refspec and `git reset
-  --hard` by the checked-out branch. Protected branches are `main`, `master`,
-  the branch `origin/HEAD` names and the one `LOOM_DEFAULT_BRANCH` names. The
-  scope does not reach the catastrophic tier.
+- The `loom-guard` hook reads Claude Code `PreToolUse` JSON from stdin. It
+  exits 0 and writes the `hookSpecificOutput` decision JSON for ask or deny.
+  Both an allow and a hook input or evaluation failure produce empty stdout.
+
+### Completed verdicts for wrappers
+
+Starting with v0.3.0, `loom-guard --verdict` implements the version 1
+wrapper contract. For a Bash tool call, pass one UTF-8 JSON object on stdin.
+Supply `tool_input.command` as a string and `cwd` as an absolute directory path.
+Omitting `cwd` uses the process working directory. This request evaluates
+`pwd` at the filesystem root.
+
+```json
+{"tool_input":{"command":"pwd"},"cwd":"/"}
+```
+
+After evaluation, exit 0 and exactly one JSON object on stdout signal
+completion. The example above produces this result.
+
+```json
+{"schema_version":1,"decision":"allow","rule":null,"would":null,"parse":"understood","reason":null,"matches":[],"unresolved":[]}
+```
+
+The version 1 fields are required. Consumers may ignore additional fields.
+
+| Field | Type and meaning |
+|---|---|
+| `schema_version` | Integer `1` identifies this wrapper and config contract. |
+| `decision` | String `allow`, `ask` or `deny`. |
+| `reason` | JSON null for allow. A string to show the user for ask or deny. |
+| `parse` | String `understood` when parsing and resolution succeeded, `unresolved` when a construct or target could not be resolved, or `failed` when parsing failed or reached a parser limit. |
+| `rule`, `would` | `rule` is the deciding or strongest logged rule id (string), or null for no match. `would` is `"ask"` or `"deny"` for a log-only match, otherwise null. |
+| `matches`, `unresolved` | Arrays. Each match has a string `rule`, `tier` (`standard` or `catastrophic`), `mode` (`log`, `ask` or `deny`) and `action` (`ask` or `deny`). Unresolved entries are strings naming construct classes. |
+
+Validate the exit status, the complete stdout and the fields above. Honor a
+valid ask or deny even on a partial parse. Consume an allow only when
+`parse` is `understood` **and** the configured Rust rules cover the policy
+the wrapper needs to enforce. A log-mode match can return an understood allow
+with `would: "ask"` or `would: "deny"`.
+
+Use the wrapper's fallback for an unresolved or failed allow, an unsupported
+policy, a timeout, a signal or a nonzero exit. Also fall back on empty,
+malformed, truncated or multiple JSON results, a missing or unknown version,
+or missing or invalid fields. Missing input, an invalid hook request, or
+failure to start or finish evaluation makes `--verdict` exit unsuccessfully.
+The command itself can have a shell syntax error and still yield a completed
+verdict with `parse: "failed"`.
+
+### Standalone config for Repo Skills and Loom
+
+The hook and `--verdict` use the following precedence for each supported
+`guards` key, highest first.
+
+1. The process environment. The `REPO_*` spelling wins over `LOOM_*`.
+2. `.repo/config.json` (linked Repo Skills install).
+3. `.claude/skills/repo/config.json` (copy install).
+4. `.loom-project/project.json` for `primaryCheckoutMutation` and `gitReadTree` only.
+5. `.loom/config.json`, then the shipped default.
+
+Paths are relative to the Git checkout containing the hook cwd. For each
+path, a linked worktree uses its own file if it parses, otherwise it tries
+that path in the primary checkout. A local file shadows the primary copy at
+the same path even if it contains no guard keys. Across paths, a missing key
+falls through and an explicit `false` wins. Missing, unreadable and invalid
+JSON files are skipped. Outside a checkout only environment and defaults apply.
+
+The family toggles and force scope use these environment suffixes with
+either the `REPO_` or `LOOM_` prefix.
+
+| Key under `guards` | Environment suffix |
+|---|---|
+| `reversibleGh`, `cloudCli`, `sqlDdl` | `GUARD_REVERSIBLE_GH`, `GUARD_CLOUD`, `GUARD_SQL` |
+| `gitReadTree`, `primaryCheckoutMutation` | `GUARD_GIT_READ_TREE`, `GUARD_PRIMARY_CHECKOUT_MUTATION` |
+| `worktreeIsolation`, `stashScope`, `cargoCleanScope` | `GUARD_WORKTREE_ISOLATION`, `GUARD_STASH_SCOPE`, `GUARD_CARGO_CLEAN` |
+| `rmScope`, `forceScope` | `RM_SCOPE`, `FORCE_SCOPE` |
+
+Family switches accept JSON booleans and strings such as `"on"` and
+`"off"`. `rmScope` also accepts `"repo"` and `"permissive"` (off).
+Family enablement and enforcement are independent. For example, with
+`{"guards":{"reversibleGh":true}}` in `.repo/config.json`, evaluating
+`gh pr close 42` logs `would: "ask"`. Setting
+`REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE=ask` makes the decision `ask`.
+
+Set an individual rule's mode with `guards.modes.<rule-id>` in either Repo
+Skills config or the legacy Loom config. Modes resolve per rule id. The
+environment suffix is `GUARD_MODE_<RULE_ID>`, uppercase with non-alphanumerics
+replaced by underscores. The catastrophic tier enforces at least its shipped
+mode. Rust reads `gitReadTree` as a family switch. For the Bash tier strings
+`"ask"` and `"deny"`, set `guards.modes.git-read-tree` to the desired mode
+or keep Bash for that policy.
+
+`guards.forceScope` accepts the strings `all` (default), `off`, or `protected`. In
+protected scope, pushes with refspecs use the branches they name. A force
+push without a refspec and a hard reset use the checked-out branch. Protected
+branches are `main`, `master`, the branch named by `origin/HEAD`, and the one
+named by `LOOM_DEFAULT_BRANCH`. A wrapper using `REPO_DEFAULT_BRANCH` must
+pass its chosen value as `LOOM_DEFAULT_BRANCH`. Detached or ambiguous
+targets also match.
+The reported rule ids are `force-op:all`, `force-op:protected` and
+`force-op:detached`. This scope applies to the standard force-op rules.
+
+**Keep Bash for policies that depend on these Repo Skills settings.** The
+binary ignores `guards.positionalMaskAllowlist` (quoted argument masking),
+`guards.rmAllowDirs` (directory exceptions), `guards.readOnlyFastPath` and
+`guards.readOnlyFastPathExtra` (read-only shortcut), and
+`guards.scratchRoot` and `guards.tmpfsScratch` (scratch policy), including
+their project-config and environment forms where applicable. The binary
+also uses the built-in `.loom/worktrees` location for managed worktrees and
+ignores `worktree.root`. Engine selection,
+decision logging and binary timeouts belong to the wrapper. The supported
+settings and sources above are the standalone compatibility surface.
 
 ## Rules
 
@@ -168,7 +260,7 @@ To install by hand, or in an installer (Repo Skills' `install.sh
 2. Download the archive and `SHA256SUMS` from the same release:
 
    ```sh
-   version=0.1.0                      # the pinned release, without the v
+   version=0.3.0                      # the pinned release, without the v
    target=x86_64-unknown-linux-musl   # from step 1
    base=https://github.com/2AMLogic/loom-guard/releases/download/v$version
    curl -fsSLO "$base/loom-guard-$target.tar.gz"

@@ -178,3 +178,38 @@ jobs:
         run: |
           gh release create "$TAG" --verify-tag --title "loom-guard $TAG" \
             --notes-file notes.md dist/loom-guard-*.tar.gz dist/SHA256SUMS
+
+  smoke-published:
+    name: check published Linux binary
+    needs: release
+    runs-on: ubuntu-24.04
+    env:
+      ARCHIVE: loom-guard-x86_64-unknown-linux-musl.tar.gz
+    steps:
+      - name: Download and verify the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --pattern "$ARCHIVE" --pattern SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+          tar -xzf "$ARCHIVE" loom-guard
+
+      - name: Evaluate Repo Skills policy with the published executable
+        shell: bash
+        run: |
+          git init --quiet fixture
+          cd fixture
+          mkdir .repo
+          printf '%s\n' '{"guards":{"reversibleGh":true}}' > .repo/config.json
+          request='{"tool_input":{"command":"gh pr close 42"}}'
+          ../loom-guard --verdict <<< "$request" |
+            jq -es 'select(length == 1) | .[0] |
+              select(.schema_version == 1 and .decision == "allow" and .parse == "understood"
+                     and has("reason") and .reason == null and .would == "ask")'
+          REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE=ask ../loom-guard --verdict <<< "$request" |
+            jq -es 'select(length == 1) | .[0] |
+              select(.schema_version == 1 and .decision == "ask" and
+                     .parse == "understood" and .rule == "reversible-gh:pr-close" and
+                     (.reason | type == "string"))'
