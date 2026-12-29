@@ -4532,6 +4532,8 @@ fn extended_glob_words_are_not_negations() {
         "ls -d !(a|b)",
         "x=1; ls !(x)",
         "case x in !(a)) echo;; !(b)|c) echo;; (!(d)) echo;; esac",
+        "case x\nin\n!(example)) echo matched;;\nesac",
+        "shopt -s extglob\ncase x\nin\n!(example)) echo matched;;\nesac",
         "[[ a == !(b) ]] && echo",
         "for f in !(a); do echo; done",
         "cat < !(a)",
@@ -4539,6 +4541,8 @@ fn extended_glob_words_are_not_negations() {
         "names=(a !(b) c)",
         "names+=(\n!(b)\n)",
         "local names=(!(a)); echo",
+        "shopt -s extglob\n>log !(example)",
+        "shopt -s extglob\ntrue | !(example)",
         "!(a)/run",
         "echo '!(a)' \"!(b)\" # !(c)",
     ] {
@@ -4556,13 +4560,25 @@ fn compact_negation_under_enabled_extglob_is_unresolved() {
         "shopt -s extglob\n!(CMD)",
         "shopt -qs nullglob extglob\ntrue; !(CMD)",
         "builtin shopt -s 'extglob'\n!(CMD)",
+        "shopt '-s' extglob\n!(CMD)",
+        "shopt -s extglob\necho \"$(!(CMD))\"",
+        "shopt -s extglob\ncat < <(!(CMD))",
+        "shopt -s extglob; eval '!(CMD)'",
+        "bash -O extglob -c '!(CMD)'",
+        "bash -cO extglob '!(CMD)'",
+        "bash -Oc extglob '!(CMD)'",
         "false && shopt -s extglob\n!(CMD)",
+        "if cond; then shopt -s extglob; fi\n!(CMD)",
+        "shopt -s extglob\nf() { !(CMD); }; shopt -u extglob\nf",
+        "eval \"$SCRIPT\"\n!(CMD)",
     ] {
         for body in [rm.as_str(), "printenv DEMO_API_TOKEN"] {
             let cmd = template.replace("CMD", body);
             let v = eval(&cmd);
             assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
             assert_eq!((v.rule, v.would), (None, None), "{cmd:?}: {v:?}");
+            assert!(v.unresolved.contains(&"extglob-negation"), "{cmd:?}: {v:?}");
+            assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
         }
     }
     // Bash reads a whole line before running it, and the spaced form is a
@@ -4570,6 +4586,14 @@ fn compact_negation_under_enabled_extglob_is_unresolved() {
     for template in [
         "shopt -s extglob; !(CMD)",
         "shopt -u extglob\n!(CMD)",
+        "shopt -s extglob\nshopt -u extglob\n!(CMD)",
+        "shopt -s extglob; echo \"$(!(CMD))\"",
+        "echo \"$(shopt -s extglob\n!(CMD))\"",
+        "shopt -s extglob\nshopt -u extglob; echo \"$(!(CMD))\"",
+        "shopt -s extglob\nbash -c '!(CMD)'",
+        "bash -O extglob +O extglob -c '!(CMD)'",
+        "(shopt -s extglob)\n!(CMD)",
+        "f() { !(CMD); }; shopt -s extglob\nf",
         "echo shopt -s extglob\n!(CMD)",
         "shopt -s extglob\n! (CMD)",
         "names=(a b) ; !(CMD)",

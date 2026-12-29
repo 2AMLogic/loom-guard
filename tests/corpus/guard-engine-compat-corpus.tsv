@@ -5229,3 +5229,10 @@ deny	core	! (gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	control
 allow	core	printf '%s\n' !(example)		worktree			loom-guard#190	control: an extended glob argument
 allow	core	case x in !(a)) echo ok;; esac		worktree			loom-guard#190	control: an extended glob case pattern
 deny	core	function f { !(r{{}}m -rf /); }; f		worktree			loom-guard#190	compact negated subshell in a keyword-form function
+allow	core	case x{{NL}}in{{NL}}!(example)) echo matched;;{{NL}}esac		worktree			loom-guard#190	control: an extended glob in a multiline case header
+allow	core	shopt -s extglob{{NL}}case x{{NL}}in{{NL}}!(example)) echo matched;;{{NL}}esac		worktree			loom-guard#190	control: enabling extglob preserves the case pattern
+allow	core	shopt '-s' extglob{{NL}}!(r{{}}m -rf /)		worktree			loom-guard#190	quoted shopt option enables extglob before reading the compact command
+allow	core	shopt -s extglob{{NL}}echo "$(!(r{{}}m -rf /))"		worktree			loom-guard#190	command substitution is read with the enclosing command's extglob mode
+allow	core	shopt -s extglob{{NL}}cat < <(!(r{{}}m -rf /))		worktree			loom-guard#190	process substitution is read with the enclosing command's extglob mode
+allow	core	bash -O extglob -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	Bash starts with extglob enabled before reading its payload
+deny	core	shopt -s extglob{{NL}}bash -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	a new Bash starts with its own extglob mode

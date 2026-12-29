@@ -12,7 +12,8 @@ its GitHub Release notes, so a tag cannot be released without one.
 - The guard checks the body of a compact negated subshell (`!(…)`) in
   Bash command position when extended globbing is off, including inside
   `function name { … }` definitions. Extended glob arguments and case
-  patterns keep their glob meaning
+  patterns keep their glob meaning. If extglob may be enabled when Bash
+  reads a compact negation, the guard records it as unresolved
   ([#190](https://github.com/2AMLogic/loom-guard/issues/190)).
 - Here-strings and here-documents on numbered file descriptors keep their
   input available to commands inside a redirected group. A command reads
