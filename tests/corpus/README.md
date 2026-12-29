@@ -86,9 +86,9 @@ program. The bash guard takes the shell word directly after the pipe and
 allows every form, so the `deny` rows state the requirement. The controls
 carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
 
-The twenty `loom-guard#183` rows hold the line for a command substitution
-inside an array subscript, which bash runs before it reads the element: the
-element, length and default-value forms of `${A[…]}`, an element assignment
+The twenty-six `loom-guard#183` rows hold the line for a command substitution
+inside an array subscript in the element, length and default-value forms of
+`${A[…]}`, an element assignment
 with and without `+=`, and the explicit key of a compound assignment. The
 `deny` rows are the forms with a live `git checkout nosuchref` in the
 subscript, nested in another substitution or in backticks among them; their
@@ -96,7 +96,11 @@ subscript, nested in another substitution or in backticks among them; their
 rule the inner command matches alone in the same fixture. The `allow` rows are
 the controls: each form with a plain subscript, a single-quoted associative
 key and an escaped dollar, which bash leaves inert, and a subscript the guard
-cannot parse, which allows with a diagnostic.
+cannot parse, which allows with a diagnostic. The length form reads the
+subscript of an initialized array and skips it when the base is unset. A
+scalar's nonempty value skips the fallback in `${answer:-…}`. A readonly
+compound assignment skips its keys, while a bare element assignment to the
+same array still reads the index.
 
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see

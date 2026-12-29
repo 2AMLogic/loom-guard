@@ -32,7 +32,9 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::parse::{self, Fall, Join, Node, Part, Redirect, RedirectOp, Simple, Word};
+use crate::parse::{
+    self, Fall, Join, Node, OperandCondition, OperandKind, Part, Redirect, RedirectOp, Simple, Word,
+};
 use crate::repo;
 
 /// Deepest nesting of re-parsed payloads and function calls.
@@ -448,7 +450,7 @@ impl Exits {
                 self.failed_cd
             },
             returns: self.returns,
-            by_status: self.split.then(|| ByStatus {
+            by_status: self.split.then_some(ByStatus {
                 success: self.success,
                 failure: self.failure,
             }),
@@ -682,6 +684,15 @@ enum PipeContext {
     Forwarded,
 }
 
+/// A known scalar, an initialized variable with opaque contents, or an
+/// explicit unset. An untracked name may be inherited from the shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Binding {
+    Scalar(String),
+    Present,
+    Unset,
+}
+
 /// What the shell knows at a point in the program.
 #[derive(Debug, Clone, Default)]
 struct Scope {
@@ -691,12 +702,12 @@ struct Scope {
     /// kernel resolves a relative path against) is physical. Counts only
     /// while `cwd` still equals that physical path.
     spelled: Option<(String, String)>,
-    /// Variables with known values. Absent means unset or unknown.
-    vars: HashMap<String, String>,
+    vars: HashMap<String, Binding>,
     /// `$SHELL` as the command inherited it, until the command changes it.
     /// Kept out of `vars`: only `su -p` reads it.
     inherited_shell: Option<String>,
-    readonly: HashSet<String>,
+    /// A readonly declaration may have run. A true entry holds on all paths.
+    readonly: HashMap<String, bool>,
     dirstack: Vec<Option<String>>,
     /// Each function's possible bodies (more than one after a definition in
     /// a branch that may not have run).
@@ -737,8 +748,37 @@ impl Scope {
         }
     }
 
+    fn value(&self, name: &str) -> Option<&str> {
+        match self.vars.get(name) {
+            Some(Binding::Scalar(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        matches!(self.vars.get(name), Some(Binding::Scalar(_) | Binding::Present))
+    }
+
+    fn operand_selected(&self, condition: &OperandCondition) -> Option<bool> {
+        let set = match self.vars.get(&condition.name) {
+            Some(Binding::Scalar(value)) => !condition.test_null || !value.is_empty(),
+            Some(Binding::Unset) => false,
+            // An array may lack element zero. Its contents stay opaque.
+            _ => return None,
+        };
+        Some(set == (condition.kind == OperandKind::Alternative))
+    }
+
     fn set(&mut self, name: &str, value: Option<String>) {
-        if self.readonly.contains(name) {
+        self.bind(name, value.map(Binding::Scalar));
+    }
+
+    fn assign(&mut self, name: &str, value: Option<String>) {
+        self.bind(name, Some(value.map_or(Binding::Present, Binding::Scalar)));
+    }
+
+    fn bind(&mut self, name: &str, value: Option<Binding>) {
+        if self.readonly.contains_key(name) {
             return; // the assignment fails
         }
         if name == "SHELL" {
@@ -786,7 +826,14 @@ impl Scope {
             if o.maybe_cwd != self.maybe_cwd || self.cwd.is_none() {
                 self.maybe_cwd = None;
             }
-            self.vars.retain(|k, v| o.vars.get(k) == Some(v));
+            self.vars.retain(|k, v| match o.vars.get(k) {
+                Some(other) if other == v => true,
+                Some(other) if *v != Binding::Unset && *other != Binding::Unset => {
+                    *v = Binding::Present;
+                    true
+                }
+                _ => false,
+            });
             if o.inherited_shell != self.inherited_shell {
                 self.inherited_shell = None;
             }
@@ -804,7 +851,12 @@ impl Scope {
             for (k, f) in o.files {
                 self.files.entry(k).or_insert(f);
             }
-            self.readonly.extend(o.readonly);
+            for (name, definite) in &mut self.readonly {
+                *definite &= o.readonly.get(name) == Some(&true);
+            }
+            for name in o.readonly.into_keys() {
+                self.readonly.entry(name).or_insert(false);
+            }
         }
         self.fds = fds;
     }
@@ -879,7 +931,7 @@ fn walk_flow(
         ..Scope::default()
     };
     if let Some(h) = home {
-        scope.vars.insert("HOME".to_owned(), h.to_owned());
+        scope.set("HOME", Some(h.to_owned()));
     }
     let mut w = Walker {
         out: Walk::default(),
@@ -1515,9 +1567,8 @@ impl Walker<'_> {
         self.subs_of(w, sc, preceding, "nested-parse-error");
     }
 
-    /// Walk the command substitutions inside an array subscript, which
-    /// bash runs before it reads the element. A subscript that does not
-    /// parse is recorded as such and judges nothing.
+    /// Walk a subscript that Bash evaluates. Record a diagnostic if it
+    /// cannot be parsed.
     fn subscript_subs(&mut self, w: &Word, sc: &mut Scope, preceding: Option<&Descriptors>) {
         self.subs_of(w, sc, preceding, "subscript-parse-error");
     }
@@ -1549,12 +1600,19 @@ impl Walker<'_> {
                         self.payload(src, sc, false, "nested-parse-error");
                     }
                 }
-                Part::Expansion { operands, .. } => {
+                Part::Expansion {
+                    condition,
+                    operands,
+                } if condition.as_ref().and_then(|c| sc.operand_selected(c)) != Some(false) => {
                     for word in operands {
                         self.word_subs(word, sc, preceding);
                     }
                 }
-                Part::Subscript(word) => self.subscript_subs(word, sc, preceding),
+                Part::Subscript { word, length_base }
+                    if length_base.as_ref().is_none_or(|name| sc.is_bound(name)) =>
+                {
+                    self.subscript_subs(word, sc, preceding);
+                }
                 // Callers of walk can also supply a VarOr with a raw default.
                 Part::VarOr {
                     default: Some(d), ..
@@ -1573,7 +1631,7 @@ impl Walker<'_> {
     /// unresolved.
     fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
         if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
-            if let Some(v) = sc.vars.get(n) {
+            if let Some(v) = sc.value(n) {
                 return v.split_whitespace().map(Arg::lit).collect();
             }
         }
@@ -1601,10 +1659,10 @@ impl Walker<'_> {
                     }
                     Some(t)
                 }
-                Part::Tilde(None) if i == 0 => sc.vars.get("HOME").map(String::as_str),
+                Part::Tilde(None) if i == 0 => sc.value("HOME"),
                 Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref(),
                 Part::Var(n, quoted) => {
-                    let v = sc.vars.get(n).map(String::as_str);
+                    let v = sc.value(n);
                     if !quoted && v.is_some_and(|v| v.contains(char::is_whitespace)) {
                         self.out.note("word-splitting");
                         None
@@ -1612,11 +1670,12 @@ impl Walker<'_> {
                         v
                     }
                 }
-                Part::VarOr { name, .. }
-                | Part::Expansion {
-                    value_from: Some(name),
-                    ..
-                } => sc.vars.get(name).map(String::as_str),
+                Part::VarOr { name, .. } => sc.value(name),
+                Part::Expansion {
+                    condition: Some(c), ..
+                } if c.kind == OperandKind::Default && sc.operand_selected(c) == Some(false) => {
+                    sc.value(&c.name)
+                }
                 _ => None,
             };
             match piece {
@@ -1755,7 +1814,7 @@ impl Walker<'_> {
                 Redirect::HereString { fd, word } => {
                     self.word_subs(word, sc, Some(&r.bound()));
                     if var.is_some_and(|v| {
-                        writes_scalar(v) == Some(false) || sc.readonly.contains(&v.name)
+                        writes_scalar(v) == Some(false) || sc.readonly.contains_key(&v.name)
                     }) {
                         continue;
                     }
@@ -1800,9 +1859,7 @@ impl Walker<'_> {
                     // Closing a named fd uses its current value without assigning it.
                     if writes_scalar(var) == Some(true) {
                         named_inputs.remove(var.name.as_str());
-                        if let Some(fd) =
-                            sc.vars.get(&var.name).and_then(|value| value.parse().ok())
-                        {
+                        if let Some(fd) = sc.value(&var.name).and_then(|value| value.parse().ok()) {
                             r.fds.insert(fd, InputBinding::redirected(Stdin::Unknown));
                         }
                     }
@@ -1813,7 +1870,7 @@ impl Walker<'_> {
             // Read the source before rebinding the destination (including `{f}<&$f`).
             if let Some(var) = var {
                 let scalar = writes_scalar(var);
-                if scalar != Some(false) && !sc.readonly.contains(&var.name) {
+                if scalar != Some(false) && !sc.readonly.contains_key(&var.name) {
                     let name = var.name.as_str();
                     sc.vars.remove(name);
                     if scalar == Some(true) {
@@ -1900,9 +1957,15 @@ impl Walker<'_> {
             let at = bound.as_mut().unwrap_or(&mut *sc);
             // Before a command bash rejects an element assignment without
             // reading its index.
-            let index = a.index.as_ref().filter(|_| argv.is_empty());
-            for sub in index.into_iter().chain(&a.keys) {
-                self.subscript_subs(sub, at, None);
+            if let Some(index) = a.index.as_ref().filter(|_| argv.is_empty()) {
+                self.subscript_subs(index, at, None);
+            }
+            // A readonly compound assignment fails before Bash expands its
+            // keys. A bare element assignment still evaluates its index.
+            if at.readonly.get(&a.name) != Some(&true) {
+                for key in &a.keys {
+                    self.subscript_subs(key, at, None);
+                }
             }
             let mut v = match &a.value {
                 Some(w) => {
@@ -1912,15 +1975,15 @@ impl Walker<'_> {
                 None => Arg::unknown("(array)"),
             };
             if a.append {
-                v.text = match (at.vars.get(&a.name), v.text) {
+                v.text = match (at.value(&a.name), v.text) {
                     (Some(old), Some(new)) => Some(format!("{old}{new}")),
                     _ => None,
                 };
             }
-            if i + 1 < s.assigns.len() {
+            if i + 1 < s.assigns.len() && (a.index.is_none() || argv.is_empty()) {
                 bound
                     .get_or_insert_with(|| sc.clone())
-                    .set(&a.name, v.text.clone());
+                    .assign(&a.name, v.text.clone());
             }
             assigns.push((a.name.clone(), v));
         }
@@ -1948,7 +2011,7 @@ impl Walker<'_> {
             r.apply_moves(sc, true);
             // Bare assignments set shell variables.
             for (n, v) in assigns {
-                sc.set(&n, v.text);
+                sc.assign(&n, v.text);
             }
             // A redirection on its own opens and closes its fd: bash stores
             // nothing in a `{var}` it names.
@@ -2189,7 +2252,7 @@ impl Walker<'_> {
                     let raw = a.as_str().unwrap_or(&a.raw);
                     let Some((n, v)) = raw.split_once('=') else {
                         if name == "readonly" {
-                            sc.readonly.insert(raw.to_owned());
+                            sc.readonly.insert(raw.to_owned(), true);
                         }
                         continue;
                     };
@@ -2207,16 +2270,38 @@ impl Walker<'_> {
                     } else {
                         Some(v.to_owned())
                     };
-                    sc.set(&n, value);
+                    if nameref {
+                        sc.set(&n, None);
+                    } else {
+                        sc.assign(&n, value);
+                    }
                     if name == "readonly" {
-                        sc.readonly.insert(n);
+                        sc.readonly.insert(n, true);
                     }
                 }
             }
             "unset" if in_shell => {
-                for a in args.iter().filter(|a| !a.is_option()) {
+                let mut targets = args.iter().peekable();
+                let mut functions = false;
+                while let Some(flag) = targets.peek().and_then(|a| a.as_str()) {
+                    if flag == "--" {
+                        targets.next();
+                        break;
+                    }
+                    let Some(options) = flag.strip_prefix('-') else {
+                        break;
+                    };
+                    functions |= options.contains('f');
+                    targets.next();
+                }
+                for a in targets.filter(|_| !functions) {
                     match a.as_str() {
-                        Some(t) => sc.set(t.split('[').next().unwrap_or(t), None),
+                        Some(t) => match t.split_once('[') {
+                            // Removing an element leaves the base in place.
+                            Some((base, _)) if sc.is_bound(base) => sc.assign(base, None),
+                            Some(_) => {}
+                            None => sc.bind(t, Some(Binding::Unset)),
+                        },
                         None => self.out.note("unset-computed"),
                     }
                 }
@@ -2241,11 +2326,11 @@ impl Walker<'_> {
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
-                        let home = sc.vars.get("HOME").cloned();
+                        let home = sc.value("HOME").map(str::to_owned);
                         sc.vars.clear();
                         sc.inherited_shell = None;
                         if let Some(h) = home {
-                            sc.vars.insert("HOME".to_owned(), h);
+                            sc.vars.insert("HOME".to_owned(), Binding::Scalar(h));
                         }
                     }
                 }
@@ -2355,7 +2440,7 @@ impl Walker<'_> {
         let var = |n: &str| -> Option<String> {
             match assigns.iter().rev().find(|(k, _)| k == n) {
                 Some((_, v)) => v.text.clone(),
-                None => sc.vars.get(n).cloned(),
+                None => sc.value(n).map(str::to_owned),
             }
         };
         let mut ops: Vec<&Arg> = Vec::new();
@@ -2470,7 +2555,7 @@ impl Walker<'_> {
             sc.dirstack.push(sc.definite_pwd());
         }
         if let Some(c) = sc.definite_pwd() {
-            sc.vars.insert("OLDPWD".to_owned(), c);
+            sc.vars.insert("OLDPWD".to_owned(), Binding::Scalar(c));
         } else {
             sc.vars.remove("OLDPWD");
         }
@@ -2813,10 +2898,9 @@ impl Walker<'_> {
                 .assign("SHELL")
                 .cloned()
                 .or_else(|| {
-                    sc.vars
-                        .get("SHELL")
-                        .or(sc.inherited_shell.as_ref())
-                        .map(|v| Arg::lit(v))
+                    sc.value("SHELL")
+                        .or(sc.inherited_shell.as_deref())
+                        .map(Arg::lit)
                 })
                 .unwrap_or_else(|| Arg::unknown("$SHELL")),
             None => Arg::lit("sh"),

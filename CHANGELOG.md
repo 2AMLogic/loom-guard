@@ -12,9 +12,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 - The guard now judges command substitutions inside array subscripts: the
   element, length and default-value forms of `${A[…]}`, an element
   assignment `A[…]=x` (also with `+=`), and the explicit key of a compound
-  assignment `A=([…]=x)`. Bash runs them before it reads the element, so each
-  now matches what its inner command matches alone. A single-quoted
-  associative key and an escaped dollar stay inert, as bash reads them. A
+  assignment `A=([…]=x)`. Each live substitution now matches what its inner
+  command matches alone. Length expansions require an initialized base,
+  conditional operands follow known scalar bindings, and readonly compound
+  assignments skip their keys. A single-quoted associative key and an
+  escaped dollar stay inert, as bash reads them. A
   subscript the guard cannot parse allows with a `subscript-parse-error`
   diagnostic, and one that fails the whole parse with the parse failure
   ([#183](https://github.com/2AMLogic/loom-guard/issues/183)).

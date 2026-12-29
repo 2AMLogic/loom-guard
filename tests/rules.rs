@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use loom_guard::config::{Config, Family};
 use loom_guard::{
-    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict, MAX_NESTING,
-    RULES,
+    evaluate_with, Decision, Mode, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict,
+    MAX_NESTING, RULES,
 };
 
 const HOME: &str = "/home/u";
@@ -72,6 +72,10 @@ fn cat(parts: &[&str]) -> String {
 }
 
 fn eval_in(cmd: &str, cwd: &str) -> Verdict {
+    eval_in_with(cmd, cwd, &Config::default())
+}
+
+fn eval_in_with(cmd: &str, cwd: &str, config: &Config) -> Verdict {
     let req = Request {
         command: cmd.to_owned(),
         cwd: Some(cwd.to_owned()),
@@ -79,7 +83,7 @@ fn eval_in(cmd: &str, cwd: &str) -> Verdict {
         // An agent step: the primary-checkout rules apply.
         env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
     };
-    evaluate_with(&req, &Config::default(), &Probe)
+    evaluate_with(&req, config, &Probe)
 }
 
 fn eval(cmd: &str) -> Verdict {
@@ -191,7 +195,7 @@ fn judges_substitutions_in_array_subscripts() {
     };
     for template in [
         r#"echo "${A[$(CMD)]}""#,
-        r#"echo "${#A[$(CMD)]}""#,
+        r#"A=(seed); echo "${#A[$(CMD)]}""#,
         r#"echo "${A[$(CMD)]:-x}""#,
         r#"A[$(CMD)]=x"#,
         r#"A[$(CMD)]+=x"#,
@@ -257,6 +261,81 @@ fn an_element_index_before_a_command_is_not_judged() {
         assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
         assert!(v.matches.is_empty(), "{cmd}: {v:?}");
     }
+}
+
+#[test]
+fn length_subscripts_require_a_set_base() {
+    for (setup, runs) in [
+        (":", false),
+        ("unset A", false),
+        ("A=(seed); unset A", false),
+        ("unset A; A=(seed)", true),
+        ("A=()", true),
+        ("A=", true),
+        ("A=(seed); unset -f A", true),
+        (r#"A=(seed); unset 'A[0]'"#, true),
+    ] {
+        let cmd = format!(r#"{setup}; echo "${{#A[$(git checkout nosuchref)]}}""#);
+        assert_checkout_substitution(&cmd, runs);
+    }
+    // The base check is specific to length. A regular access still reads
+    // its subscript when the variable is unset.
+    let cmd = r#"unset A; echo "${A[$(git checkout nosuchref)]}""#;
+    assert_checkout_substitution(cmd, true);
+}
+
+#[test]
+fn a_conditional_parameter_operand_only_walks_a_selected_subscript() {
+    for (binding, operator, runs) in [
+        ("answer=ready", ":-", false),
+        ("answer=", ":-", true),
+        ("answer=", "-", false),
+        ("unset answer", "-", true),
+        ("answer=ready", ":=", false),
+        ("answer=", ":=", true),
+        ("answer=ready", ":?", false),
+        ("answer=", ":?", true),
+        ("answer=ready", ":+", true),
+        ("answer=", ":+", false),
+        ("answer=", "+", true),
+        ("unset answer", "+", false),
+    ] {
+        let cmd = format!(
+            r#"A=(seed); {binding}; echo "${{answer{operator}${{A[$(git checkout nosuchref)]}}}}""#,
+        );
+        assert_checkout_substitution(&cmd, runs);
+    }
+}
+
+#[test]
+fn readonly_arrays_skip_compound_keys_but_read_bare_element_indexes() {
+    for (command, runs) in [
+        (r#"A=(seed); readonly A; A=([$(git checkout nosuchref)]=x) true"#, false),
+        (r#"A=(seed); readonly A; A+=([$(git checkout nosuchref)]=x)"#, false),
+        (r#"A=(seed); A=([$(git checkout nosuchref)]=x) true"#, true),
+        (r#"A=(seed); readonly A; A[$(git checkout nosuchref)]=x"#, true),
+        (r#"A=(seed); false && readonly A; A=([$(git checkout nosuchref)]=x) true"#, true),
+    ] {
+        assert_checkout_substitution(command, runs);
+    }
+}
+
+fn assert_checkout_substitution(cmd: &str, runs: bool) {
+    const CHECKOUT: &str = "primary-checkout-mutation:checkout";
+    let mut config = Config::default();
+    config.modes.insert(CHECKOUT.to_owned(), Mode::Deny);
+    let v = eval_in_with(cmd, REPO, &config);
+    assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+    assert_eq!(
+        v.decision,
+        if runs {
+            Decision::Deny
+        } else {
+            Decision::Allow
+        },
+        "{cmd}: {v:?}"
+    );
+    assert_eq!(v.rule, runs.then_some(CHECKOUT), "{cmd}: {v:?}");
 }
 
 /// Each assignment is expanded with the bindings to its left in force, not
