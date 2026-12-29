@@ -86,6 +86,16 @@ program. The bash guard takes the shell word directly after the pipe and
 allows every form, so the `deny` rows state the requirement. The controls
 carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
 
+The eight `loom-guard#194` rows cover a literal GNU `env -S` string, which is
+judged as the words it splits into, and a command name looked up at run time
+(`which`, `command -v`, and one nested in an `echo`). What a lookup prints
+depends on the shell that runs it (`PATH`, aliases, functions), and it can
+fail, so the walker does not guess the name. The Repo Skills bash guard still
+reads some of these (it denies the recursive remove in these rows, and asks
+for a force push or a hard reset), while Loom's bash guard allows them. The
+rows expect the deny, and `REPORT.md` lists them under "by design:
+unresolved, allowed".
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):
