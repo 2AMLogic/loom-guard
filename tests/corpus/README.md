@@ -86,6 +86,28 @@ program. The bash guard takes the shell word directly after the pipe and
 allows every form, so the `deny` rows state the requirement. The controls
 carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
 
+The forty-three `loom-guard#183` rows hold the line for a command substitution
+inside an array subscript in the element, length and default-value forms of
+`${A[…]}`, an element assignment
+with and without `+=`, and the explicit key of a compound assignment. The
+`deny` rows are the forms with a live `git checkout nosuchref` in the
+subscript, nested in another substitution or in backticks among them; their
+`expect` is the log-mode `would` of `primary-checkout-mutation:checkout`, the
+rule the inner command matches alone in the same fixture. The `allow` rows are
+the controls: each form with a plain subscript, a single-quoted associative
+key and an escaped dollar, which bash leaves inert, and a subscript the guard
+cannot parse, which allows with a diagnostic. The length form reads the
+subscript of an initialized array and skips it when the base is unset.
+Unsetting element zero removes a scalar and leaves an array in place. A
+nonempty scalar skips the fallback in `${answer:-…}`. The form without a
+colon only tests whether the scalar is set. A literal default can set that
+binding through `:=` or a scalar assignment. A readonly compound assignment
+skips its keys whether the attribute came from `readonly` or `declare -r`.
+A bare element assignment to the same array still reads the index.
+An assignment made by a redirect lasts in the calling shell for a builtin,
+but not for an external command. A literal `:=` default leaves a name
+nonempty, and a selected `:+` alternative is the value of its expansion.
+
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
 may create it. A command that runs later is judged from both (`loom-guard#30`):
@@ -154,9 +176,8 @@ When to use each disposition:
   is not `inert-data`, even when a quote inside makes it harmless: `eval`,
   `bash -c`, `bash` on a pipe, `psql`, a repository script.
 - `real-miss`: the Rust guard should fire here and does not. The rule exists
-  and a shape defeats it: a command substitution inside an array subscript,
-  `lastpipe`, the operand of `mapfile -t`, an empty word before a `cd`
-  target, a loop variable rebound inside its own loop. Each one is input for
+  and a shape defeats it: `lastpipe`, the operand of `mapfile -t`, an empty
+  word before a `cd` target, a loop variable rebound inside its own loop. Each one is input for
   its own issue; changing a rule to close it is out of this file's scope.
 - `undecided`: anything that needs a decision. In practice: bash fails closed
   where the guard resolves the target and allows (two assignments to one name,

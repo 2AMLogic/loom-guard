@@ -124,6 +124,12 @@ pub struct Assign {
     pub value: Option<Word>,
     /// `NAME+=value`.
     pub append: bool,
+    /// The `i` of an element assignment `d[i]=x`. Bash runs its
+    /// substitutions only when no command word is left after expansion:
+    /// before a command it rejects the name unread.
+    pub index: Option<Word>,
+    /// Each explicit key of `d=([k]=v)`.
+    pub keys: Vec<Word>,
 }
 
 /// One shell word: its raw text and its expansion pieces.
@@ -144,22 +150,45 @@ pub enum Part {
     /// `$NAME` / `${NAME}`; `true` when inside double quotes (no word
     /// splitting).
     Var(String, bool),
-    /// `${NAME:-word}` and friends: resolvable only if `NAME` is known.
+    /// A named default with a raw operand, for callers constructing words.
     VarOr {
         name: String,
         default: Option<String>,
     },
     /// `$( … )` or backticks: raw program text.
     CmdSub(String),
-    /// An expansion whose operands may run substitutions. Only a named
-    /// default-value expansion can take its result from a known variable.
+    /// An expansion whose operands may run substitutions. A named
+    /// conditional expansion has at most one word operand.
     Expansion {
-        value_from: Option<String>,
+        condition: Option<OperandCondition>,
         operands: Vec<Word>,
+    },
+    /// The subscript of an array expansion (`$(…)` in `${A[$(…)]}`), read
+    /// before the rest of the expansion. The length form needs a set base.
+    Subscript {
+        word: Word,
+        length_base: Option<String>,
     },
     /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, `<(…)`, …).
     /// Unresolvable.
     Opaque,
+}
+
+/// The test that selects the word operand of a named parameter expansion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperandCondition {
+    pub name: String,
+    pub test_null: bool,
+    pub quoted: bool,
+    pub kind: OperandKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperandKind {
+    Default,
+    AssignDefault,
+    Error,
+    Alternative,
 }
 
 #[derive(Debug, Clone)]
@@ -655,15 +684,20 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
         Item::Word(w) => out.words.push(mk_word(&w.value)),
         Item::AssignmentWord(a, w) => {
             if out.words.is_empty() {
-                let element = matches!(a.name, ast::AssignmentName::ArrayElementName(..));
+                let index = match &a.name {
+                    ast::AssignmentName::ArrayElementName(_, index) => Some(mk_word(index)),
+                    ast::AssignmentName::VariableName(_) => None,
+                };
                 let value = match &a.value {
-                    ast::AssignmentValue::Scalar(v) if !element => Some(mk_word(&v.value)),
+                    ast::AssignmentValue::Scalar(v) if index.is_none() => Some(mk_word(&v.value)),
                     _ => None,
                 };
                 out.assigns.push(Assign {
                     name: a.name.base_name().to_owned(),
                     value,
                     append: a.append,
+                    index,
+                    keys: keys_of(a),
                 });
             } else {
                 // Once the command word is present, keep the original operand.
@@ -692,6 +726,18 @@ fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
         K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
         _ => 1,
     })
+}
+
+/// The explicit keys of a compound assignment, as written. The values of
+/// an array assignment are not kept.
+fn keys_of(a: &ast::Assignment) -> Vec<Word> {
+    match &a.value {
+        ast::AssignmentValue::Array(items) => items
+            .iter()
+            .filter_map(|(key, _)| key.as_ref().map(|k| mk_word(&k.value)))
+            .collect(),
+        ast::AssignmentValue::Scalar(_) => Vec::new(),
+    }
 }
 
 /// `-` closes the descriptor. A move strips the suffix written in the
@@ -926,8 +972,49 @@ fn pieces_into(
             WordPiece::ArithmeticExpression(a) => {
                 out.push(arithmetic_operands(a, None));
             }
-            WordPiece::ParameterExpansion(pe) => out.push(param(pe, context)),
+            WordPiece::ParameterExpansion(pe) => {
+                // Bash reads the subscript before the rest of the expansion.
+                if let Some((name, index)) = subscript(pe) {
+                    // As a word of its own, whatever quotes enclose the
+                    // expansion: a single-quoted key stays inert inside
+                    // `"${A['…']}"` too.
+                    out.push(Part::Subscript {
+                        word: mk_word(index),
+                        length_base: matches!(pe, PE::ParameterLength { .. })
+                            .then(|| name.to_owned()),
+                    });
+                }
+                out.push(param(pe, context));
+            }
         }
+    }
+}
+
+/// The base name and raw subscript of an indexed parameter.
+fn subscript(pe: &PE) -> Option<(&str, &str)> {
+    let parameter = match pe {
+        PE::Parameter { parameter, .. }
+        | PE::UseDefaultValues { parameter, .. }
+        | PE::AssignDefaultValues { parameter, .. }
+        | PE::IndicateErrorIfNullOrUnset { parameter, .. }
+        | PE::UseAlternativeValue { parameter, .. }
+        | PE::ParameterLength { parameter, .. }
+        | PE::RemoveSmallestSuffixPattern { parameter, .. }
+        | PE::RemoveLargestSuffixPattern { parameter, .. }
+        | PE::RemoveSmallestPrefixPattern { parameter, .. }
+        | PE::RemoveLargestPrefixPattern { parameter, .. }
+        | PE::Substring { parameter, .. }
+        | PE::Transform { parameter, .. }
+        | PE::UppercaseFirstChar { parameter, .. }
+        | PE::UppercasePattern { parameter, .. }
+        | PE::LowercaseFirstChar { parameter, .. }
+        | PE::LowercasePattern { parameter, .. }
+        | PE::ReplaceSubstring { parameter, .. } => parameter,
+        PE::VariableNames { .. } | PE::MemberKeys { .. } => return None,
+    };
+    match parameter {
+        Parameter::NamedWithIndex { name, index } => Some((name, index)),
+        _ => None,
     }
 }
 
@@ -944,30 +1031,27 @@ fn push_lit(out: &mut Vec<Part>, t: &str, quoted: bool) {
     });
 }
 
-/// Keep operand boundaries and quote context. Only operands that might hold
-/// a substitution need a second word parse.
+/// Keep quote context for operands that affect traversal or a named result.
 fn with_operands<'a>(
-    value: Part,
     operands: impl IntoIterator<Item = &'a str>,
     context: Option<DoubleQuotedTextKind>,
+    condition: Option<OperandCondition>,
 ) -> Part {
     let words: Vec<_> = operands
         .into_iter()
-        .filter(|raw| raw.contains("$(") || raw.contains('`'))
+        .filter(|raw| {
+            condition.is_some() || raw.contains("$(") || raw.contains("${") || raw.contains('`')
+        })
         .map(|raw| Word {
             raw: raw.to_owned(),
             parts: word_parts(raw, context),
         })
         .collect();
-    if words.is_empty() {
-        value
+    if words.is_empty() && condition.is_none() {
+        Part::Opaque
     } else {
-        let value_from = match value {
-            Part::VarOr { name, .. } => Some(name),
-            _ => None,
-        };
         Part::Expansion {
-            value_from,
+            condition,
             operands: words,
         }
     }
@@ -982,7 +1066,7 @@ fn arithmetic_operands(
     let values = std::iter::once(first)
         .chain(second)
         .map(|e| e.value.as_str());
-    with_operands(Part::Opaque, values, Some(DoubleQuotedTextKind::HereDoc))
+    with_operands(values, Some(DoubleQuotedTextKind::HereDoc), None)
 }
 
 fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
@@ -1001,31 +1085,48 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             parameter,
             indirect,
             default_value,
-            ..
+            test_type,
         }
         | PE::AssignDefaultValues {
             parameter,
             indirect,
             default_value,
-            ..
+            test_type,
         } => {
-            let value = match (parameter, indirect) {
-                (Parameter::Named(name), false) => Part::VarOr {
-                    name: name.clone(),
-                    default: default_value.clone(),
-                },
-                _ => Part::Opaque,
+            let kind = if matches!(pe, PE::AssignDefaultValues { .. }) {
+                OperandKind::AssignDefault
+            } else {
+                OperandKind::Default
             };
-            with_operands(value, default_value.as_deref(), default_context)
+            with_operands(
+                default_value.as_deref(),
+                default_context,
+                operand_condition(parameter, *indirect, test_type, kind, context.is_some()),
+            )
         }
         PE::UseAlternativeValue {
+            parameter,
+            indirect,
+            test_type,
             alternative_value: operand,
-            ..
         }
         | PE::IndicateErrorIfNullOrUnset {
+            parameter,
+            indirect,
+            test_type,
             error_message: operand,
-            ..
-        } => with_operands(Part::Opaque, operand.as_deref(), default_context),
+        } => {
+            let kind = if matches!(pe, PE::UseAlternativeValue { .. }) {
+                OperandKind::Alternative
+            } else {
+                OperandKind::Error
+            };
+            with_operands(
+                operand.as_deref(),
+                default_context,
+                operand_condition(parameter, *indirect, test_type, kind, context.is_some()),
+            )
+        }
         PE::RemoveSmallestSuffixPattern { pattern, .. }
         | PE::RemoveLargestSuffixPattern { pattern, .. }
         | PE::RemoveSmallestPrefixPattern { pattern, .. }
@@ -1033,21 +1134,37 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
         | PE::UppercaseFirstChar { pattern, .. }
         | PE::UppercasePattern { pattern, .. }
         | PE::LowercaseFirstChar { pattern, .. }
-        | PE::LowercasePattern { pattern, .. } => {
-            with_operands(Part::Opaque, pattern.as_deref(), None)
-        }
+        | PE::LowercasePattern { pattern, .. } => with_operands(pattern.as_deref(), None, None),
         PE::ReplaceSubstring {
             pattern,
             replacement,
             ..
         } => with_operands(
-            Part::Opaque,
             std::iter::once(pattern.as_str()).chain(replacement.as_deref()),
+            None,
             None,
         ),
         PE::Substring { offset, length, .. } => arithmetic_operands(offset, length.as_ref()),
         // The other forms (`${#x}`, `${!x}`, …) have no word operand.
         _ => Part::Opaque,
+    }
+}
+
+fn operand_condition(
+    parameter: &Parameter,
+    indirect: bool,
+    test_type: &word::ParameterTestType,
+    kind: OperandKind,
+    quoted: bool,
+) -> Option<OperandCondition> {
+    match (parameter, indirect) {
+        (Parameter::Named(name), false) => Some(OperandCondition {
+            name: name.clone(),
+            quoted,
+            test_null: matches!(test_type, word::ParameterTestType::UnsetOrNull),
+            kind,
+        }),
+        _ => None,
     }
 }
 
@@ -1124,6 +1241,118 @@ mod tests {
             vec![Part::Var("HOME".into(), false), lit("/x", false)]
         );
         assert_eq!(parse_word("$(pwd)").unwrap(), vec![Part::CmdSub("pwd".into())]);
+    }
+
+    /// loom-guard#183: a subscript is a word of its own, read before the
+    /// expansion it belongs to, whatever quotes enclose that expansion.
+    #[test]
+    fn array_subscripts_are_words_of_their_own() {
+        let word = |raw: &str, parts: Vec<Part>| Word {
+            raw: raw.into(),
+            parts: Some(parts),
+        };
+        let sub = |raw: &str, parts: Vec<Part>| Part::Subscript {
+            word: word(raw, parts),
+            length_base: None,
+        };
+        let cmd = |s: &str| Part::CmdSub(s.into());
+        // Inside double quotes a single-quoted key stays inert, and an
+        // escaped dollar is text, as bash reads an associative key.
+        assert_eq!(
+            parse_word("\"${D['$(x)']}\"").unwrap(),
+            [sub("'$(x)'", vec![lit("$(x)", true)]), Part::Opaque]
+        );
+        assert_eq!(
+            parse_word(r#"${A[\$(x)]}"#).unwrap(),
+            [
+                sub(r"\$(x)", vec![lit("$", true), lit("(x)", false)]),
+                Part::Opaque
+            ]
+        );
+        // A bare, a double-quoted, a backtick and a nested substitution run.
+        assert_eq!(
+            parse_word("\"${#A[$(x)]}\"").unwrap(),
+            [
+                Part::Subscript {
+                    word: word("$(x)", vec![cmd("x")]),
+                    length_base: Some("A".into()),
+                },
+                Part::Opaque,
+            ]
+        );
+        assert_eq!(
+            parse_word("\"${A[\"$(x)\"]}\"").unwrap(),
+            [sub("\"$(x)\"", vec![cmd("x")]), Part::Opaque]
+        );
+        assert_eq!(parse_word("${A[`x`]}").unwrap(), [sub("`x`", vec![cmd("x")]), Part::Opaque]);
+        // The subscript comes first, then the form's own operands.
+        assert_eq!(
+            parse_word("\"${A[$(x)]:-$(y)}\"").unwrap(),
+            [
+                sub("$(x)", vec![cmd("x")]),
+                Part::Expansion {
+                    condition: None,
+                    operands: vec![word("$(y)", vec![cmd("y")])],
+                },
+            ]
+        );
+        // A named default records the operator even without substitutions.
+        for (raw, kind) in [
+            (r#""${A:-x}""#, OperandKind::Default),
+            (r#""${A:=x}""#, OperandKind::AssignDefault),
+        ] {
+            assert_eq!(
+                parse_word(raw).unwrap(),
+                [Part::Expansion {
+                    condition: Some(OperandCondition {
+                        name: "A".into(),
+                        test_null: true,
+                        quoted: true,
+                        kind,
+                    }),
+                    operands: vec![word("x", vec![lit("x", true)])],
+                }]
+            );
+        }
+        // An arithmetic key keeps its inner substitution reachable.
+        assert_eq!(
+            parse_word("${A[$(( $(x) + 0 ))]}").unwrap(),
+            [
+                sub(
+                    "$(( $(x) + 0 ))",
+                    vec![Part::Expansion {
+                        condition: None,
+                        operands: vec![word(
+                            " $(x) + 0 ",
+                            vec![lit(" ", true), cmd("x"), lit(" + 0 ", true)]
+                        )],
+                    }],
+                ),
+                Part::Opaque,
+            ]
+        );
+        // Assignments keep the index of an element and, apart from it, each
+        // explicit key of a compound assignment; a scalar keeps neither.
+        let s = simple_of("A[$(x)]+=y B=([$(z)]=w [k]=v) C=1");
+        let indexes: Vec<Option<&str>> = s
+            .assigns
+            .iter()
+            .map(|a| a.index.as_ref().map(|w| w.raw.as_str()))
+            .collect();
+        assert_eq!(indexes, [Some("$(x)"), None, None]);
+        let keys: Vec<Vec<&str>> = s
+            .assigns
+            .iter()
+            .map(|a| a.keys.iter().map(|w| w.raw.as_str()).collect())
+            .collect();
+        assert_eq!(keys, [vec![], vec!["$(z)", "k"], vec![]]);
+        let appends: Vec<bool> = s.assigns.iter().map(|a| a.append).collect();
+        assert_eq!(appends, [true, false, false]);
+        assert!(s.assigns[..2].iter().all(|a| a.value.is_none()));
+        assert!(matches!(
+            s.assigns[0].index.as_ref().and_then(|w| w.parts.as_deref()),
+            Some([Part::CmdSub(cmd)]) if cmd == "x"
+        ));
     }
 
     #[test]

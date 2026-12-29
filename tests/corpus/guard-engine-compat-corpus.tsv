@@ -5213,3 +5213,46 @@ allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#1
 # PR #176: in both cleanup cases the child uses its relative fallback path.
 allow	core	f() { local target="$src"; bash -c 'r{{}}m -rf "${target:-./build-output}"'; }; src=/ f		worktree			loom-guard#169	the child uses its fallback when the function local is unexported
 allow	core	target=/ exec -c bash -c 'r{{}}m -rf "${target:-./build-output}"'		worktree			loom-guard#169	exec -c clears the prefix assignment before the child uses its fallback
+deny	primary-checkout	echo "${A[$(git checkout nosuchref)]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an array element runs the command substitution in its subscript
+deny	primary-checkout	A=(seed); echo "${#A[$(git checkout nosuchref)]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	the length of an element of a set array runs the substitution in its subscript
+deny	primary-checkout	echo "${A[$(git checkout nosuchref)]:-x}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a default-value expansion runs the substitution in its subscript
+deny	primary-checkout	A[$(git checkout nosuchref)]=x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an element assignment runs the substitution in its subscript
+deny	primary-checkout	A[$(git checkout nosuchref)]+=x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an appending element assignment runs the substitution in its subscript
+deny	primary-checkout	A=([$(( $(git checkout nosuchref) + 0 ))]=x)		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an explicit key of a compound assignment runs the substitution in it
+deny	primary-checkout	echo "${A[$(echo "$(git checkout nosuchref)")]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a substitution nested in another one inside a subscript is reached
+deny	primary-checkout	echo "${A[`git checkout nosuchref`]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a backtick substitution in a subscript is reached
+allow	primary-checkout	echo "${A[$i]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	control for the element form: a plain subscript holds no command
+allow	primary-checkout	echo "${#A[$i]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	control for the length form: a plain subscript holds no command
+allow	primary-checkout	echo "${A[$i]:-x}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	control for the default-value form: a plain subscript holds no command
+allow	primary-checkout	A[$i]=x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	control for the element assignment: a plain subscript holds no command
+allow	primary-checkout	A[$i]+=x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	control for the appending element assignment: a plain subscript holds no command
+allow	primary-checkout	A=([$(( $i + 0 ))]=x)		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	control for the compound assignment: its key holds no command
+allow	primary-checkout	declare -A D; echo "${D['$(git checkout nosuchref)']}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a single-quoted associative key is literal data
+allow	primary-checkout	declare -A D; D['$(git checkout nosuchref)']=x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a single-quoted key of an element assignment is literal data
+allow	primary-checkout	declare -A D; D=(['$(git checkout nosuchref)']=x)		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a single-quoted key of a compound assignment is literal data
+allow	primary-checkout	echo "${A[\$(git checkout nosuchref)]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an escaped dollar in a subscript is literal text
+allow	primary-checkout	A=([$[1]=x)		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a subscript that does not parse allows with a diagnostic
+allow	primary-checkout	A=(["unterminated]=x)		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a subscript bash rejects too allows with a parse failure
+allow	primary-checkout	unset A; echo "${#A[$(git checkout nosuchref)]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	the length form skips the index of an unset variable
+allow	primary-checkout	A=(seed); answer=ready; echo "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a nonempty scalar skips the fallback and its subscript
+deny	primary-checkout	A=(seed); answer=; echo "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an empty scalar selects the fallback and its subscript
+allow	primary-checkout	A=(seed); readonly A; A=([$(git checkout nosuchref)]=x) true		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a readonly compound assignment fails before Bash reads the keys
+deny	primary-checkout	A=(seed); A=([$(git checkout nosuchref)]=x) true		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a writable compound assignment reads its keys before a command
+deny	primary-checkout	A=(seed); readonly A; A[$(git checkout nosuchref)]=x		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a bare readonly element assignment still reads its index
+allow	primary-checkout	answer=$(printf ready); echo "${answer-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a set scalar with unknown contents skips a fallback without the colon
+allow	primary-checkout	answer=$(printf ""); echo "${answer-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a set empty scalar also skips a fallback without the colon
+deny	primary-checkout	unset answer; echo "${answer-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an unset scalar selects the fallback without the colon
+allow	primary-checkout	unset answer; : "${answer:=ready}"; echo "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	assigning a literal default establishes the binding for the next command
+allow	primary-checkout	answer=; answer=${answer:-ready}; echo "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a selected literal fallback supplies the value of a scalar assignment
+deny	primary-checkout	unset answer; : "${answer:-ready}"; echo "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	expanding a default without assignment leaves the variable unset
+allow	primary-checkout	A=seed; unset 'A[0]'; echo "${#A[$(git checkout nosuchref)]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	unsetting element zero of a scalar removes the base and skips the length subscript
+deny	primary-checkout	A=(seed); unset 'A[0]'; echo "${#A[$(git checkout nosuchref)]}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	unsetting element zero of an array keeps the base and reads the length subscript
+allow	primary-checkout	A=(seed); declare -r A; A=([$(git checkout nosuchref)]=x) true		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	declare -r sets readonly before a subsequent compound assignment
+allow	primary-checkout	declare -ar A=(seed); A=([$(git checkout nosuchref)]=x) true		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a combined declaration and initialization makes the array readonly
+deny	primary-checkout	A=(seed); declare -pr A; A=([$(git checkout nosuchref)]=x) true		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a declaration query leaves the array writable
+allow	primary-checkout	unset op; /usr/bin/true <<<"${op:=checkout}"; git "${op:-status}" nosuchref		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an external command expands its redirect in a child, which keeps the assignment
+deny	primary-checkout	unset op; true <<<"${op:=checkout}"; git "${op:-status}" nosuchref		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a builtin expands its redirect in the calling shell, which keeps the assignment
+allow	primary-checkout	: "${answer:=ready}"; : "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a literal := default leaves an unknown name nonempty
+deny	primary-checkout	: "${answer=ready}"; : "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	= keeps an inherited empty value, so the fallback may run
+allow	primary-checkout	mode=on; answer=${mode:+ready}; : "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	a selected :+ alternative is the value of the expansion
+deny	primary-checkout	mode=; answer=${mode:+ready}; : "${answer:-${A[$(git checkout nosuchref)]}}"		main-checkout	LOOM_SWEEP_ID=step-builder-1-1		loom-guard#183	an unselected :+ alternative is empty, so the fallback runs

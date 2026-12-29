@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use loom_guard::config::{Config, Family};
 use loom_guard::{
-    evaluate_with, Decision, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict, MAX_NESTING,
-    RULES,
+    evaluate_with, Decision, Mode, ParseStatus, RepoInfo, RepoProbe, Request, Tier, Verdict,
+    MAX_NESTING, RULES,
 };
 
 const HOME: &str = "/home/u";
@@ -72,6 +72,10 @@ fn cat(parts: &[&str]) -> String {
 }
 
 fn eval_in(cmd: &str, cwd: &str) -> Verdict {
+    eval_in_with(cmd, cwd, &Config::default())
+}
+
+fn eval_in_with(cmd: &str, cwd: &str, config: &Config) -> Verdict {
     let req = Request {
         command: cmd.to_owned(),
         cwd: Some(cwd.to_owned()),
@@ -79,7 +83,7 @@ fn eval_in(cmd: &str, cwd: &str) -> Verdict {
         // An agent step: the primary-checkout rules apply.
         env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
     };
-    evaluate_with(&req, &Config::default(), &Probe)
+    evaluate_with(&req, config, &Probe)
 }
 
 fn eval(cmd: &str) -> Verdict {
@@ -172,6 +176,354 @@ fn a_named_default_with_a_substitution_still_resolves_a_known_variable() {
     for op in [":-", ":="] {
         let cmd = format!(r#"x={REPO}/a.md; echo hi > "${{x{op}$(printf unused)}}""#);
         assert_eq!(eval(&cmd), direct, "{cmd}");
+    }
+}
+
+/// loom-guard#183: bash runs the command substitution inside an array
+/// subscript, whatever form the subscript takes.
+#[test]
+fn judges_substitutions_in_array_subscripts() {
+    // Use the same command in each subscript so its verdict isolates
+    // whether the walker reached the substitution. The probe does no shell
+    // or file I/O.
+    let inner = "git checkout nosuchref";
+    let alone = eval_in(inner, REPO);
+    assert_eq!(alone.rule, Some("primary-checkout-mutation:checkout"), "{alone:?}");
+    assert_eq!(alone.would, Some(Decision::Deny), "{alone:?}");
+    let [target] = alone.matches.as_slice() else {
+        panic!("{alone:?}")
+    };
+    for template in [
+        r#"echo "${A[$(CMD)]}""#,
+        r#"A=(seed); echo "${#A[$(CMD)]}""#,
+        r#"echo "${A[$(CMD)]:-x}""#,
+        r#"A[$(CMD)]=x"#,
+        r#"A[$(CMD)]+=x"#,
+        r#"A=([$(( $(CMD) + 0 ))]=x)"#,
+        r#"A=([$(CMD)]=x)"#,
+        // A compound key runs before a command too, and an element index
+        // where the command words expand to nothing.
+        r#"A=([$(CMD)]=x) true"#,
+        r#"e=; A[$(CMD)]=x $e"#,
+        r#"A[$(CMD)]=x >/dev/null"#,
+        // A substitution nested in another one, and backticks.
+        r#"echo "${A[$(echo "$(CMD)")]}""#,
+        r#"echo "${A[`CMD`]}""#,
+        r#"A[$(echo `CMD`)]+=x"#,
+        r#"A=([$(( `CMD` + 0 ))]=x)"#,
+        // The other parameter forms that carry a subscript.
+        r#"echo "${A[$(CMD)]:=$(CMD)}""#,
+        r#"echo "${A[$(CMD)]:?msg}""#,
+        r#"echo "${A[$(CMD)]:+alt}""#,
+        r#"echo "${A[$(CMD)]:0:1}""#,
+        r#"echo "${A[$(CMD)]#x}""#,
+        r#"echo "${A[$(CMD)]/x/y}""#,
+        r#"echo "${A[$(CMD)]^^}""#,
+        r#"echo "${!A[$(CMD)]}""#,
+        // Unquoted, and in positions the walker reads apart from arguments.
+        r#"echo ${A[$(CMD)]}"#,
+        r#"for x in "${A[$(CMD)]}"; do echo "$x"; done"#,
+        r#"case "${A[$(CMD)]}" in *) echo ok ;; esac"#,
+        r#"cat <<EOF
+${A[$(CMD)]}
+EOF"#,
+    ] {
+        let cmd = template.replace("CMD", inner);
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+        assert!(v.matches.contains(target), "{cmd}: {v:?}");
+        assert_eq!(v.would, alone.would, "{cmd}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        // The control: the same form with a harmless substitution allows
+        // without the match.
+        let control = template.replace("CMD", "printf 0");
+        let v = eval_in(&control, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{control}: {v:?}");
+        assert!(!v.matches.contains(target), "{control}: {v:?}");
+    }
+    // As a redirect target the element stays unresolvable; its substitution
+    // is judged all the same.
+    let v = eval_in(r#"echo hi > "${A[$(git checkout nosuchref)]}""#, REPO);
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert!(v.matches.contains(target), "{v:?}");
+}
+
+/// Before a command bash rejects `A[…]=x` as an identifier and never reads
+/// the index.
+#[test]
+fn an_element_index_before_a_command_is_not_judged() {
+    for cmd in [
+        r#"A[$(git checkout nosuchref)]=x true"#,
+        r#"A[$(git checkout nosuchref)]+=x true"#,
+        r#"B=1 A[$(git checkout nosuchref)]=x echo hi"#,
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn length_subscripts_require_a_set_base() {
+    for (setup, runs) in [
+        (":", false),
+        ("unset A", false),
+        ("A=(seed); unset A", false),
+        ("unset A; A=(seed)", true),
+        ("A=()", true),
+        ("A=", true),
+        ("A=(seed); unset -f A", true),
+        (r#"A=seed; unset 'A[0]'"#, false),
+        (r#"A=seed; unset 'A[1]'"#, true),
+        (r#"A=(seed); unset 'A[0]'"#, true),
+        (r#"declare -a A; A=seed; unset 'A[0]'"#, true),
+        ("declare -a A", false),
+    ] {
+        let cmd = format!(r#"{setup}; echo "${{#A[$(git checkout nosuchref)]}}""#);
+        assert_checkout_substitution(&cmd, runs);
+    }
+    // The base check is specific to length. A regular access still reads
+    // its subscript when the variable is unset.
+    let cmd = r#"unset A; echo "${A[$(git checkout nosuchref)]}""#;
+    assert_checkout_substitution(cmd, true);
+}
+
+#[test]
+fn a_conditional_parameter_operand_only_walks_a_selected_subscript() {
+    for (binding, operator, runs) in [
+        ("answer=ready", ":-", false),
+        ("answer=", ":-", true),
+        ("answer=", "-", false),
+        ("unset answer", "-", true),
+        ("answer=ready", ":=", false),
+        ("answer=", ":=", true),
+        ("answer=ready", ":?", false),
+        ("answer=", ":?", true),
+        ("answer=ready", ":+", true),
+        ("answer=", ":+", false),
+        ("answer=", "+", true),
+        ("unset answer", "+", false),
+        ("answer=$(printf ready)", "-", false),
+        ("answer=$(printf '')", "-", false),
+        ("answer=$(printf ready)", "+", true),
+        ("answer=initial; if probe; then answer=left; else answer=right; fi", "-", false),
+    ] {
+        let cmd = format!(
+            r#"A=(seed); {binding}; echo "${{answer{operator}${{A[$(git checkout nosuchref)]}}}}""#,
+        );
+        assert_checkout_substitution(&cmd, runs);
+    }
+}
+
+#[test]
+fn parameter_defaults_update_later_operand_selection() {
+    for (setup, runs) in [
+        (r#"unset answer; : "${answer:=ready}""#, false),
+        (r#"unset answer; : "${answer=ready}""#, false),
+        (r#"unset answer; : "${answer:=}""#, true),
+        (r#"answer=; answer=${answer:-ready}"#, false),
+        (r#"unset answer; answer=${answer-ready}"#, false),
+        (r#"unset answer; first=x second=${answer:=ready} true"#, false),
+        (r#"unset answer; : "${answer:-ready}""#, true),
+        (r#"answer=; answer=${answer-ready}"#, true),
+        (r#"answer=; : "${answer=ready}""#, true),
+        (r#"unset answer; ( : "${answer:=ready}" )"#, true),
+        (r#"unset answer; : "${unknown:-${answer:=ready}}""#, true),
+    ] {
+        let cmd =
+            format!(r#"A=(seed); {setup}; : "${{answer:-${{A[$(git checkout nosuchref)]}}}}""#);
+        assert_checkout_substitution(&cmd, runs);
+    }
+    assert_checkout_substitution(
+        r#"unset answer; : "${answer:=ready}" "${answer:-${A[$(git checkout nosuchref)]}}""#,
+        false,
+    );
+    assert_checkout_substitution(
+        r#"unset answer; : "${answer:=ready}${answer:-${A[$(git checkout nosuchref)]}}""#,
+        false,
+    );
+}
+
+/// Only a redirect the current shell applies keeps what it assigns.
+#[test]
+fn a_redirect_assigns_only_in_the_shell_that_applies_it() {
+    for (command, kept) in [
+        (r#"true <missing-input <<<"${op:=checkout}""#, false),
+        (r#"true <<<"${op:=checkout}" <missing-input"#, true),
+        (r#"true <<<"${op:=checkout}""#, true),
+        (r#"command true <<<"${op:=checkout}""#, true),
+        (r#"{ /usr/bin/true; } <<<"${op:=checkout}""#, true),
+        (r#"f() { :; }; f <<<"${op:=checkout}""#, true),
+        (r#"/usr/bin/true <<<"${op:=checkout}""#, false),
+        (r#"command /usr/bin/true <<<"${op:=checkout}""#, false),
+        (r#"env true <<<"${op:=checkout}""#, false),
+        (r#"( : ) <<<"${op:=checkout}""#, false),
+    ] {
+        let cmd = format!(r#"unset op; {command}; git "${{op:-status}}" nosuchref"#);
+        assert_checkout_substitution(&cmd, kept);
+    }
+}
+
+/// `:=` on a name the walk does not know leaves it set and nonempty, and a
+/// selected `+` alternative is the value of its expansion.
+#[test]
+fn defaults_and_alternatives_leave_facts_about_their_result() {
+    for (setup, runs) in [
+        (r#": "${answer:=ready}""#, false),
+        (r#": "${answer=ready}""#, true),
+        (r#": "${answer:=}""#, true),
+        (r#": "${answer:=$unknown}""#, true),
+        (r#"/usr/bin/true <<<"${answer:=ready}""#, true),
+        (r#"true <<<"${answer:=ready}""#, false),
+        (r#"mode=on; answer="${mode:+two words}""#, false),
+        (r#"mode=; answer="${mode:+two words}""#, true),
+        (r#"mode=on; answer="${mode:?missing}""#, false),
+        (r#"mode=on; answer="${mode?missing}""#, false),
+        (r#"mode=; answer="${mode?missing}""#, true),
+        (r#"mode=on; answer=${mode:+ready}"#, false),
+        (r#"mode=on; answer=${mode+ready}"#, false),
+        (r#"mode=; answer=${mode:+ready}"#, true),
+        (r#"unset mode; answer=${mode+ready}"#, true),
+    ] {
+        let cmd = format!(r#"{setup}; : "${{answer:-${{A[$(git checkout nosuchref)]}}}}""#);
+        assert_checkout_substitution(&cmd, runs);
+    }
+    assert_checkout_substitution(r#"mode=on; git ${mode:+checkout nosuchref}"#, true);
+    assert_checkout_substitution(r#"mode=on; git "${mode:+checkout nosuchref}""#, false);
+    // An unselected alternative is empty, and unquoted it is no argument.
+    assert_checkout_substitution(r#"mode=; git ${mode:+-v} checkout nosuchref"#, true);
+    assert_checkout_substitution(
+        r#"mode=; answer=${mode:+ready}; : "${answer:+${A[$(git checkout nosuchref)]}}""#,
+        false,
+    );
+}
+
+#[test]
+fn readonly_arrays_skip_compound_keys_but_read_bare_element_indexes() {
+    for (command, runs) in [
+        (r#"A=(seed); readonly A; A=([$(git checkout nosuchref)]=x) true"#, false),
+        (r#"A=(seed); readonly A; A+=([$(git checkout nosuchref)]=x)"#, false),
+        (r#"A=(seed); declare -r A; A=([$(git checkout nosuchref)]=x) true"#, false),
+        (r#"declare -ar A=(seed); A=([$(git checkout nosuchref)]=x) true"#, false),
+        (r#"A=(seed); typeset -r -- A; A=([$(git checkout nosuchref)]=x) true"#, false),
+        (
+            r#"A=(seed); f() { local -r A=(seed); A=([$(git checkout nosuchref)]=x) true; }; f"#,
+            false,
+        ),
+        (
+            r#"A=(seed); f() { declare -r A; return; }; f; A=([$(git checkout nosuchref)]=x) true"#,
+            true,
+        ),
+        (
+            r#"A=(seed); f() { declare -gr A; }; f; A=([$(git checkout nosuchref)]=x) true"#,
+            false,
+        ),
+        (r#"A=(seed); declare -pr A; A=([$(git checkout nosuchref)]=x) true"#, true),
+        (r#"A=(seed); declare -- B=-r A; A=([$(git checkout nosuchref)]=x) true"#, true),
+        (r#"A=(seed); A=([$(git checkout nosuchref)]=x) true"#, true),
+        (r#"A=(seed); readonly A; A[$(git checkout nosuchref)]=x"#, true),
+        (r#"A=(seed); false && readonly A; A=([$(git checkout nosuchref)]=x) true"#, true),
+    ] {
+        assert_checkout_substitution(command, runs);
+    }
+}
+
+fn assert_checkout_substitution(cmd: &str, runs: bool) {
+    const CHECKOUT: &str = "primary-checkout-mutation:checkout";
+    let mut config = Config::default();
+    config.modes.insert(CHECKOUT.to_owned(), Mode::Deny);
+    let v = eval_in_with(cmd, REPO, &config);
+    assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+    assert_eq!(
+        v.decision,
+        if runs {
+            Decision::Deny
+        } else {
+            Decision::Allow
+        },
+        "{cmd}: {v:?}"
+    );
+    assert_eq!(v.rule, runs.then_some(CHECKOUT), "{cmd}: {v:?}");
+}
+
+/// Each assignment is expanded with the bindings to its left in force, not
+/// with the values they replace.
+#[test]
+fn assignment_substitutions_see_the_bindings_to_their_left() {
+    for template in [
+        r#"A[$(git "$op" nosuchref)]=x"#,
+        r#"A=([$(git "$op" nosuchref)]=x)"#,
+        r#"x=$(git "$op" nosuchref)"#,
+        r#"A=([$(git "$op" nosuchref)]=x) true"#,
+        r#"x=$(git "$op" nosuchref) true"#,
+    ] {
+        let cmd = format!("op=checkout; op=status {template}");
+        let v = eval_in(&cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+        let cmd = format!("op=status; op=checkout {template}");
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{cmd}: {v:?}");
+    }
+    // An append builds on the binding to its left, and command words are
+    // expanded without the assignments before them.
+    for cmd in [
+        r#"op=check; op+=out A[$(git "$op" nosuchref)]=x"#,
+        r#"op=checkout; op=status git "$op" nosuchref"#,
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn literal_array_subscripts_are_inert() {
+    // Bash leaves a single-quoted associative key and an escaped dollar as
+    // literal text, in every form, inside double quotes as well.
+    let text = "$(git checkout nosuchref)";
+    for cmd in [
+        format!(r#"declare -A D; echo "${{D['{text}']}}""#),
+        format!(r#"declare -A D; echo "${{#D['{text}']}}""#),
+        format!(r#"declare -A D; echo "${{D['{text}']:-x}}""#),
+        format!(r#"declare -A D; echo ${{D['{text}']}}"#),
+        format!(r#"declare -A D; D['{text}']=x"#),
+        format!(r#"declare -A D; D['{text}']+=x"#),
+        format!(r#"declare -A D; D=(['{text}']=x)"#),
+        format!(r#"echo "${{A[\{text}]}}""#),
+        format!(r#"echo "${{#A[\{text}]}}""#),
+        format!(r#"echo "${{A[\{text}]:-x}}""#),
+        // An associative key that is quoted text only.
+        r#"declare -A D; D=(["a b"]=x)"#.to_owned(),
+        r#"echo "${A[x]}""#.to_owned(),
+        r#"A[$i]=x; B=([k]=v)"#.to_owned(),
+    ] {
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert!(v.matches.is_empty() && v.unresolved.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn an_unparsable_subscript_allows_with_a_diagnostic() {
+    // A key the word parser cannot read is recorded as such, and judges
+    // nothing. Bash rejects the line as well.
+    let v = eval_in("A=([$[1]=x)", REPO);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert_eq!(v.unresolved, ["subscript-parse-error"], "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+    // The rest of the line is still judged.
+    let v = eval_in("A=([$[1]=x) git checkout nosuchref", REPO);
+    assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{v:?}");
+    assert_eq!(v.would, Some(Decision::Deny), "{v:?}");
+    assert_eq!(v.unresolved, ["subscript-parse-error"], "{v:?}");
+    // A subscript that fails the whole parse allows with the parse failure.
+    for cmd in [r#"A=(["unterminated]=x)"#, r#"echo ${A[a'b]}"#] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed, "{cmd}: {v:?}");
+        assert_eq!(v.unresolved, ["parse-error"], "{cmd}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
     }
 }
 
