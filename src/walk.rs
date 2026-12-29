@@ -29,6 +29,7 @@
 //! (an unset variable, a command substitution's output) stays unresolved, and
 //! the construct is recorded so the verdict can say so.
 
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -2996,24 +2997,28 @@ impl Walker<'_> {
     }
 
     /// Peel `env`'s own options and assignments. A split string (`-S`) is
-    /// replaced in `args` by its words, which `env` then reads as if they had
-    /// been written there; the returned index is into the rewritten `args`.
+    /// replaced by its words, which `env` then reads as if they had been
+    /// written there. `args` is left holding what remains to be run, so the
+    /// returned index is into the rewritten `args`.
+    ///
+    /// Words are taken from the front of a queue, so a rewrite never shifts
+    /// the words after it and repeating `-S` stays linear (loom-guard#198).
     fn peel_env(&mut self, inv: &mut Invocation, args: &mut Vec<Arg>) -> Option<usize> {
-        let mut i = 0;
-        while i < args.len() {
-            let Some(t) = args[i].as_str() else {
-                if args[i].is_option() {
+        let mut rest: VecDeque<Arg> = std::mem::take(args).into();
+        while let Some(arg) = rest.front() {
+            let Some(t) = arg.as_str() else {
+                if arg.is_option() {
                     self.out.note("launcher-option");
                     return None;
                 }
-                return Some(i);
+                break;
             };
-            if let Some((attached, glob)) = env_split_option(&args[i]) {
+            if let Some((attached, glob)) = env_split_option(arg) {
                 // The string is the rest of this word, or else the next one.
                 let (operand, used) = match attached {
-                    Some(s) => ((!glob).then(|| s.to_owned()), 1),
+                    Some(s) => ((!glob).then(|| innermost_split_string(s).to_owned()), 1),
                     None => {
-                        let next = args.get(i + 1).filter(|a| !a.glob);
+                        let next = rest.get(1).filter(|a| !a.glob);
                         (next.and_then(|a| a.text.clone()), 2)
                     }
                 };
@@ -3021,54 +3026,61 @@ impl Walker<'_> {
                     self.out.note("env-split-string");
                     return None;
                 };
-                args.splice(i..i + used, words.iter().map(|w| Arg::lit(w)));
+                rest.drain(..used.min(rest.len()));
+                for w in words.iter().rev() {
+                    rest.push_front(Arg::lit(w));
+                }
                 continue;
             }
-            match t {
-                "--" => return Some(i + 1),
-                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
-                "-u" | "--unset" => i += 2,
+            // How many words this option or assignment takes.
+            let used = match t {
+                "--" => {
+                    rest.pop_front();
+                    break;
+                }
+                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => 1,
+                "-u" | "--unset" => 2,
                 "-C" | "--chdir" => {
-                    inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
+                    inv.cwd = rest.get(1).and_then(|a| inv.path(a));
                     if inv.cwd.is_none() {
                         self.out.note("launcher-cwd");
                     }
-                    i += 2;
+                    2
                 }
                 _ if t.starts_with("--chdir=") => {
                     inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
-                    i += 1;
+                    1
                 }
-                _ if t.starts_with("--unset=") => i += 1,
+                _ if t.starts_with("--unset=") => 1,
                 _ if t.starts_with("-C") && t.len() > 2 => {
                     inv.cwd = inv.path(&Arg::lit(&t[2..]));
-                    i += 1;
+                    1
                 }
                 _ if t.starts_with('-') && t.len() > 1 => {
                     // A flag cluster such as `-iC dir`.
                     if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
-                        i += 1;
-                        continue;
-                    }
-                    if t[1..].ends_with('C')
+                        1
+                    } else if t[1..].ends_with('C')
                         && t[1..t.len() - 1]
                             .chars()
                             .all(|c| matches!(c, 'i' | '0' | 'v'))
                     {
-                        inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
-                        i += 2;
-                        continue;
+                        inv.cwd = rest.get(1).and_then(|a| inv.path(a));
+                        2
+                    } else {
+                        return None;
                     }
-                    return None;
                 }
                 _ if is_assignment(t) => {
-                    inv.assigns.push(split_assign(&args[i]));
-                    i += 1;
+                    inv.assigns.push(split_assign(arg));
+                    1
                 }
-                _ => return Some(i),
-            }
+                _ => break,
+            };
+            rest.drain(..used.min(rest.len()));
         }
-        Some(i)
+        *args = rest.into();
+        Some(0)
     }
 
     fn peel_xargs(&mut self, args: &[Arg], replace: &mut Option<String>) -> Option<usize> {
@@ -3341,19 +3353,37 @@ fn launcher_name(n: &str) -> &'static str {
 /// cluster) or `--split-string`. Returns the string when it is attached to the
 /// option, and whether an unquoted glob could rewrite it.
 fn env_split_option(a: &Arg) -> Option<(Option<&str>, bool)> {
-    let t = a.as_str()?;
+    let attached = split_option(a.as_str()?)?;
+    Some((attached, attached.is_some() && a.glob))
+}
+
+/// The split-string option spelled by `t`, with its attached string if any.
+fn split_option(t: &str) -> Option<Option<&str>> {
     if t == "--split-string" {
-        return Some((None, false));
+        return Some(None);
     }
     if let Some(s) = t.strip_prefix("--split-string=") {
-        return Some((Some(s), a.glob));
+        return Some(Some(s));
     }
     let cluster = t.strip_prefix('-')?;
     let (flags, rest) = cluster.split_once('S')?;
     flags
         .chars()
         .all(|c| matches!(c, 'i' | '0' | 'v'))
-        .then(|| ((!rest.is_empty()).then_some(rest), a.glob))
+        .then(|| (!rest.is_empty()).then_some(rest))
+}
+
+/// The string at the bottom of a chain such as `-S-S-Sx`. A string without
+/// blanks, quotes, escapes or `$` splits into itself, so each attached option
+/// in it would be read in turn, copying the rest of the word every time. Skip
+/// those layers in one pass (loom-guard#198).
+fn innermost_split_string(mut s: &str) -> &str {
+    if !s.contains([' ', '\t', '\n', '\r', '\x0b', '\x0c', '\'', '"', '\\', '$']) {
+        while let Some(Some(inner)) = split_option(s) {
+            s = inner;
+        }
+    }
+    s
 }
 
 /// Split a GNU `env -S` string into words, for the subset of its grammar made
