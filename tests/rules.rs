@@ -514,6 +514,47 @@ fn unsupported_env_split_string_is_unresolved() {
     denied_by(&format!("env -S \"$({delete})\""), "catastrophic:gh-repo-delete");
 }
 
+/// loom-guard#198: a long run of `-S` is rewritten in linear time, and is
+/// still judged to the end. Rewriting in quadratic time takes minutes at this
+/// length, far past the generous bound.
+#[test]
+fn repeated_env_split_string_is_linear() {
+    const N: usize = 200_000;
+    let rm = cat(&["rm -r", "f /"]);
+    let start = std::time::Instant::now();
+    for padding in [
+        "-S ".repeat(N),
+        format!("{} ", "-S".repeat(N)),
+        format!("{} ", "--split-string=".repeat(N)),
+    ] {
+        denied_by(&format!("env {padding}{rm}"), "catastrophic:rm-root");
+        let v = eval(&format!("env {padding}x"));
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
+/// loom-guard#198: an attached chain means what its innermost string means.
+#[test]
+fn chained_env_split_strings() {
+    let rm = cat(&["rm -r", "f"]);
+    for cmd in [
+        format!("env -S-S-iS{} /", rm),
+        format!("env -S'-S-S {rm} /'"),
+        format!("env --split-string=--split-string='{rm} /'"),
+        format!("env -S '-S-S' '{rm} /'"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+    for cmd in ["env -S-S#x", "env -S-S*", "env -S-S\\$X", "env -S-S"] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    }
+}
+
 /// loom-guard#194: a command name looked up at run time stays unresolved; the
 /// lookup inside the substitution is still walked.
 #[test]
