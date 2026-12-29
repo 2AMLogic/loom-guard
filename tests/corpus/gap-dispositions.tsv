@@ -184,5 +184,4 @@ undecided	test-guard-destructive-write-confinement.sh	cd /tmp/p && for n in a; d
 undecided	test-guard-guide-step3-admissible.sh	DOCS_WT=/tmp/x; F=name; r{{}}m -f "$DOCS_WT/$F"					the target is /tmp/x/name, built from two variables; bash cannot resolve it and fails closed
 undecided	#16886	f() ( cp src {{REPO}}/defaults/hooks/g )		worktree	LOOM_WORKTREE_PATH={{WT}}		a function with a subshell body that is never called; bash judges the definition (status open-bug)
 inert-data	#16909	echo pre > /dev/null\{{NL}}# aws s3 r{{}}b foo-bucket		worktree	LOOM_WORKTREE_PATH={{WT}}		the line continuation joins the lines: the words are `echo` arguments and its redirect target
-real-miss	#17094	cd $OPTS {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		an empty unquoted `$OPTS` leaves the cd one operand, the primary checkout; the walker counts that word, takes the cd for failed and keeps the worktree for the commit
 inert-data	#17140	echo a\; cp /tmp/a {{REPO}}/oos/		worktree	LOOM_WORKTREE_PATH={{WT}}		the escaped `;` makes the rest one `echo` argument; no cp runs

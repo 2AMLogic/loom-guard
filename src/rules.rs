@@ -297,6 +297,8 @@ impl<'a> Ctx<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub rule: &'static str,
+    /// Fired only from a guessed reading (`Invocation::log_only`).
+    pub log_only: bool,
 }
 
 /// Run every check over the walk.
@@ -316,7 +318,7 @@ pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
                 if rule(h.rule).is_some_and(|r| r.tier == Tier::Catastrophic) {
                     hits.unresolved("cwd-ambiguous");
                 } else {
-                    hits.add(h.rule);
+                    hits.record(h.rule, inv.log_only);
                 }
             }
             for c in spec.classes {
@@ -340,14 +342,19 @@ struct Hits {
 
 impl Hits {
     fn add(&mut self, id: &'static str) {
+        self.record(id, false);
+    }
+
+    fn record(&mut self, id: &'static str, log_only: bool) {
         // An unknown id is a bug the `every_added_id_exists` test catches;
         // in a release build it is dropped rather than crashing the hook.
         debug_assert!(rule(id).is_some(), "unknown rule id {id}");
         if rule(id).is_none() {
             return;
         }
-        if !self.list.iter().any(|h| h.rule == id) {
-            self.list.push(Hit { rule: id });
+        match self.list.iter_mut().find(|h| h.rule == id) {
+            Some(h) => h.log_only &= log_only,
+            None => self.list.push(Hit { rule: id, log_only }),
         }
     }
 
@@ -424,6 +431,7 @@ fn check(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                         text: Some(of.to_owned()),
                         raw: of.to_owned(),
                         glob: false,
+                        may_vanish: false,
                     });
                     write_target(t.as_deref(), ctx, h);
                 }
@@ -854,6 +862,7 @@ fn writer_operands(inv: &Invocation, ctx: &Ctx) -> Vec<Option<String>> {
                         text: Some(d.into()),
                         raw: d.into(),
                         glob: false,
+                        may_vanish: false,
                     })];
                 }
             }
@@ -1041,7 +1050,13 @@ fn git(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
     let mut i = 0;
     // Global options before the subcommand.
     while i < args.len() {
-        let Some(t) = args[i].as_str() else { return };
+        let Some(t) = args[i].as_str() else {
+            // It may be an option or nothing at all, with a subcommand after.
+            if args[i].may_vanish {
+                h.unresolved("git-option");
+            }
+            return;
+        };
         match t {
             "-C" => {
                 cwd = match (cwd.as_deref(), args.get(i + 1).and_then(Arg::as_str)) {
@@ -1858,6 +1873,7 @@ fn cargo_clean(inv: &Invocation, ctx: &Ctx, h: &mut Hits) {
                 text: Some(d.into()),
                 raw: d.into(),
                 glob: false,
+                may_vanish: false,
             });
         }
     }

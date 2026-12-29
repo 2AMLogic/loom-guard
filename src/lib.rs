@@ -182,15 +182,15 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
 
     let mut matches: Vec<Match> = hits
         .iter()
-        .filter_map(|h| rules::rule(h.rule))
-        .map(|r| Match {
-            rule: r.id,
-            tier: r.tier,
-            mode: r.mode_in(cfg),
-            action: r.action,
-        })
-        .map(|mut m| {
-            if (failed || ambiguous_heredoc) && m.tier != Tier::Catastrophic {
+        .filter_map(|h| rules::rule(h.rule).map(|r| (r, h.log_only)))
+        .map(|(r, log_only)| {
+            let mut m = Match {
+                rule: r.id,
+                tier: r.tier,
+                mode: r.mode_in(cfg),
+                action: r.action,
+            };
+            if log_only || (failed || ambiguous_heredoc) && m.tier != Tier::Catastrophic {
                 m.mode = Mode::Log;
             }
             m

@@ -51,6 +51,8 @@ pub struct Arg {
     pub raw: String,
     /// Holds an unquoted glob character (`*`, `?`, `[`).
     pub glob: bool,
+    /// Unknown, and nothing but unquoted expansions: bash may drop the word.
+    pub may_vanish: bool,
 }
 
 impl Arg {
@@ -59,6 +61,7 @@ impl Arg {
             text: Some(s.to_owned()),
             raw: s.to_owned(),
             glob: false,
+            may_vanish: false,
         }
     }
 
@@ -67,6 +70,7 @@ impl Arg {
             text: None,
             raw: raw.to_owned(),
             glob: false,
+            may_vanish: false,
         }
     }
 
@@ -500,6 +504,9 @@ pub struct Invocation {
     /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
     /// a directory the walk only suspects, so it may log but never enforce.
     pub speculative: bool,
+    /// Judged from `Scope::guess_cwd`: no rule it fires enforces, whatever
+    /// mode the rule is configured in.
+    pub log_only: bool,
 }
 
 impl Invocation {
@@ -515,6 +522,7 @@ impl Invocation {
             additional_pipe_producers: vec![],
             xargs_input: None,
             speculative: false,
+            log_only: false,
         }
     }
 
@@ -708,6 +716,14 @@ struct Scope {
     /// `target` the chain moved there, so later commands are judged from both.
     /// Counts only while `cwd` still equals `entry`.
     maybe_cwd: Option<(String, String)>,
+    /// `(entry, target)` after a `cd` with too many operands unless some
+    /// vanish (`cd $OPTS dir`). The walk goes on as if it failed, and also
+    /// judges later commands from `target`, log only. It changes nothing
+    /// else, and counts only while `cwd` still equals `entry`.
+    guess_cwd: Option<(String, String)>,
+    /// `None` while `IFS` is the default. Otherwise every character it may
+    /// hold, or `None` when that is unknown.
+    ifs: Option<Option<String>>,
     pipe_context: PipeContext,
     /// Open descriptors with tracked input: a compound command's stdin
     /// and bindings a bare `exec` keeps for the rest of the shell.
@@ -743,6 +759,9 @@ impl Scope {
         }
         if name == "SHELL" {
             self.inherited_shell = None;
+        }
+        if name == "IFS" {
+            self.ifs = Some(value.clone());
         }
         match value {
             Some(v) => self.vars.insert(name.to_owned(), v),
@@ -787,6 +806,13 @@ impl Scope {
                 self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
+            if self.guess_cwd.is_none() {
+                self.guess_cwd = o.guess_cwd;
+            }
+            self.ifs = match (self.ifs.take(), o.ifs) {
+                (Some(a), Some(b)) => Some(a.zip(b).map(|(a, b)| a + &b)),
+                (a, b) => a.or(b),
+            };
             if o.inherited_shell != self.inherited_shell {
                 self.inherited_shell = None;
             }
@@ -1549,9 +1575,17 @@ impl Walker<'_> {
     }
 
     /// Expand one word to argument(s). Only a bare unquoted `$VAR` whose
-    /// value is known is field-split; anything else that would split is
-    /// unresolved.
+    /// value is known is field-split, and a word of unquoted expansions that
+    /// are all known to be empty is dropped; anything else that would split
+    /// is unresolved.
     fn expand(&mut self, w: &Word, sc: &Scope) -> Vec<Arg> {
+        if ifs_affects(w, sc) {
+            self.out.note("word-splitting");
+            return vec![Arg::unknown(&w.raw)];
+        }
+        if known_empty(w, sc) {
+            return vec![];
+        }
         if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
             if let Some(v) = sc.vars.get(n) {
                 return v.split_whitespace().map(Arg::lit).collect();
@@ -1560,7 +1594,9 @@ impl Walker<'_> {
         if let Some(words) = brace_alternatives(w) {
             return words.iter().flat_map(|w| self.expand(w, sc)).collect();
         }
-        vec![self.resolve(w, sc)]
+        let mut arg = self.resolve(w, sc);
+        arg.may_vanish = arg.text.is_none() && may_vanish(w);
+        vec![arg]
     }
 
     fn resolve(&mut self, w: &Word, sc: &Scope) -> Arg {
@@ -1608,6 +1644,7 @@ impl Walker<'_> {
             text: Some(text),
             raw: w.raw.clone(),
             glob,
+            may_vanish: false,
         }
     }
 
@@ -1852,6 +1889,31 @@ impl Walker<'_> {
             self.simple_at(s, &mut other, written_from);
             for inv in &mut self.out.invocations[start..] {
                 inv.speculative = true;
+            }
+        }
+        let guess = match (&sc.guess_cwd, &sc.cwd) {
+            (Some((entry, target)), Some(c)) if entry == c => Some(target.clone()),
+            _ => None,
+        };
+        if let Some(target) = guess {
+            let mut other = sc.clone();
+            other.guess_cwd = None;
+            other.maybe_cwd = None;
+            other.cwd = Some(target);
+            other.spelled = None;
+            // Nothing the guessed reading does reaches the real one.
+            let kept = (
+                self.created.clone(),
+                self.failed_cd.clone(),
+                self.missing_cd,
+                self.last_missing.clone(),
+            );
+            let start = self.out.invocations.len();
+            self.simple_at(s, &mut other, written_from);
+            (self.created, self.failed_cd, self.missing_cd, self.last_missing) = kept;
+            for inv in &mut self.out.invocations[start..] {
+                inv.speculative = true;
+                inv.log_only = true;
             }
         }
         self.simple_at(s, sc, written_from)
@@ -2365,7 +2427,34 @@ impl Walker<'_> {
             return;
         }
         if ops.len() > 1 {
-            return; // bash: too many arguments; nothing changes
+            // bash: too many arguments; nothing changes. Unless words of
+            // unknown value vanish: then it may work (`Scope::guess_cwd`).
+            let kept: Vec<&Arg> = ops.iter().copied().filter(|a| !a.may_vanish).collect();
+            if kept.len() > 1 || kept.len() == ops.len() || no_cd {
+                return;
+            }
+            let target = match kept.first() {
+                None if name == "cd" => var("HOME"),
+                None => sc.dirstack.last().cloned().flatten(),
+                Some(a) if a.is("-") && name == "cd" => var("OLDPWD"),
+                // A `pushd` rotation: which entry is not worth guessing.
+                Some(a) if name == "pushd" && a.raw.starts_with('+') => None,
+                Some(a) => match a.as_str() {
+                    Some(t) if !t.starts_with('/') => sc.cd_base().map(|c| repo::join(c, t)),
+                    _ => self.abs(a, sc),
+                },
+            };
+            if let (Some(entry), Some(t)) = (sc.cwd.clone(), target) {
+                if self.can_enter(&t) {
+                    let phys = if (self.enterable)(&t) {
+                        (self.physical)(&t)
+                    } else {
+                        t
+                    };
+                    sc.guess_cwd = Some((entry, phys));
+                }
+            }
+            return;
         }
         let target = match ops.first() {
             None if name == "cd" => var("HOME"),
@@ -2466,6 +2555,7 @@ impl Walker<'_> {
     fn enter(&self, sc: &mut Scope, target: String) {
         // A definite cwd settles what a failed-cd chain left open.
         sc.maybe_cwd = None;
+        sc.guess_cwd = None;
         if (self.enterable)(&target) {
             let phys = (self.physical)(&target);
             sc.spelled = (phys != target).then(|| (target, phys.clone()));
@@ -3301,6 +3391,69 @@ fn launcher_name(n: &str) -> &'static str {
         "xargs" => "xargs",
         _ => "launcher",
     }
+}
+
+/// The word is nothing but unquoted expansions, so bash drops it when they
+/// all expand to nothing. Quoting is not recorded on every part, so any
+/// quote in the word counts as quoted.
+fn only_unquoted_expansions(w: &Word) -> bool {
+    w.raw.starts_with(['$', '`'])
+        && !w.raw.contains(['"', '\''])
+        && w.parts.as_deref().is_some_and(|parts| {
+            parts
+                .iter()
+                .all(|p| !matches!(p, Part::Lit { .. } | Part::Tilde(_) | Part::Var(_, true)))
+        })
+}
+
+/// Every expansion in the word is a variable known to be empty (or blank:
+/// default field splitting leaves nothing of it).
+fn known_empty(w: &Word, sc: &Scope) -> bool {
+    let blank = |n: &str| {
+        sc.vars
+            .get(n)
+            .is_some_and(|v| v.chars().all(|c| matches!(c, ' ' | '\t' | '\n')))
+    };
+    only_unquoted_expansions(w)
+        && w.parts.iter().flatten().all(|p| match p {
+            Part::Var(n, _) => blank(n),
+            Part::VarOr { name, default } => {
+                default.as_deref().unwrap_or("").is_empty() && blank(name)
+            }
+            _ => false,
+        })
+}
+
+/// A word of unknown value that bash may drop altogether.
+fn may_vanish(w: &Word) -> bool {
+    only_unquoted_expansions(w)
+        && w.parts.iter().flatten().all(|p| match p {
+            Part::Var(n, _) => n != "PWD",
+            Part::VarOr { default, .. } => default.as_deref().unwrap_or("").is_empty(),
+            _ => true,
+        })
+}
+
+/// The command changed `IFS` and the word has an unquoted variable that it
+/// may split other than the default would.
+fn ifs_affects(w: &Word, sc: &Scope) -> bool {
+    let Some(ifs) = &sc.ifs else {
+        return false;
+    };
+    let value = |n: &str| match n {
+        "PWD" => sc.cwd.as_ref(),
+        _ => sc.vars.get(n),
+    };
+    let affected = |n: &str| match (ifs, value(n)) {
+        (Some(ifs), Some(v)) => v.contains(|c: char| c.is_whitespace() || ifs.contains(c)),
+        _ => true,
+    };
+    let quoted = w.raw.starts_with('"');
+    w.parts.iter().flatten().any(|p| match p {
+        Part::Var(n, false) => affected(n),
+        Part::VarOr { name, .. } => !quoted && affected(name),
+        _ => false,
+    })
 }
 
 fn is_assignment(t: &str) -> bool {

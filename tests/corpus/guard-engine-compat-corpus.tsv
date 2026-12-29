@@ -5213,3 +5213,14 @@ allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#1
 # PR #176: in both cleanup cases the child uses its relative fallback path.
 allow	core	f() { local target="$src"; bash -c 'r{{}}m -rf "${target:-./build-output}"'; }; src=/ f		worktree			loom-guard#169	the child uses its fallback when the function local is unexported
 allow	core	target=/ exec -c bash -c 'r{{}}m -rf "${target:-./build-output}"'		worktree			loom-guard#169	exec -c clears the prefix assignment before the child uses its fallback
+# --- loom-guard#184: an unquoted expansion that may leave a cd no word ---
+deny	primary-checkout	cd $OPTS {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a value the guard does not know may vanish
+deny	primary-checkout	pushd $OPTS {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	pushd shares it
+deny	primary-checkout	OPTS=; X=; cd $OPTS$X {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	two known-empty expansions make no word
+deny	primary-checkout	OPTS=; cd ${OPTS:-} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	an empty default makes no word
+allow	primary-checkout	OPTS=; cd "$OPTS" {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	control: a quoted empty word is an operand, so the cd fails
+allow	primary-checkout	OPTS=-P; cd $OPTS {{WT}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	control: a set value
+allow	primary-checkout	cd $OPTS {{WT}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	control: an unknown value and a harmless target
+allow	primary-checkout	cd "$OPTS" {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	control: a quoted unknown value stays an operand
+allow	primary-checkout	IFS=:; OPTS=:; cd $OPTS {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a changed IFS leaves the expansion unresolved
+allow	primary-checkout	cd {{REPO}} && git $OPTS commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	an unknown word among the global options is unresolved

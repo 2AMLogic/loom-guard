@@ -93,6 +93,12 @@ a relative write fires if either directory is denied, and is allowed only when
 both are permitted. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`,
 from Loom) carries its log-mode `would=deny` again.
 
+The 10 `loom-guard#184` rows hold the line for a `cd` or `pushd` with a
+word that is only unquoted expansions. Known to be empty, the word is dropped.
+Of unknown value, the walk goes on as if the `cd` failed and also judges later
+commands from the target, in log mode only. A quoted word always stays an
+operand.
+
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
 newline, `{{REPO}}` the fixture's primary checkout, and so on);
 `tests/support/corpus_decode.rs` decodes them at run time, for `tests/corpus.rs`
