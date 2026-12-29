@@ -440,6 +440,101 @@ fn protected_force_ops_still_take_the_checked_out_branch() {
     assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{v:?}");
 }
 
+/// loom-guard#194: a literal `env -S` string is judged as the words it splits
+/// into.
+#[test]
+fn env_split_string_is_judged_as_its_words() {
+    let delete = cat(&["gh repo del", "ete o/r --yes"]);
+    let spellings = |s: &str| {
+        [
+            format!("env -S {s}"),
+            format!("env --split-string {s}"),
+            format!("env --split-string={s}"),
+            format!("env -S{s}"),
+            format!("env -iS {s}"),
+        ]
+    };
+    denied_by(&format!("env {delete}"), "catastrophic:gh-repo-delete");
+    for cmd in spellings(&format!("'{delete}'")) {
+        denied_by(&cmd, "catastrophic:gh-repo-delete");
+    }
+    for cmd in spellings("'printf hello'") {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // Quoted words, a trailing argument, env's own options in and around the
+    // string, assignments and a nested shell.
+    let rm = cat(&["rm -r", "f"]);
+    for cmd in [
+        cat(&["env -S 'gh repo del", "ete' o/r --yes"]),
+        cat(&["env -S 'gh \"repo\" del", "ete \"o/my repo\"'"]),
+        cat(&["env -S \"sh -c 'gh repo del", "ete o/r --yes'\""]),
+        cat(&["env -S '-i A=1 gh repo del", "ete o/r --yes'"]),
+    ] {
+        denied_by(&cmd, "catastrophic:gh-repo-delete");
+    }
+    for cmd in [
+        cat(&["env -C / -S '", &rm, " .'"]),
+        cat(&["env -S '-C / ", &rm, "' ."]),
+        cat(&["env -S '", &rm, "' /"]),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+    // The argument boundaries are env's: one argument holding a space is one
+    // path, not two.
+    let one = eval(&cat(&["env -S '", &rm, " \"/tmp/a /\"'"]));
+    assert_eq!(one.decision, Decision::Allow, "{one:?}");
+    assert_eq!(one.parse, ParseStatus::Understood, "{one:?}");
+}
+
+/// loom-guard#194: a string that is unknown, malformed or outside the
+/// supported grammar is unresolved, and nothing is enforced on a guess.
+#[test]
+fn unsupported_env_split_string_is_unresolved() {
+    let delete = cat(&["gh repo del", "ete o/r --yes"]);
+    for cmd in [
+        "env -S".to_owned(),
+        "env -S \"$X\"".to_owned(),
+        "env --split-string \"$X\"".to_owned(),
+        "env --split-string=\"$X\"".to_owned(),
+        "env -S *".to_owned(),
+        format!("env -S \"{delete} '\""),
+        format!("env -S '{delete} \"'"),
+        format!("env -S '{delete} ${{X}}'"),
+        format!("env -S '{delete} \"$X\"'"),
+        format!("env -S '{delete} \\t'"),
+        format!("env -S '# x' {delete}"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    }
+    // What the walker sees on its own is still judged.
+    denied_by(&format!("env -S \"$({delete})\""), "catastrophic:gh-repo-delete");
+}
+
+/// loom-guard#194: a command name looked up at run time stays unresolved; the
+/// lookup inside the substitution is still walked.
+#[test]
+fn looked_up_command_names_are_unresolved() {
+    for cmd in [
+        "$(which printf) hello",
+        "$(command -v printf) hello",
+        "$(echo $(which printf)) hello",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    }
+    denied_by(
+        &cat(&["$(echo $(gh repo del", "ete o/r --yes)) hello"]),
+        "catastrophic:gh-repo-delete",
+    );
+    let v = eval("cmd=printf; $cmd hello");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}
+
 #[test]
 fn remote_repo_delete() {
     denied_by(&cat(&["gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete");

@@ -2848,10 +2848,10 @@ impl Walker<'_> {
             let Some(name) = inv.name().map(str::to_owned) else {
                 return;
             };
-            let args: Vec<Arg> = inv.args().to_vec();
+            let mut args: Vec<Arg> = inv.args().to_vec();
             let peeled = match name.as_str() {
                 "sudo" | "doas" => self.peel_sudo(inv, &args),
-                "env" => self.peel_env(inv, &args),
+                "env" => self.peel_env(inv, &mut args),
                 "nice" => skip_opts(&args, &["-n", "--adjustment"], 0, |t| {
                     t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit())
                 }),
@@ -2999,7 +2999,10 @@ impl Walker<'_> {
         Some(i)
     }
 
-    fn peel_env(&mut self, inv: &mut Invocation, args: &[Arg]) -> Option<usize> {
+    /// Peel `env`'s own options and assignments. A split string (`-S`) is
+    /// replaced in `args` by its words, which `env` then reads as if they had
+    /// been written there; the returned index is into the rewritten `args`.
+    fn peel_env(&mut self, inv: &mut Invocation, args: &mut Vec<Arg>) -> Option<usize> {
         let mut i = 0;
         while i < args.len() {
             let Some(t) = args[i].as_str() else {
@@ -3009,6 +3012,22 @@ impl Walker<'_> {
                 }
                 return Some(i);
             };
+            if let Some((attached, glob)) = env_split_option(&args[i]) {
+                // The string is the rest of this word, or else the next one.
+                let (operand, used) = match attached {
+                    Some(s) => ((!glob).then(|| s.to_owned()), 1),
+                    None => {
+                        let next = args.get(i + 1).filter(|a| !a.glob);
+                        (next.and_then(|a| a.text.clone()), 2)
+                    }
+                };
+                let Some(words) = operand.and_then(|s| split_env_string(&s)) else {
+                    self.out.note("env-split-string");
+                    return None;
+                };
+                args.splice(i..i + used, words.iter().map(|w| Arg::lit(w)));
+                continue;
+            }
             match t {
                 "--" => return Some(i + 1),
                 "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
@@ -3019,10 +3038,6 @@ impl Walker<'_> {
                         self.out.note("launcher-cwd");
                     }
                     i += 2;
-                }
-                "-S" | "--split-string" => {
-                    self.out.note("env-split-string");
-                    return None;
                 }
                 _ if t.starts_with("--chdir=") => {
                     inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
@@ -3324,6 +3339,55 @@ fn launcher_name(n: &str) -> &'static str {
         "xargs" => "xargs",
         _ => "launcher",
     }
+}
+
+/// Whether `a` is `env`'s split-string option: `-S` (alone or ending a flag
+/// cluster) or `--split-string`. Returns the string when it is attached to the
+/// option, and whether an unquoted glob could rewrite it.
+fn env_split_option(a: &Arg) -> Option<(Option<&str>, bool)> {
+    let t = a.as_str()?;
+    if t == "--split-string" {
+        return Some((None, false));
+    }
+    if let Some(s) = t.strip_prefix("--split-string=") {
+        return Some((Some(s), a.glob));
+    }
+    let cluster = t.strip_prefix('-')?;
+    let (flags, rest) = cluster.split_once('S')?;
+    flags
+        .chars()
+        .all(|c| matches!(c, 'i' | '0' | 'v'))
+        .then(|| ((!rest.is_empty()).then_some(rest), a.glob))
+}
+
+/// Split a GNU `env -S` string into words, for the subset of its grammar made
+/// of whitespace-separated words and single or double quotes. `None` for
+/// anything else: a backslash escape, a `$` outside single quotes (`${VAR}`
+/// reads the environment), a `#` comment or an unterminated quote.
+fn split_env_string(s: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for c in s.chars() {
+        match (quote, c) {
+            (_, '\\') => return None,
+            (Some(open), _) if c == open => quote = None,
+            (None | Some('"'), '$') => return None,
+            (Some(_), _) => word.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') => words.extend(word.take()),
+            (None, '#') if word.is_none() => return None,
+            (None, _) => word.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    words.extend(word);
+    Some(words)
 }
 
 fn is_assignment(t: &str) -> bool {
