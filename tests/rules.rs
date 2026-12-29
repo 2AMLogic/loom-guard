@@ -4431,6 +4431,7 @@ fn an_expansion_that_leaves_no_word_is_dropped_from_a_cd() {
 fn a_guessed_cwd_never_enforces_and_weakens_nothing() {
     let json = serde_json::json!({"guards": {"modes": {
         "primary-checkout-mutation:commit": "deny",
+        "worktree-write-confinement": "deny",
     }}});
     let cfg = Config::resolve(|_| None, Some(&json));
     let run = |cmd: String| {
@@ -4447,6 +4448,9 @@ fn a_guessed_cwd_never_enforces_and_weakens_nothing() {
     assert_eq!(guessed.would, Some(Decision::Deny), "{guessed:?}");
     let known = run(format!("OPTS=; cd $OPTS {REPO} && git commit -m x"));
     assert_eq!(known.decision, Decision::Deny, "{known:?}");
+    let redirected = run(format!("cd $OPTS /tmp; {{ :; }} > {REPO}/fixture.out"));
+    assert_eq!(redirected.decision, Decision::Deny, "{redirected:?}");
+    assert_eq!(redirected.rule, Some("worktree-write-confinement"));
 
     // The reading where the cd failed still enforces, also past a branch, a
     // later `cd -`, and from the primary checkout.
@@ -4484,4 +4488,37 @@ fn a_changed_ifs_or_a_vanishing_git_option_is_recorded() {
     // `git -C $X` with `X` empty takes `commit` as the directory.
     let v = eval_in("X=; git -C $X commit -m x", REPO);
     assert!(v.matches.is_empty(), "{v:?}");
+}
+
+#[test]
+fn quotes_in_a_substitution_belong_to_its_program() {
+    for (word, may_vanish) in [
+        (r#"$(echo "$opts")"#, true),
+        (r#"`echo "$opts"`"#, true),
+        (r#""$(echo "$opts")""#, false),
+        (r#"$(echo "$opts")"""#, false),
+    ] {
+        let v = eval(&format!("git {word} status"));
+        assert_eq!(v.unresolved.contains(&"git-option"), may_vanish, "{word}: {v:?}");
+    }
+}
+
+#[test]
+fn a_catastrophic_hit_only_in_the_vanishing_operand_reading_keeps_its_id() {
+    let cmd = cat(&["cd $opts /home; r", "m -r u"]);
+    let v = eval_in(&cmd, "/tmp");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.would, Some(Decision::Deny), "{v:?}");
+    assert!(
+        v.matches
+            .iter()
+            .any(|m| m.rule == "catastrophic:rm-home" && m.mode == loom_guard::Mode::Log),
+        "{v:?}"
+    );
+
+    let missing = cat(&["cd /home/missing && :; r", "m -r ../u"]);
+    let v = eval_in(&missing, "/tmp/fixture");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.unresolved.contains(&"cwd-ambiguous"), "{v:?}");
+    assert!(!v.matches.iter().any(|m| m.rule == "catastrophic:rm-home"));
 }

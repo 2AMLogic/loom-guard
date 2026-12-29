@@ -309,13 +309,13 @@ pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
         hits.add("catastrophic:fork-bomb");
     }
     for inv in &walk.invocations {
-        if inv.speculative {
-            // Judged from a cwd the walk only suspects: it may log, but an
-            // enforced (catastrophic) verdict needs a cwd the walk knows.
+        if inv.speculative || inv.log_only {
             let mut spec = Hits::default();
             check(inv, ctx, &mut spec);
             for h in spec.list {
-                if rule(h.rule).is_some_and(|r| r.tier == Tier::Catastrophic) {
+                // A missing target may never exist. A vanishing operand,
+                // however, gives a known alternative whose hits can be logged.
+                if inv.speculative && rule(h.rule).is_some_and(|r| r.tier == Tier::Catastrophic) {
                     hits.unresolved("cwd-ambiguous");
                 } else {
                     hits.record(h.rule, inv.log_only);
@@ -331,6 +331,8 @@ pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
     for c in hits.classes.drain(..) {
         walk.note(c);
     }
+    // On an equal mode and action the existing reading keeps the deciding ID.
+    hits.list.sort_by_key(|hit| hit.log_only);
     hits.list
 }
 

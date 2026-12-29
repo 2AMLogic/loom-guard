@@ -16,7 +16,8 @@ use brush_parser::ast::{
     IoFileRedirectKind as K, IoFileRedirectTarget as T, IoRedirect as R,
 };
 use brush_parser::word::{
-    self, DoubleQuotedTextKind, Parameter, ParameterExpr as PE, TildeExpr, WordPiece,
+    self, DoubleQuotedTextKind, Parameter, ParameterExpr as PE, SpecialParameter, TildeExpr,
+    WordPiece,
 };
 use brush_parser::{ParserOptions, Token};
 
@@ -148,18 +149,46 @@ pub enum Part {
     VarOr {
         name: String,
         default: Option<String>,
+        quoted: bool,
     },
-    /// `$( … )` or backticks: raw program text.
-    CmdSub(String),
+    /// Raw program text inside `$( … )` or backticks, and its outer quote context.
+    CmdSub(String, bool),
     /// An expansion whose operands may run substitutions. Only a named
     /// default-value expansion can take its result from a known variable.
     Expansion {
-        value_from: Option<String>,
+        value: ExpansionValue,
         operands: Vec<Word>,
+        quoted: bool,
     },
-    /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, `<(…)`, …).
-    /// Unresolvable.
+    /// A path supplied by the shell, such as `~+` or `<(…)`.
     Opaque,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpansionValue {
+    Variable(String),
+    /// The exact number is unresolved, but the expansion retains an argument.
+    Number,
+    Unknown,
+}
+
+impl Part {
+    pub(crate) fn unquoted_variable(&self) -> Option<&str> {
+        match self {
+            Self::Var(n, false)
+            | Self::VarOr {
+                name: n,
+                quoted: false,
+                ..
+            }
+            | Self::Expansion {
+                value: ExpansionValue::Variable(n),
+                quoted: false,
+                ..
+            } => Some(n),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -921,10 +950,14 @@ fn pieces_into(
                 _ => Part::Opaque,
             }),
             WordPiece::CommandSubstitution(s) | WordPiece::BackquotedCommandSubstitution(s) => {
-                out.push(Part::CmdSub(s.clone()))
+                out.push(Part::CmdSub(s.clone(), quoted))
             }
             WordPiece::ArithmeticExpression(a) => {
-                out.push(arithmetic_operands(a, None));
+                out.push(Part::Expansion {
+                    value: ExpansionValue::Number,
+                    operands: arithmetic_operands(a, None),
+                    quoted,
+                });
             }
             WordPiece::ParameterExpansion(pe) => out.push(param(pe, context)),
         }
@@ -946,43 +979,30 @@ fn push_lit(out: &mut Vec<Part>, t: &str, quoted: bool) {
 
 /// Keep operand boundaries and quote context. Only operands that might hold
 /// a substitution need a second word parse.
-fn with_operands<'a>(
-    value: Part,
+fn operand_words<'a>(
     operands: impl IntoIterator<Item = &'a str>,
     context: Option<DoubleQuotedTextKind>,
-) -> Part {
-    let words: Vec<_> = operands
+) -> Vec<Word> {
+    operands
         .into_iter()
         .filter(|raw| raw.contains("$(") || raw.contains('`'))
         .map(|raw| Word {
             raw: raw.to_owned(),
             parts: word_parts(raw, context),
         })
-        .collect();
-    if words.is_empty() {
-        value
-    } else {
-        let value_from = match value {
-            Part::VarOr { name, .. } => Some(name),
-            _ => None,
-        };
-        Part::Expansion {
-            value_from,
-            operands: words,
-        }
-    }
+        .collect()
 }
 
 fn arithmetic_operands(
     first: &ast::UnexpandedArithmeticExpr,
     second: Option<&ast::UnexpandedArithmeticExpr>,
-) -> Part {
+) -> Vec<Word> {
     // Arithmetic expands dollar and backtick substitutions even between
     // single quotes. As in a here-doc body, quote characters are ordinary.
     let values = std::iter::once(first)
         .chain(second)
         .map(|e| e.value.as_str());
-    with_operands(Part::Opaque, values, Some(DoubleQuotedTextKind::HereDoc))
+    operand_words(values, Some(DoubleQuotedTextKind::HereDoc))
 }
 
 fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
@@ -992,11 +1012,26 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
         }
         _ => DoubleQuotedTextKind::WordInDoubleQuotes,
     });
-    match pe {
+    let quoted = context.is_some();
+    let mut value = ExpansionValue::Unknown;
+    let operands = match pe {
         PE::Parameter {
             parameter: Parameter::Named(name),
             indirect: false,
-        } => Part::Var(name.clone(), context.is_some()),
+        } => return Part::Var(name.clone(), quoted),
+        PE::ParameterLength { .. }
+        | PE::Parameter {
+            parameter:
+                Parameter::Special(
+                    SpecialParameter::PositionalParameterCount
+                    | SpecialParameter::LastExitStatus
+                    | SpecialParameter::ProcessId,
+                ),
+            indirect: false,
+        } => {
+            value = ExpansionValue::Number;
+            Vec::new()
+        }
         PE::UseDefaultValues {
             parameter,
             indirect,
@@ -1009,14 +1044,18 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             default_value,
             ..
         } => {
-            let value = match (parameter, indirect) {
-                (Parameter::Named(name), false) => Part::VarOr {
-                    name: name.clone(),
-                    default: default_value.clone(),
-                },
-                _ => Part::Opaque,
-            };
-            with_operands(value, default_value.as_deref(), default_context)
+            let words = operand_words(default_value.as_deref(), default_context);
+            if let (Parameter::Named(name), false) = (parameter, indirect) {
+                if words.is_empty() {
+                    return Part::VarOr {
+                        name: name.clone(),
+                        default: default_value.clone(),
+                        quoted,
+                    };
+                }
+                value = ExpansionValue::Variable(name.clone());
+            }
+            words
         }
         PE::UseAlternativeValue {
             alternative_value: operand,
@@ -1025,7 +1064,7 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
         | PE::IndicateErrorIfNullOrUnset {
             error_message: operand,
             ..
-        } => with_operands(Part::Opaque, operand.as_deref(), default_context),
+        } => operand_words(operand.as_deref(), default_context),
         PE::RemoveSmallestSuffixPattern { pattern, .. }
         | PE::RemoveLargestSuffixPattern { pattern, .. }
         | PE::RemoveSmallestPrefixPattern { pattern, .. }
@@ -1033,21 +1072,20 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
         | PE::UppercaseFirstChar { pattern, .. }
         | PE::UppercasePattern { pattern, .. }
         | PE::LowercaseFirstChar { pattern, .. }
-        | PE::LowercasePattern { pattern, .. } => {
-            with_operands(Part::Opaque, pattern.as_deref(), None)
-        }
+        | PE::LowercasePattern { pattern, .. } => operand_words(pattern.as_deref(), None),
         PE::ReplaceSubstring {
             pattern,
             replacement,
             ..
-        } => with_operands(
-            Part::Opaque,
-            std::iter::once(pattern.as_str()).chain(replacement.as_deref()),
-            None,
-        ),
+        } => operand_words(std::iter::once(pattern.as_str()).chain(replacement.as_deref()), None),
         PE::Substring { offset, length, .. } => arithmetic_operands(offset, length.as_ref()),
-        // The other forms (`${#x}`, `${!x}`, …) have no word operand.
-        _ => Part::Opaque,
+        // The remaining forms have no word operand.
+        _ => Vec::new(),
+    };
+    Part::Expansion {
+        value,
+        operands,
+        quoted,
     }
 }
 
@@ -1123,7 +1161,7 @@ mod tests {
             parse_word("$HOME/x").unwrap(),
             vec![Part::Var("HOME".into(), false), lit("/x", false)]
         );
-        assert_eq!(parse_word("$(pwd)").unwrap(), vec![Part::CmdSub("pwd".into())]);
+        assert_eq!(parse_word("$(pwd)").unwrap(), vec![Part::CmdSub("pwd".into(), false)]);
     }
 
     #[test]
@@ -1235,7 +1273,7 @@ mod tests {
         assert_eq!(var.subscript.as_ref().map(|s| s.raw.as_str()), Some("$(printf 0)"));
         assert!(matches!(
             var.subscript.as_ref().unwrap().parts.as_deref(),
-            Some([Part::CmdSub(cmd)]) if cmd == "printf 0"
+            Some([Part::CmdSub(cmd, _)]) if cmd == "printf 0"
         ));
         // A `\<newline>` between `{f}` and the operator is nothing.
         for src in [
@@ -1572,7 +1610,7 @@ mod named_fd_tests {
         assert_eq!(var.subscript.as_ref().map(|s| s.raw.as_str()), Some("$(printf 0)"));
         assert!(matches!(
             var.subscript.as_ref().unwrap().parts.as_deref(),
-            Some([Part::CmdSub(cmd)]) if cmd == "printf 0"
+            Some([Part::CmdSub(cmd, _)]) if cmd == "printf 0"
         ));
     }
 
