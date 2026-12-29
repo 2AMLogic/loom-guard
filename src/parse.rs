@@ -9,6 +9,7 @@
 //! process substitution is kept as raw program text, which the walker parses
 //! again with `parse_program_raw`.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use brush_parser::ast::{
@@ -235,7 +236,8 @@ pub struct FdVar {
     pub subscript: Option<Word>,
 }
 
-/// The parser options the guard uses: bash, with extglob.
+/// The parser options the guard uses: bash, with extglob. A command written
+/// `!(…)` is the exception ([`space_negated_subshells`]).
 fn options() -> ParserOptions {
     ParserOptions::default()
 }
@@ -251,12 +253,155 @@ pub(crate) fn parse_program(src: &str) -> Result<Node, String> {
 /// Parse a whole program whose here-document delimiters are already
 /// normalized. `Err` carries the parser's message.
 pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
+    let src = &*space_negated_subshells(src);
     let (prog, blanked) = parse_ast(src)?;
     let mut items = Vec::new();
     for cc in &prog.complete_commands {
         items.push(list(cc, src, &blanked));
     }
     Ok(Node::Seq(items))
+}
+
+/// `src` with a space put between `!` and `(` wherever `!(…)` is a whole
+/// command. Bash with `extglob` off (the non-interactive default) runs the
+/// body as a negated subshell, while the parser, which has extglob on, reads
+/// one glob word and would not see it. As an argument or a `case` pattern,
+/// `!(…)` stays a glob.
+fn space_negated_subshells(src: &str) -> Cow<'_, str> {
+    if !src.contains('!') {
+        return Cow::Borrowed(src);
+    }
+    let mut opts = options();
+    opts.enable_extended_globbing = false;
+    // A line that does not tokenize does not parse either.
+    let Ok(toks) = brush_parser::uncached_tokenize_str(src, &opts.tokenizer_options()) else {
+        return Cow::Borrowed(src);
+    };
+    let at = negated_subshells(src, &toks);
+    if at.is_empty() {
+        return Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + at.len());
+    let mut from = 0;
+    for end in at {
+        out.push_str(&src[from..end]);
+        out.push(' ');
+        from = end;
+    }
+    out.push_str(&src[from..]);
+    Cow::Owned(out)
+}
+
+/// The byte offsets just past each `!` of `toks` (read with extglob off) that
+/// negates a subshell written against it.
+fn negated_subshells(src: &str, toks: &[Token]) -> Vec<usize> {
+    let mut out = Vec::new();
+    // Whether the next token may start a command.
+    let mut start = true;
+    // One entry per open `case`: whether its patterns are being read, and
+    // the parentheses open inside them.
+    let mut cases: Vec<(bool, usize)> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        if let Some((pattern @ true, depth)) = cases.last_mut() {
+            match tok.to_str() {
+                // The optional `(` before a first pattern is not counted.
+                "(" if !matches!(toks[i - 1].to_str(), "in" | ";;" | ";&" | ";;&" | "\n") => {
+                    *depth += 1;
+                }
+                ")" if *depth > 0 => *depth -= 1,
+                ")" => (*pattern, start) = (false, true),
+                "esac" if *depth == 0 => {
+                    cases.pop();
+                    start = false;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match tok {
+            Token::Operator(op, _) => {
+                if matches!(op.as_str(), ";;" | ";&" | ";;&") {
+                    if let Some(case) = cases.last_mut() {
+                        case.0 = true;
+                    }
+                }
+                start = !op.starts_with(['<', '>']) && op != "&>" && op != "&>>";
+            }
+            Token::Word(word, loc) => {
+                if start && word == "!" && is_whole_subshell(src, toks, i) {
+                    out.push(loc.end.byte_offset);
+                }
+                if start && word == "case" {
+                    cases.push((false, 0));
+                } else if start && word == "esac" {
+                    cases.pop();
+                } else if word == "in" && i >= 2 && toks[i - 2].to_str() == "case" {
+                    if let Some(case) = cases.last_mut() {
+                        case.0 = true;
+                    }
+                }
+                start = start
+                    && matches!(
+                        word.as_str(),
+                        "!" | "{"
+                            | "if"
+                            | "then"
+                            | "elif"
+                            | "else"
+                            | "while"
+                            | "until"
+                            | "do"
+                            | "time"
+                            | "-p"
+                            | "coproc"
+                    );
+            }
+        }
+    }
+    out
+}
+
+/// Whether the `!` at `toks[i]` is followed at once by a `(…)` that ends the
+/// command. A word after the `)` makes it part of a glob (`!(a)/run x`).
+fn is_whole_subshell(src: &str, toks: &[Token], i: usize) -> bool {
+    let end = toks[i].location().end.byte_offset;
+    let Some(open @ Token::Operator(op, _)) = toks.get(i + 1) else {
+        return false;
+    };
+    if op != "("
+        || !src
+            .get(end..open.location().start.byte_offset)
+            .is_some_and(joins)
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (at, tok) in toks.iter().enumerate().skip(i + 1) {
+        match tok {
+            Token::Operator(o, _) if o == "(" => depth += 1,
+            Token::Operator(o, _) if o == ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    return match toks.get(at + 1) {
+                        Some(Token::Word(w, _)) => {
+                            matches!(w.as_str(), "then" | "do" | "else" | "elif" | "fi" | "done" | "}")
+                                // The descriptor of a redirection (`2>&1`).
+                                || (w.bytes().all(|b| b.is_ascii_digit())
+                                    && toks.get(at + 2).is_some_and(|t| t.to_str().starts_with(['<', '>'])))
+                        }
+                        _ => true,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether only `\<newline>` separates two tokens.
+fn joins(gap: &str) -> bool {
+    gap.is_empty() || gap == "\\\n".repeat(gap.len() / 2)
 }
 
 /// The AST of `src`, with the `{var}>…` words [`without_named_fds`] blanked
@@ -334,10 +479,6 @@ fn named_fd_words(src: &str, toks: &[Token]) -> Option<Vec<(NamedFd, Range<usize
     /// A redirection operator after which a word must follow.
     fn opens_operand(op: &str) -> bool {
         matches!(op, "<" | ">" | ">>" | "<>" | ">|" | "<&" | ">&" | "<<<" | "<<" | "<<-")
-    }
-    /// Whether only `\<newline>` separates the word from its operator.
-    fn joins(gap: &str) -> bool {
-        gap.is_empty() || gap == "\\\n".repeat(gap.len() / 2)
     }
     let mut out = Vec::new();
     for (i, tok) in toks.iter().enumerate() {

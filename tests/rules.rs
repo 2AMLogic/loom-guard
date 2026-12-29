@@ -4388,3 +4388,60 @@ fn rules_in_no_family_fire_with_every_family_off() {
         }
     }
 }
+
+/// `!(…)` as a whole command is a negated subshell when extglob is off.
+#[test]
+fn compact_negation_judges_the_subshell_body() {
+    let rm = cat(&["rm -r", "f /"]);
+    let del = cat(&["gh repo ", "delete acme/widgets"]);
+    for (body, rule) in [
+        (&rm, "catastrophic:rm-root"),
+        (&del, "catastrophic:gh-repo-delete"),
+    ] {
+        for template in [
+            "!(CMD)",
+            "! (CMD)",
+            "!\\\n(CMD)",
+            "! !(CMD)",
+            "!(!(CMD))",
+            "!(true; CMD)",
+            "!(CMD) 2>&1",
+            "!(CMD) >log | cat",
+            "true && !(CMD)",
+            "ls @(a|b); !(CMD)",
+            "echo hi\n!(CMD)",
+            "( !(CMD) )",
+            "{ !(CMD); }",
+            "if !(CMD) then :; fi",
+            "while !(CMD); do :; done",
+            "time !(CMD)",
+            "f() { !(CMD); }; f",
+            "echo \"$(!(CMD))\"",
+            "case x in x) !(CMD);; esac",
+            "case x in !(y)) :;; esac; !(CMD)",
+            "cat <<E\ntext\nE\n!(CMD)",
+        ] {
+            denied_by(&template.replace("CMD", body), rule);
+        }
+    }
+}
+
+#[test]
+fn extended_glob_words_are_not_negations() {
+    for cmd in [
+        r"printf '%s\n' !(example)",
+        "echo if !(a)",
+        "ls -d !(a|b)",
+        "x=1; ls !(x)",
+        "case x in !(a)) echo;; !(b)|c) echo;; (!(d)) echo;; esac",
+        "[[ a == !(b) ]] && echo",
+        "for f in !(a); do echo; done",
+        "cat < !(a)",
+        "!(a)/run",
+        "echo '!(a)' \"!(b)\" # !(c)",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    }
+}
