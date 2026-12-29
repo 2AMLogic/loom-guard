@@ -1200,6 +1200,8 @@ fn walk_flow(
 enum WordEvaluation {
     Substitutions,
     Resolve,
+    /// Assignment values are never field-split.
+    Scalar,
     /// Brace alternatives reuse the substitution walk of the original word.
     BraceValue,
 }
@@ -1879,9 +1881,16 @@ impl Walker<'_> {
                     operands,
                 } => self
                     .parameter_operand(condition, operands, sc, preceding, walk, text.is_some())
-                    .map(|(value, operand_glob)| {
+                    .and_then(|(value, operand_glob)| {
+                        if evaluation != WordEvaluation::Scalar
+                            && !condition.quoted
+                            && value.contains(char::is_whitespace)
+                        {
+                            self.out.note("word-splitting");
+                            return None;
+                        }
                         glob |= operand_glob;
-                        Cow::Owned(value)
+                        Some(Cow::Owned(value))
                     }),
                 Part::Expansion {
                     condition: None,
@@ -1925,7 +1934,10 @@ impl Walker<'_> {
                 Part::Var(n, _) if n == "PWD" => sc.cwd.as_deref().map(Cow::Borrowed),
                 Part::Var(n, quoted) => {
                     let v = sc.value(n);
-                    if !quoted && v.is_some_and(|v| v.contains(char::is_whitespace)) {
+                    if evaluation != WordEvaluation::Scalar
+                        && !quoted
+                        && v.is_some_and(|v| v.contains(char::is_whitespace))
+                    {
                         self.out.note("word-splitting");
                         None
                     } else {
@@ -1960,16 +1972,15 @@ impl Walker<'_> {
         match sc.operand_selected(condition) {
             // `+`/`:+` expands to nothing when its operand is not selected.
             Some(false) if resolve && alternative => Some((String::new(), false)),
-            Some(false) if resolve && returns_default => {
-                sc.value(&condition.name).map(|v| (v.to_owned(), false))
-            }
+            // A successful ? or :? check also returns the parameter itself.
+            Some(false) if resolve => sc.value(&condition.name).map(|v| (v.to_owned(), false)),
             Some(false) => None,
             Some(true) if assigns || (resolve && (returns_default || alternative)) => {
                 let value = operands.first().map_or_else(
                     || Some((String::new(), false)),
                     |word| {
                         let evaluation = if walk {
-                            WordEvaluation::Resolve
+                            WordEvaluation::Scalar
                         } else {
                             WordEvaluation::BraceValue
                         };
@@ -1983,9 +1994,7 @@ impl Walker<'_> {
                         Binding::Scalar(value.as_ref().map(|(text, _)| text.clone())),
                     );
                 }
-                // The walk does not field-split an expansion, so keep an
-                // alternative that bash may split opaque.
-                value.filter(|(text, _)| !alternative || !text.contains(char::is_whitespace))
+                value
             }
             Some(true) if walk => {
                 for word in operands {
@@ -2021,14 +2030,29 @@ impl Walker<'_> {
         }
     }
 
-    /// Expand one word to argument(s). Only a bare unquoted `$VAR` whose
-    /// value is known is field-split; anything else that would split is
-    /// unresolved.
+    /// Field-split known bare, unquoted parameters. A compound word
+    /// that would require splitting stays unresolved.
     fn expand(&mut self, w: &Word, sc: &mut Scope) -> Vec<Arg> {
         if let Some([Part::Var(n, false)]) = w.parts.as_deref() {
             if let Some(v) = sc.value(n) {
                 return v.split_whitespace().map(Arg::lit).collect();
             }
+        }
+        // Split a bare parameter expansion only after its operand (including
+        // any := assignment) has been evaluated once as a scalar.
+        if matches!(
+            w.parts.as_deref(),
+            Some([Part::Expansion {
+                condition: Some(_),
+                ..
+            }])
+        ) && !w.raw.contains(['"', '\'', '\\'])
+        {
+            let arg = self.resolve_word(w, sc, None, WordEvaluation::Scalar);
+            if let Some(text) = arg.as_str() {
+                return text.split_whitespace().map(Arg::lit).collect();
+            }
+            return vec![arg];
         }
         if let Some(words) = brace_alternatives(w) {
             self.word_subs(w, sc, None);
@@ -2094,7 +2118,16 @@ impl Walker<'_> {
         let mut r = Redirs::default();
         // Track bindings whose descriptor number Bash allocates at runtime.
         let mut named_inputs: HashMap<&str, InputBinding> = HashMap::new();
+        // Bash stops expanding operands at the first failed open. Still
+        // inspect later redirects in case the filesystem changes before
+        // execution, but keep their assignments out of the calling shell.
+        let mut speculative = None;
         for red in rs {
+            let sc = if r.fails {
+                speculative.get_or_insert_with(|| sc.clone())
+            } else {
+                &mut *sc
+            };
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
@@ -2359,7 +2392,7 @@ impl Walker<'_> {
                 }
             }
             let mut v = match &a.value {
-                Some(w) => self.resolve(w, at, None),
+                Some(w) => self.resolve_word(w, at, None, WordEvaluation::Scalar),
                 None => Arg::unknown("(array)"),
             };
             if a.append {

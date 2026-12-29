@@ -348,6 +348,8 @@ fn parameter_defaults_update_later_operand_selection() {
 #[test]
 fn a_redirect_assigns_only_in_the_shell_that_applies_it() {
     for (command, kept) in [
+        (r#"true <missing-input <<<"${op:=checkout}""#, false),
+        (r#"true <<<"${op:=checkout}" <missing-input"#, true),
         (r#"true <<<"${op:=checkout}""#, true),
         (r#"command true <<<"${op:=checkout}""#, true),
         (r#"{ /usr/bin/true; } <<<"${op:=checkout}""#, true),
@@ -373,6 +375,11 @@ fn defaults_and_alternatives_leave_facts_about_their_result() {
         (r#": "${answer:=$unknown}""#, true),
         (r#"/usr/bin/true <<<"${answer:=ready}""#, true),
         (r#"true <<<"${answer:=ready}""#, false),
+        (r#"mode=on; answer="${mode:+two words}""#, false),
+        (r#"mode=; answer="${mode:+two words}""#, true),
+        (r#"mode=on; answer="${mode:?missing}""#, false),
+        (r#"mode=on; answer="${mode?missing}""#, false),
+        (r#"mode=; answer="${mode?missing}""#, true),
         (r#"mode=on; answer=${mode:+ready}"#, false),
         (r#"mode=on; answer=${mode+ready}"#, false),
         (r#"mode=; answer=${mode:+ready}"#, true),
@@ -381,6 +388,8 @@ fn defaults_and_alternatives_leave_facts_about_their_result() {
         let cmd = format!(r#"{setup}; : "${{answer:-${{A[$(git checkout nosuchref)]}}}}""#);
         assert_checkout_substitution(&cmd, runs);
     }
+    assert_checkout_substitution(r#"mode=on; git ${mode:+checkout nosuchref}"#, true);
+    assert_checkout_substitution(r#"mode=on; git "${mode:+checkout nosuchref}""#, false);
     // An unselected alternative is empty, and unquoted it is no argument.
     assert_checkout_substitution(r#"mode=; git ${mode:+-v} checkout nosuchref"#, true);
     assert_checkout_substitution(

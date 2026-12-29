@@ -179,6 +179,7 @@ pub enum Part {
 pub struct OperandCondition {
     pub name: String,
     pub test_null: bool,
+    pub quoted: bool,
     pub kind: OperandKind,
 }
 
@@ -1100,7 +1101,7 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             with_operands(
                 default_value.as_deref(),
                 default_context,
-                operand_condition(parameter, *indirect, test_type, kind),
+                operand_condition(parameter, *indirect, test_type, kind, context.is_some()),
             )
         }
         PE::UseAlternativeValue {
@@ -1123,7 +1124,7 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             with_operands(
                 operand.as_deref(),
                 default_context,
-                operand_condition(parameter, *indirect, test_type, kind),
+                operand_condition(parameter, *indirect, test_type, kind, context.is_some()),
             )
         }
         PE::RemoveSmallestSuffixPattern { pattern, .. }
@@ -1154,10 +1155,12 @@ fn operand_condition(
     indirect: bool,
     test_type: &word::ParameterTestType,
     kind: OperandKind,
+    quoted: bool,
 ) -> Option<OperandCondition> {
     match (parameter, indirect) {
         (Parameter::Named(name), false) => Some(OperandCondition {
             name: name.clone(),
+            quoted,
             test_null: matches!(test_type, word::ParameterTestType::UnsetOrNull),
             kind,
         }),
@@ -1304,6 +1307,7 @@ mod tests {
                     condition: Some(OperandCondition {
                         name: "A".into(),
                         test_null: true,
+                        quoted: true,
                         kind,
                     }),
                     operands: vec![word("x", vec![lit("x", true)])],
