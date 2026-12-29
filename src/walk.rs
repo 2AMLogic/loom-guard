@@ -2513,46 +2513,65 @@ impl Walker<'_> {
                     sc.set(t, None);
                 }
             }
-            _ => {
-                // read / mapfile / readarray: every non-option operand, and
-                // the operand of -a.
-                let with_arg = [
-                    "-d", "-n", "-N", "-p", "-t", "-u", "-i", "-C", "-c", "-O", "-s",
-                ];
-                let mut it = args.iter();
-                let mut named = false;
-                while let Some(a) = it.next() {
-                    match a.as_str() {
-                        Some("-a") => {
-                            if let Some(t) = it.next().and_then(Arg::as_str) {
-                                sc.set(t, None);
-                                named = true;
-                            }
-                        }
-                        Some(t) if with_arg.contains(&t) => {
-                            it.next();
-                        }
-                        Some(t) if t.starts_with('-') && t.len() > 1 => {
-                            if t.ends_with('a') {
-                                if let Some(v) = it.next().and_then(Arg::as_str) {
-                                    sc.set(v, None);
-                                    named = true;
-                                }
-                            }
-                        }
-                        Some(t) => {
-                            sc.set(t, None);
-                            named = true;
-                        }
-                        None => self.out.note("read-target"),
-                    }
-                }
-                if !named {
-                    sc.set(if name == "read" { "REPLY" } else { "MAPFILE" }, None);
-                }
-            }
+            _ => self.read_builtin(name, args, sc),
         }
         None
+    }
+
+    /// `read`, `mapfile` and `readarray`: mark what they assign as unknown.
+    /// Options are read as bash's getopt does: flags group (`-rs`), a value
+    /// is the rest of its word or else the next one (`-t5`, `-st 5`), and
+    /// `--` or the first name ends them.
+    fn read_builtin(&mut self, name: &str, args: &[Arg], sc: &mut Scope) {
+        let read = name == "read";
+        // The options that take a value differ: `-t` and `-s` are flags in
+        // one builtin and take a value in the other.
+        let with_value = if read { "adinNptu" } else { "cCdnOsu" };
+        let mut names = Vec::new();
+        let mut array = None;
+        let mut options = true;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let Some(t) = a.as_str() else {
+                self.out.note("read-target");
+                continue;
+            };
+            if options && t == "--" {
+                options = false;
+            } else if let Some(flags) = t.strip_prefix('-').filter(|f| options && !f.is_empty()) {
+                let Some((at, c)) = flags.char_indices().find(|(_, c)| with_value.contains(*c))
+                else {
+                    continue;
+                };
+                let attached = &flags[at + c.len_utf8()..];
+                let value = match attached {
+                    "" => it.next().map(Arg::as_str),
+                    glued => Some(Some(glued)),
+                };
+                if read && c == 'a' {
+                    match value {
+                        Some(Some(v)) => array = Some(v),
+                        Some(None) => self.out.note("read-target"),
+                        None => {}
+                    }
+                }
+            } else {
+                options = false;
+                names.push(t);
+            }
+        }
+        // `read -a` assigns the array and no other name; `mapfile` takes one.
+        if let Some(array) = array {
+            names = vec![array];
+        } else if !read {
+            names.truncate(1);
+        }
+        if names.is_empty() {
+            names.push(if read { "REPLY" } else { "MAPFILE" });
+        }
+        for n in names {
+            sc.set(n.split('[').next().unwrap_or(n), None);
+        }
     }
 
     /// `bash -c '…'`, `sh <<EOF`, `echo … | bash`, `bash x.sh` (written
@@ -4298,6 +4317,49 @@ mod tests {
             .invocations
             .iter()
             .any(|i| i.argv.get(1).is_some_and(|a| a.is("x"))));
+    }
+
+    #[test]
+    fn read_builtins_parse_their_options_as_bash_does() {
+        // Whether `var` still holds its earlier value after `cmd`.
+        let kept = |cmd: &str, var: &str| {
+            let src = format!("{var}=/tmp/a; {cmd} < /etc/f; echo \"${var}\"");
+            let w = run(&src, "/s");
+            let echo = w.invocations.iter().find(|i| i.name() == Some("echo"));
+            echo.unwrap().argv[1].is("/tmp/a")
+        };
+        // (command, the variable it assigns, one it leaves alone)
+        for (cmd, assigned, safe) in [
+            ("mapfile -t d", "d", "MAPFILE"),
+            ("readarray -t d", "d", "MAPFILE"),
+            ("read -s d", "d", "REPLY"),
+            ("read -afoo", "foo", "REPLY"),
+            ("read -ar d", "r", "d"),
+            ("read -rs d", "d", "REPLY"),
+            ("read -es d", "d", "REPLY"),
+            ("read -st 5 d", "d", "REPLY"),
+            ("read -t5 d", "d", "REPLY"),
+            ("read -t 5 d", "d", "REPLY"),
+            ("read -p prompt d", "d", "prompt"),
+            ("read -rp prompt d", "d", "prompt"),
+            ("read -ra arr d", "arr", "d"),
+            ("read -r -- d", "d", "REPLY"),
+            ("read d e", "e", "REPLY"),
+            ("read 'd[0]'", "d", "REPLY"),
+            ("read -rs", "REPLY", "d"),
+            ("read -t 5", "REPLY", "d"),
+            ("mapfile -s 1 d", "d", "MAPFILE"),
+            ("mapfile -n 1 d", "d", "MAPFILE"),
+            ("mapfile -tn1 d", "d", "MAPFILE"),
+            ("mapfile -tn 1 d", "d", "MAPFILE"),
+            ("readarray -t -- d", "d", "MAPFILE"),
+            ("mapfile d e", "d", "e"),
+            ("mapfile -t", "MAPFILE", "d"),
+            ("readarray -n 1", "MAPFILE", "d"),
+        ] {
+            assert!(!kept(cmd, assigned), "{cmd}: {assigned} is assigned");
+            assert!(kept(cmd, safe), "{cmd}: {safe} is not assigned");
+        }
     }
 
     #[test]
