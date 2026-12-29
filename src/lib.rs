@@ -159,16 +159,14 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let exists = |p: &str| probe.exists(p);
     let enterable = |p: &str| probe.enterable(p);
     let physical = |p: &str| probe.physical(p);
+    let mut context = walk::WalkContext::new(cwd, home, shell, &exists, &enterable, &physical);
     let (mut walked, failed) = match normalize_heredoc_delimiters_all(&req.command) {
-        NormalizedHeredocs::Single(norm) => {
-            walk_normalized(&norm, cwd, home, shell, &exists, &enterable, &physical)
-        }
+        NormalizedHeredocs::Single(norm) => walk_normalized(&norm, &mut context),
         NormalizedHeredocs::Ambiguous(candidates) => {
             let mut merged = walk::Walk::default();
             let mut all_failed = true;
             for cand in &candidates {
-                let (w, f) =
-                    walk_normalized(cand, cwd, home, shell, &exists, &enterable, &physical);
+                let (w, f) = walk_normalized(cand, &mut context);
                 all_failed &= f;
                 merged.extend(w);
             }
@@ -179,18 +177,22 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);
     let hits = rules::check_all(&req.command, &mut walked, &ctx);
     let ambiguous_heredoc = walked.unresolved.contains(&"heredoc-locale-delim");
+    // Recorded like any other, but only after the real reading was judged.
+    for class in std::mem::take(&mut walked.guessed) {
+        walked.note(class);
+    }
 
     let mut matches: Vec<Match> = hits
         .iter()
-        .filter_map(|h| rules::rule(h.rule))
-        .map(|r| Match {
-            rule: r.id,
-            tier: r.tier,
-            mode: r.mode_in(cfg),
-            action: r.action,
-        })
-        .map(|mut m| {
-            if (failed || ambiguous_heredoc) && m.tier != Tier::Catastrophic {
+        .filter_map(|h| rules::rule(h.rule).map(|r| (r, h.log_only)))
+        .map(|(r, log_only)| {
+            let mut m = Match {
+                rule: r.id,
+                tier: r.tier,
+                mode: r.mode_in(cfg),
+                action: r.action,
+            };
+            if log_only || (failed || ambiguous_heredoc) && m.tier != Tier::Catastrophic {
                 m.mode = Mode::Log;
             }
             m
@@ -1530,15 +1532,7 @@ pub(crate) fn close_heredocs_raw(norm: &str) -> Option<String> {
 
 /// Parses and walks one already-normalized candidate, falling back as
 /// [`fallback_walk_raw`] does after a parse error.
-fn walk_normalized(
-    norm: &str,
-    cwd: Option<&str>,
-    home: Option<&str>,
-    shell: Option<&str>,
-    exists: &dyn Fn(&str) -> bool,
-    enterable: &dyn Fn(&str) -> bool,
-    physical: &dyn Fn(&str) -> String,
-) -> (walk::Walk, bool) {
+fn walk_normalized(norm: &str, context: &mut walk::WalkContext<'_>) -> (walk::Walk, bool) {
     match without_deep_segments(norm) {
         Some(rest) => {
             let parsed = parse::parse_program_raw(&rest).or_else(|_| {
@@ -1546,17 +1540,15 @@ fn walk_normalized(
                 parse::parse_program_raw(&bare)
             });
             let mut w = match parsed {
-                Ok(node) => walk::walk(&node, cwd, home, shell, exists, enterable, physical),
-                Err(_) => fallback_walk_raw(&rest, cwd, home, shell, exists, enterable, physical),
+                Ok(node) => context.walk(&node),
+                Err(_) => fallback_walk_raw(&rest, context),
             };
             w.note("nesting-depth");
             (w, true)
         }
         None => match parse::parse_program_raw(norm) {
-            Ok(node) => (walk::walk(&node, cwd, home, shell, exists, enterable, physical), false),
-            Err(_) => {
-                (fallback_walk_raw(norm, cwd, home, shell, exists, enterable, physical), true)
-            }
+            Ok(node) => (context.walk(&node), false),
+            Err(_) => (fallback_walk_raw(norm, context), true),
         },
     }
 }
@@ -1573,28 +1565,20 @@ fn walk_normalized(
 /// §2). Lines are not judged one by one, since a line inside a heredoc body
 /// is prose, not a command. After a parse failure only the catastrophic tier
 /// may enforce, and only on the text the fallback judged.
-fn fallback_walk_raw(
-    src: &str,
-    cwd: Option<&str>,
-    home: Option<&str>,
-    shell: Option<&str>,
-    exists: &dyn Fn(&str) -> bool,
-    enterable: &dyn Fn(&str) -> bool,
-    physical: &dyn Fn(&str) -> String,
-) -> walk::Walk {
+fn fallback_walk_raw(src: &str, context: &mut walk::WalkContext<'_>) -> walk::Walk {
     let lines: Vec<&str> = src.split_inclusive('\n').collect();
     if lines.len() > FALLBACK_MAX_LINES {
         return walk::Walk::default();
     }
     if let Some(closed) = close_heredocs_raw(src) {
         if let Ok(node) = parse::parse_program_raw(&closed) {
-            return walk::walk(&node, cwd, home, shell, exists, enterable, physical);
+            return context.walk(&node);
         }
     }
     for k in (1..lines.len()).rev() {
         let prefix: String = lines[..k].concat();
         if let Ok(node) = parse::parse_program_raw(&prefix) {
-            return walk::walk(&node, cwd, home, shell, exists, enterable, physical);
+            return context.walk(&node);
         }
     }
     walk::Walk::default()

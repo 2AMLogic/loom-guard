@@ -4388,3 +4388,196 @@ fn rules_in_no_family_fire_with_every_family_off() {
         }
     }
 }
+
+#[test]
+fn an_expansion_that_leaves_no_word_is_dropped_from_a_cd() {
+    let commit = "primary-checkout-mutation:commit";
+    for head in [
+        "OPTS=; cd $OPTS",
+        "OPTS=; cd ${OPTS}",
+        "OPTS=' '; cd $OPTS",
+        "OPTS=; X=; cd $OPTS$X",
+        "OPTS=; cd ${OPTS:-}",
+        "OPTS=; pushd $OPTS",
+        // Unknown: judged both ways.
+        "cd $OPTS",
+        "cd ${OPTS:-}",
+        "cd ${OPTS:--P}",
+        "V=; B=; cd ${V:-$B}",
+        r#"V=; : "${V:-kept}"; cd ${V:-}"#,
+        "cd $A$B",
+        "cd $(flags)",
+        "pushd $OPTS",
+        "cd $A $B",
+    ] {
+        let cmd = format!("{head} {REPO} && git commit -m x");
+        logged_as(&cmd, WT, commit, Decision::Deny);
+    }
+    for head in [
+        "OPTS=-P; cd $OPTS",
+        r#"OPTS=; cd "$OPTS""#,
+        r#"cd "$OPTS""#,
+        r#"cd "${OPTS:-}""#,
+        r#"cd $OPTS"""#,
+        r#"V=; : "${V:=kept}"; cd ${V:-}"#,
+        r#"V=; B=; cd ${V:-"$B"}"#,
+        "cd x",
+    ] {
+        let cmd = format!("{head} {REPO} && git commit -m x");
+        let v = eval(&cmd);
+        let fired = v.matches.iter().any(|m| m.rule == commit);
+        // A set `-P` is an option, so that `cd` works and the commit is real.
+        assert_eq!(fired, head.contains("-P; "), "{cmd:?}: {v:?}");
+    }
+}
+
+#[test]
+fn a_guessed_cwd_never_enforces_and_weakens_nothing() {
+    let json = serde_json::json!({"guards": {"modes": {
+        "primary-checkout-mutation:commit": "deny",
+        "worktree-write-confinement": "deny",
+    }}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let run = |cmd: String| {
+        let req = Request {
+            command: cmd,
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        evaluate_with(&req, &cfg, &Probe)
+    };
+    for head in [
+        "cd ${OPTS:--P}",
+        r#"V=; : "${V:=$(flags)}"; cd ${V:-}"#,
+        "V=; cd ${V:-$B}",
+    ] {
+        let v = run(format!("{head} {REPO} && git commit -m x"));
+        assert_eq!(v.decision, Decision::Allow, "{head}: {v:?}");
+        assert_eq!(v.would, Some(Decision::Deny), "{head}: {v:?}");
+    }
+    for (cmd, rule) in [
+        (
+            format!("cd $a {REPO}; cd $b /tmp; git commit -m x"),
+            "primary-checkout-mutation:commit",
+        ),
+        (format!(r#"cd $a {REPO}; {{ :; }} > "$PWD/note""#), "worktree-write-confinement"),
+    ] {
+        let v = run(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert!(
+            v.matches
+                .iter()
+                .any(|m| m.rule == rule && m.mode == loom_guard::Mode::Log),
+            "{v:?}"
+        );
+    }
+    let guessed = run(format!("cd $OPTS {REPO} && git commit -m x"));
+    assert_eq!(guessed.decision, Decision::Allow, "{guessed:?}");
+    assert_eq!(guessed.would, Some(Decision::Deny), "{guessed:?}");
+    let known = run(format!("OPTS=; cd $OPTS {REPO} && git commit -m x"));
+    assert_eq!(known.decision, Decision::Deny, "{known:?}");
+    let redirected = run(format!("cd $OPTS /tmp; {{ :; }} > {REPO}/fixture.out"));
+    assert_eq!(redirected.decision, Decision::Deny, "{redirected:?}");
+    assert_eq!(redirected.rule, Some("worktree-write-confinement"));
+
+    // The reading where the cd failed still enforces, also past a branch, a
+    // later `cd -`, and from the primary checkout.
+    for cmd in [
+        cat(&["cd $OPTS /tmp; r", "m -rf ", "/w/repo/.git"]),
+        cat(&["if x; then cd $OPTS /tmp; fi; r", "m -rf ../../../.git"]),
+        cat(&["cd $OPTS /tmp; cd /tmp; cd -; r", "m -rf ../../../.git"]),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+    }
+}
+
+#[test]
+fn a_changed_ifs_or_a_vanishing_git_option_is_recorded() {
+    for (cmd, class) in [
+        (format!("IFS=:; OPTS=:; cd $OPTS {REPO} && git commit -m x"), "word-splitting"),
+        (format!("cd {REPO} && git $OPTS commit -m x"), "git-option"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+        assert!(v.unresolved.contains(&class), "{cmd:?}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    }
+    // Controls: an expansion the new `IFS` cannot split, a quoted one, and a
+    // global option whose value is unknown.
+    for cmd in [
+        format!(r#"IFS=:; D={REPO}; cd $D && echo "$X""#),
+        "git -c \"$X\" status".to_owned(),
+        "git status $OPTS".to_owned(),
+    ] {
+        let v = eval(&cmd);
+        assert!(v.unresolved.is_empty(), "{cmd:?}: {v:?}");
+    }
+    // `git -C $X` with `X` empty takes `commit` as the directory.
+    let v = eval_in("X=; git -C $X commit -m x", REPO);
+    assert!(v.matches.is_empty(), "{v:?}");
+}
+
+#[test]
+fn quotes_in_a_substitution_belong_to_its_program() {
+    for (word, may_vanish) in [
+        (r#"$(echo "$opts")"#, true),
+        (r#"`echo "$opts"`"#, true),
+        (r#""$(echo "$opts")""#, false),
+        (r#"$(echo "$opts")"""#, false),
+    ] {
+        let v = eval(&format!("git {word} status"));
+        assert_eq!(v.unresolved.contains(&"git-option"), may_vanish, "{word}: {v:?}");
+    }
+}
+
+#[test]
+fn a_catastrophic_hit_only_in_the_vanishing_operand_reading_keeps_its_id() {
+    let cmd = cat(&["cd $opts /home; r", "m -r u"]);
+    let v = eval_in(&cmd, "/tmp");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.would, Some(Decision::Deny), "{v:?}");
+    assert!(
+        v.matches
+            .iter()
+            .any(|m| m.rule == "catastrophic:rm-home" && m.mode == loom_guard::Mode::Log),
+        "{v:?}"
+    );
+
+    let missing = cat(&["cd /home/missing && :; r", "m -r ../u"]);
+    let v = eval_in(&missing, "/tmp/fixture");
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert!(v.unresolved.contains(&"cwd-ambiguous"), "{v:?}");
+    assert!(!v.matches.iter().any(|m| m.rule == "catastrophic:rm-home"));
+}
+
+#[test]
+fn a_diagnostic_from_a_guessed_cwd_alone_downgrades_nothing() {
+    let json = serde_json::json!({"guards": {"modes": {
+        "worktree-write-confinement": "deny",
+    }}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let [lower, upper] = ["u00e9", "u00E9"].map(|u| cat(&["\\", u]));
+    // The script is found, and its ambiguous delimiter read, only from the
+    // guessed directory.
+    let command = cat(&[
+        "cat > /tmp/s.sh <<'XEND'\ncat <<$'",
+        &lower,
+        "'\nbody\n",
+        &upper,
+        "\nXEND\necho hi > ",
+        REPO,
+        "/fixture.out; cd $OPTS /tmp; bash s.sh",
+    ]);
+    let req = Request {
+        command,
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{v:?}");
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+}

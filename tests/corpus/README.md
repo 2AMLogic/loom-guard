@@ -93,6 +93,19 @@ a relative write fires if either directory is denied, and is allowed only when
 both are permitted. Row 3089 (`cd /tmp/p && g(){ echo x > "$1.gds"; }; g a`,
 from Loom) carries its log-mode `would=deny` again.
 
+The `loom-guard#184` rows cover a `cd` or `pushd` with a
+word that is only unquoted expansions. Known to be empty, the word is dropped.
+Of unknown value, the walk goes on as if the `cd` failed and also judges later
+commands from the target, in log mode only. When its only operand may vanish,
+the builtin's no-argument target is `HOME` or the previous stack entry.
+An evaluation admits up to 16 guessed readings across nested commands,
+group redirects, and alternate parses. Skipping a reading records
+`cwd-guess-limit`. The rows cover enforcement after that limit, an enclosing
+group's output, quote context, and field splitting after a change to `IFS`.
+They also distinguish assigning defaults from ordinary defaults, follow a
+second uncertain `cd` that can fail in the first target, and check `$PWD` in
+group redirects and `IFS` during a function call.
+
 Catastrophic commands stay encoded (`{{}}` splits a token, `{{NL}}` is a
 newline, `{{REPO}}` the fixture's primary checkout, and so on);
 `tests/support/corpus_decode.rs` decodes them at run time, for `tests/corpus.rs`
