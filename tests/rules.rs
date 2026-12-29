@@ -3715,6 +3715,73 @@ fn a_shell_reading_a_saved_descriptor_in_a_later_stage_fires_the_pipe_to_shell_r
     }
 }
 
+/// #169: a shell reading the saved pipe inside a redirected function call
+/// gets the same verdict as a shell directly downstream of the producer.
+#[test]
+fn a_download_piped_into_a_shell_that_reads_a_saved_pipe_inside_a_redirected_call_fires_the_rule() {
+    let json = serde_json::json!({"guards": {"modes": {"catastrophic:curl-pipe-shell": "deny"}}});
+    let enforced = Config::resolve(|_| None, Some(&json));
+    let default = Config::default();
+    let verdict = |cmd: &str, cfg: &Config| {
+        let req = Request {
+            command: cmd.to_owned(),
+            cwd: Some(WT.to_owned()),
+            home: Some(HOME.to_owned()),
+            env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+        };
+        evaluate_with(&req, cfg, &Probe)
+    };
+    for (download, shell) in [
+        (cat(&["cur", "l --version"]), "bash"),
+        (cat(&["wg", "et --version"]), "sh"),
+    ] {
+        let pipe = |stage: &str| format!("{download} | {stage}");
+        let local = verdict(&pipe(shell), &default);
+        assert_eq!(local.rule, Some("catastrophic:curl-pipe-shell"), "{download}");
+        assert_eq!(local.would, Some(Decision::Deny), "{download}");
+        assert_eq!(local.decision, Decision::Allow, "{download}");
+        let local_enforced = verdict(&pipe(shell), &enforced);
+        assert_eq!(local_enforced.rule, Some("catastrophic:curl-pipe-shell"), "{download}");
+        assert_eq!(local_enforced.decision, Decision::Deny, "{download}");
+        let saved = format!("exec 3<&0; f() {{ {shell} <&3; }};");
+        // The call's own fd 0 is not the pipe; the body reads it on fd 3.
+        for stage in [
+            format!("ssh h '{saved} f </dev/null'"),
+            format!("ssh h '{saved} f <<< x'"),
+            format!("ssh h '{saved} f <&-'"),
+            format!("ssh h '{saved} exec </dev/null; f'"),
+            format!("ssh h '{saved} f </dev/null & wait'"),
+            // The same call as the first stage of a nested local pipeline.
+            format!("{{ {saved} f </dev/null | cat; }}"),
+            // Unchanged: the call or the body reads the pipe on fd 0.
+            format!("ssh h '{saved} f'"),
+            format!("ssh h 'exec 3<&0; {shell} <&3'"),
+            format!("ssh h 'exec 3<&0; {{ {shell} <&3; }} </dev/null'"),
+            format!("{{ {saved} f </dev/null; }}"),
+        ] {
+            let cmd = pipe(&stage);
+            assert_eq!(verdict(&cmd, &default), local, "{cmd:?}");
+            assert_eq!(verdict(&cmd, &enforced), local_enforced, "{cmd:?}");
+        }
+        // Not the download: the body reads the fd 0 the call replaced, or
+        // the call rebinds the saved descriptor while the body runs.
+        for stage in [
+            format!("ssh h 'exec 3<&0; f() {{ {shell}; }}; f </dev/null'"),
+            format!("ssh h '{saved} f 3</dev/null'"),
+            format!("ssh h '{saved} {{ f </dev/null; }} 3</dev/null'"),
+            format!("ssh h 'f() {{ exec 3<&0; }}; f </dev/null; {shell} <&3'"),
+            format!("ssh h '{shell} </dev/null'"),
+        ] {
+            let cmd = pipe(&stage);
+            for config in [&default, &enforced] {
+                let v = verdict(&cmd, config);
+                assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+                assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+            }
+        }
+    }
+}
+
 /// The executable `su` selects decides what reads the pipe: `-s`, or with
 /// `-p` the `SHELL` the request carries, unless the command changes it.
 #[test]

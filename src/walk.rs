@@ -6685,4 +6685,102 @@ mod tests {
         assert_eq!(reader.piped_from, None);
         assert_eq!(reader.stdin, Some(Stdin::Text("replacement".into())));
     }
+
+    /// #169: redirecting the call's fd 0 preserves the producer on fd 3.
+    /// Rebinding fd 3 for one call also restores it for the next call.
+    #[test]
+    fn a_function_body_that_reads_a_saved_pipe_keeps_its_producer() {
+        let producers = |src: &str| -> Vec<Option<String>> {
+            run(src, "/s")
+                .invocations
+                .iter()
+                .filter(|i| i.name() == Some("bash"))
+                .map(|i| i.piped_from.clone())
+                .collect()
+        };
+        let curl = |stage: &str| ["cur", "l --version | ", stage].concat();
+        let saved = "exec 3<&0; f() { bash <&3; };";
+        let remote = |program: &str| curl(&format!("ssh h '{program}'"));
+        // The call's own fd 0 is not the pipe; the body reads it on fd 3.
+        for call in [
+            "f </dev/null",
+            "f <<< x",
+            "f <&-",
+            "exec </dev/null; f",
+            "exec <<< x; f",
+            // Saved again before the call, and read through the copy.
+            "exec 4<&3; f </dev/null 3<&4",
+            // fd 3 reads the pipe on one reachable path only.
+            "if check; then exec 3</dev/null; fi; f </dev/null",
+            // The pipe is written before the descriptor is closed.
+            "f </dev/null; exec 3</dev/null",
+            // The call is a background command: its fd 0 is /dev/null.
+            "f </dev/null & wait",
+        ] {
+            assert_eq!(
+                producers(&remote(&format!("{saved} {call}"))),
+                [Some("curl".into())],
+                "{call}"
+            );
+        }
+        // A call rebinds fd 3 for its body only: the next call reads the pipe.
+        assert_eq!(
+            producers(&remote(&format!("{saved} f 3</dev/null; f </dev/null"))),
+            [None, Some("curl".into())]
+        );
+        assert_eq!(
+            producers(&remote(&format!("{saved} f </dev/null; f 3</dev/null"))),
+            [Some("curl".into()), None]
+        );
+        assert_eq!(
+            producers(&remote(&format!("{saved} if check; then f 3</dev/null; fi; f </dev/null"))),
+            [None, Some("curl".into())]
+        );
+        // The same call as the first stage of a nested local pipeline.
+        assert_eq!(
+            producers(&curl(&format!("{{ {saved} f </dev/null | cat; }}"))),
+            [Some("curl".into())]
+        );
+        // The producer is the stage before the pipeline, whatever its name.
+        let wg = |stage: &str| ["wg", "et --version | ", stage].concat();
+        let via_wget = wg(&format!("ssh h '{saved} f </dev/null'"));
+        assert_eq!(producers(&via_wget), [Some("wget".into())]);
+        // Not the pipe: the body reads the fd 0 the call replaced, the call
+        // rebinds the saved descriptor, or nothing saved the pipe.
+        for program in [
+            format!("{saved} f 3</dev/null"),
+            format!("{saved} f 0<&3 3</dev/null"),
+            format!("{saved} {{ f </dev/null; }} 3</dev/null"),
+            "exec 3<&0; f() { bash; }; f </dev/null".to_owned(),
+            // The body saved its own fd 0, which the call replaced.
+            "f() { exec 3<&0; }; f </dev/null; bash <&3".to_owned(),
+            "bash </dev/null".to_owned(),
+        ] {
+            assert_eq!(producers(&remote(&program)), [None], "{program}");
+        }
+        // Unchanged: a call and a body that read the pipe on fd 0.
+        for program in [
+            format!("{saved} f"),
+            "exec 3<&0; bash <&3".to_owned(),
+            "exec 3<&0; { bash <&3; } </dev/null".to_owned(),
+        ] {
+            assert_eq!(producers(&remote(&program)), [Some("curl".into())], "{program}");
+        }
+        assert_eq!(
+            producers(&curl(&format!("{{ {saved} f </dev/null; }}"))),
+            [Some("curl".into())]
+        );
+        // A local stage is piped from the stage written before it, as before.
+        assert_eq!(
+            producers(&curl(&format!("{{ {saved} f 3</dev/null; }}"))),
+            [Some("curl".into())]
+        );
+        // A program the remote shell runs by `eval` or in a command
+        // substitution is walked with no producer of its own: a shell in it
+        // that reads fd 0 finds the forwarded one there.
+        for stage in [r#"ssh h "eval 'bash'""#, "ssh h 'echo $(bash)'"] {
+            assert_eq!(producers(&curl(stage)), [Some("curl".into())], "{stage}");
+        }
+        assert_eq!(producers(&curl(r#"ssh h "eval 'bash </dev/null'""#)), [None]);
+    }
 }

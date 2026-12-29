@@ -5189,3 +5189,27 @@ deny	core	cu{{}}rl --version | { exec 3<&0; cat <<<':' | { if check; then exec 4
 deny	core	cu{{}}rl --version | { exec 3<&0; cat <<<':' | { if check; then exec 4<&0; else exec 4<&3; fi; su <&4; }; }		worktree			loom-guard#170	su forwards all possible producers to the shell it starts	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 deny	core	cu{{}}rl --version | { exec 3<&0; cat <<<':' | { if check; then exec 4<&3; else exec 4<&0; fi; su -c 'sh' <&4; }; }		worktree			loom-guard#170	su forwards all possible producers into its program	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
 allow	core	cu{{}}rl --version | { exec 3<&0; echo : | su -p -c 'sh <&3'; }		worktree			loom-guard#170	an unknown su executable does not establish producer attribution	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+# --- loom-guard#169: a function reads a pipe saved on a descriptor before its call ---
+# The call can replace fd 0 while fd 3 still refers to the forwarded pipe.
+# A redirect on fd 3 itself replaces that input for the duration of the call.
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	a redirect on the call replaces fd 0, and the body reads the saved pipe
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <<< x'		worktree			loom-guard#169	a here-string on the call
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f <&-'		worktree			loom-guard#169	a closed fd 0 on the call
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; exec </dev/null; f'		worktree			loom-guard#169	a remote exec replaced fd 0 before the call
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the call is the first stage of a nested local pipeline
+deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	wget as the producer
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f </dev/null'		worktree			loom-guard#169	the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null | cat; }		worktree			loom-guard#169	the rule enforced: the first stage of a nested local pipeline	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	wget --version | ssh h 'exec 3<&0; f() { sh <&3; }; f </dev/null'		worktree			loom-guard#169	the rule enforced: wget as the producer	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f'		worktree			loom-guard#169	control: the call reads the pipe on fd 0
+deny	core	cur{{}}l --version | ssh h 'exec 3<&0; bash <&3'		worktree			loom-guard#169	control: no function: the shell reads the saved pipe
+deny	core	cur{{}}l --version | { exec 3<&0; f() { bash <&3; }; f </dev/null; }		worktree			loom-guard#169	control: a local compound stage with the redirected call
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor
+allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash; }; f </dev/null'		worktree			loom-guard#169	control: the body reads the fd 0 the call replaced, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h 'exec 3<&0; f() { bash <&3; }; f 3</dev/null'		worktree			loom-guard#169	control: the call rebinds the saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#169	control: no saved descriptor, the rule enforced	{"guards":{"modes":{"catastrophic:curl-pipe-shell":"deny"}}}
+# PR #176: in both cleanup cases the child uses its relative fallback path.
+allow	core	f() { local target="$src"; bash -c 'r{{}}m -rf "${target:-./build-output}"'; }; src=/ f		worktree			loom-guard#169	the child uses its fallback when the function local is unexported
+allow	core	target=/ exec -c bash -c 'r{{}}m -rf "${target:-./build-output}"'		worktree			loom-guard#169	exec -c clears the prefix assignment before the child uses its fallback
