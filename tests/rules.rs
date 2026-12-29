@@ -4416,6 +4416,8 @@ fn compact_negation_judges_the_subshell_body() {
             "while !(CMD); do :; done",
             "time !(CMD)",
             "f() { !(CMD); }; f",
+            "function f { !(CMD); }; f",
+            "function f() { !(CMD); }; f",
             "echo \"$(!(CMD))\"",
             "case x in x) !(CMD);; esac",
             "case x in !(y)) :;; esac; !(CMD)",
@@ -4431,6 +4433,7 @@ fn extended_glob_words_are_not_negations() {
     for cmd in [
         r"printf '%s\n' !(example)",
         "echo if !(a)",
+        "echo function f !(a)",
         "ls -d !(a|b)",
         "x=1; ls !(x)",
         "case x in !(a)) echo;; !(b)|c) echo;; (!(d)) echo;; esac",

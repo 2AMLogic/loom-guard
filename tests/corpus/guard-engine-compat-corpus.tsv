@@ -5219,3 +5219,4 @@ deny	core	!(gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	compact 
 deny	core	! (gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	control: spaced negated subshell: repo removal
 allow	core	printf '%s\n' !(example)		worktree			loom-guard#190	control: an extended glob argument
 allow	core	case x in !(a)) echo ok;; esac		worktree			loom-guard#190	control: an extended glob case pattern
+deny	core	function f { !(r{{}}m -rf /); }; f		worktree			loom-guard#190	compact negated subshell in a keyword-form function

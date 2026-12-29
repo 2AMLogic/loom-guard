@@ -319,7 +319,8 @@ fn negated_subshells(src: &str, toks: &[Token]) -> (Vec<usize>, bool) {
     // One entry per open `case`: whether its patterns are being read, and
     // the parentheses open inside them.
     let mut cases: Vec<(bool, usize)> = Vec::new();
-    for (i, tok) in toks.iter().enumerate() {
+    let mut tokens = toks.iter().enumerate();
+    while let Some((i, tok)) = tokens.next() {
         if array > 0 || opens_array(src, toks, i) {
             match tok {
                 Token::Operator(o, _) if o == "(" => array += 1,
@@ -358,6 +359,12 @@ fn negated_subshells(src: &str, toks: &[Token]) -> (Vec<usize>, bool) {
                 start = !op.starts_with(['<', '>']) && op != "&>" && op != "&>>";
             }
             Token::Word(word, loc) => {
+                // `function name` can introduce a compound body without `()`.
+                // Keep command position for that body and skip the name.
+                if start && word == "function" && matches!(toks.get(i + 1), Some(Token::Word(..))) {
+                    tokens.next();
+                    continue;
+                }
                 if start && word == "!" && is_whole_subshell(src, toks, i) {
                     if extglob {
                         uncertain = true;

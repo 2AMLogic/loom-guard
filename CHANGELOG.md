@@ -9,6 +9,11 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ### Fixed
 
+- The guard checks the body of a compact negated subshell (`!(…)`) in
+  Bash command position when extended globbing is off, including inside
+  `function name { … }` definitions. Extended glob arguments and case
+  patterns keep their glob meaning
+  ([#190](https://github.com/2AMLogic/loom-guard/issues/190)).
 - Here-strings and here-documents on numbered file descriptors keep their
   input available to commands inside a redirected group. A command reads
   that input when it copies the descriptor to stdin. Substitutions in a
