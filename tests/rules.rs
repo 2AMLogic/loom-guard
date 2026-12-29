@@ -197,6 +197,11 @@ fn judges_substitutions_in_array_subscripts() {
         r#"A[$(CMD)]+=x"#,
         r#"A=([$(( $(CMD) + 0 ))]=x)"#,
         r#"A=([$(CMD)]=x)"#,
+        // A compound key runs before a command too, and an element index
+        // where the command words expand to nothing.
+        r#"A=([$(CMD)]=x) true"#,
+        r#"e=; A[$(CMD)]=x $e"#,
+        r#"A[$(CMD)]=x >/dev/null"#,
         // A substitution nested in another one, and backticks.
         r#"echo "${A[$(echo "$(CMD)")]}""#,
         r#"echo "${A[`CMD`]}""#,
@@ -237,6 +242,50 @@ EOF"#,
     let v = eval_in(r#"echo hi > "${A[$(git checkout nosuchref)]}""#, REPO);
     assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
     assert!(v.matches.contains(target), "{v:?}");
+}
+
+/// Before a command bash rejects `A[…]=x` as an identifier and never reads
+/// the index.
+#[test]
+fn an_element_index_before_a_command_is_not_judged() {
+    for cmd in [
+        r#"A[$(git checkout nosuchref)]=x true"#,
+        r#"A[$(git checkout nosuchref)]+=x true"#,
+        r#"B=1 A[$(git checkout nosuchref)]=x echo hi"#,
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+/// Each assignment is expanded with the bindings to its left in force, not
+/// with the values they replace.
+#[test]
+fn assignment_substitutions_see_the_bindings_to_their_left() {
+    for template in [
+        r#"A[$(git "$op" nosuchref)]=x"#,
+        r#"A=([$(git "$op" nosuchref)]=x)"#,
+        r#"x=$(git "$op" nosuchref)"#,
+        r#"A=([$(git "$op" nosuchref)]=x) true"#,
+        r#"x=$(git "$op" nosuchref) true"#,
+    ] {
+        let cmd = format!("op=checkout; op=status {template}");
+        let v = eval_in(&cmd, REPO);
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+        let cmd = format!("op=status; op=checkout {template}");
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{cmd}: {v:?}");
+    }
+    // An append builds on the binding to its left, and command words are
+    // expanded without the assignments before them.
+    for cmd in [
+        r#"op=check; op+=out A[$(git "$op" nosuchref)]=x"#,
+        r#"op=checkout; op=status git "$op" nosuchref"#,
+    ] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{cmd}: {v:?}");
+    }
 }
 
 #[test]

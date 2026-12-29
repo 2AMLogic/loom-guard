@@ -1883,18 +1883,46 @@ impl Walker<'_> {
         sc: &mut Scope,
         written_from: Option<&str>,
     ) -> (Feed, Flow) {
-        // Substitutions run first, in the current cwd: an array subscript
-        // before the value it indexes.
-        for a in &s.assigns {
-            for sub in &a.subscripts {
-                self.subscript_subs(sub, sc, None);
-            }
-            if let Some(v) = &a.value {
-                self.word_subs(v, sc, None);
-            }
+        // Bash expands the command words first, without the assignments.
+        let mut argv: Vec<Arg> = Vec::new();
+        for w in &s.words {
+            argv.extend(self.expand(w, sc));
         }
+        // Substitutions run in the current cwd.
         for w in &s.words {
             self.word_subs(w, sc, None);
+        }
+        // Assignments are then expanded left to right, each one seeing the
+        // bindings to its left, which only a later one needs a copy for.
+        let mut bound: Option<Scope> = None;
+        let mut assigns: Vec<(String, Arg)> = Vec::new();
+        for (i, a) in s.assigns.iter().enumerate() {
+            let at = bound.as_mut().unwrap_or(&mut *sc);
+            // Before a command bash rejects an element assignment without
+            // reading its index.
+            let index = a.index.as_ref().filter(|_| argv.is_empty());
+            for sub in index.into_iter().chain(&a.keys) {
+                self.subscript_subs(sub, at, None);
+            }
+            let mut v = match &a.value {
+                Some(w) => {
+                    self.word_subs(w, at, None);
+                    self.resolve(w, at)
+                }
+                None => Arg::unknown("(array)"),
+            };
+            if a.append {
+                v.text = match (at.vars.get(&a.name), v.text) {
+                    (Some(old), Some(new)) => Some(format!("{old}{new}")),
+                    _ => None,
+                };
+            }
+            if i + 1 < s.assigns.len() {
+                bound
+                    .get_or_insert_with(|| sc.clone())
+                    .set(&a.name, v.text.clone());
+            }
+            assigns.push((a.name.clone(), v));
         }
         let mut output_args = Vec::new();
         for p in &s.procsubs {
@@ -1904,27 +1932,6 @@ impl Walker<'_> {
             } else {
                 self.node(&p.node, &mut inner, None);
             }
-        }
-        let assigns: Vec<(String, Arg)> = s
-            .assigns
-            .iter()
-            .map(|a| {
-                let mut v = match &a.value {
-                    Some(w) => self.resolve(w, sc),
-                    None => Arg::unknown("(array)"),
-                };
-                if a.append {
-                    v.text = match (sc.vars.get(&a.name), v.text) {
-                        (Some(old), Some(new)) => Some(format!("{old}{new}")),
-                        _ => None,
-                    };
-                }
-                (a.name.clone(), v)
-            })
-            .collect();
-        let mut argv: Vec<Arg> = Vec::new();
-        for w in &s.words {
-            argv.extend(self.expand(w, sc));
         }
 
         // Bash expands the command words before applying redirects in order.

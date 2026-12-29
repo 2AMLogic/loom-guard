@@ -124,9 +124,12 @@ pub struct Assign {
     pub value: Option<Word>,
     /// `NAME+=value`.
     pub append: bool,
-    /// The subscripts whose substitutions run: `[i]` of `d[i]=x`, and each
-    /// explicit key of `d=([k]=v)`. Empty for a scalar assignment.
-    pub subscripts: Vec<Word>,
+    /// The `i` of an element assignment `d[i]=x`. Bash runs its
+    /// substitutions only when no command word is left after expansion:
+    /// before a command it rejects the name unread.
+    pub index: Option<Word>,
+    /// Each explicit key of `d=([k]=v)`, whose substitutions always run.
+    pub keys: Vec<Word>,
 }
 
 /// One shell word: its raw text and its expansion pieces.
@@ -662,16 +665,20 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
         Item::Word(w) => out.words.push(mk_word(&w.value)),
         Item::AssignmentWord(a, w) => {
             if out.words.is_empty() {
-                let element = matches!(a.name, ast::AssignmentName::ArrayElementName(..));
+                let index = match &a.name {
+                    ast::AssignmentName::ArrayElementName(_, index) => Some(mk_word(index)),
+                    ast::AssignmentName::VariableName(_) => None,
+                };
                 let value = match &a.value {
-                    ast::AssignmentValue::Scalar(v) if !element => Some(mk_word(&v.value)),
+                    ast::AssignmentValue::Scalar(v) if index.is_none() => Some(mk_word(&v.value)),
                     _ => None,
                 };
                 out.assigns.push(Assign {
                     name: a.name.base_name().to_owned(),
                     value,
                     append: a.append,
-                    subscripts: subscripts_of(a),
+                    index,
+                    keys: keys_of(a),
                 });
             } else {
                 // Once the command word is present, keep the original operand.
@@ -702,22 +709,16 @@ fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
     })
 }
 
-/// The subscripts of assignment `a` whose substitutions bash runs: the
-/// index of an element assignment, then each explicit key of a compound
-/// one, as written. The values of an array assignment are not kept.
-fn subscripts_of(a: &ast::Assignment) -> Vec<Word> {
-    let element = match &a.name {
-        ast::AssignmentName::ArrayElementName(_, index) => Some(mk_word(index)),
-        ast::AssignmentName::VariableName(_) => None,
-    };
-    let keys = match &a.value {
+/// The explicit keys of a compound assignment, as written. The values of
+/// an array assignment are not kept.
+fn keys_of(a: &ast::Assignment) -> Vec<Word> {
+    match &a.value {
         ast::AssignmentValue::Array(items) => items
             .iter()
             .filter_map(|(key, _)| key.as_ref().map(|k| mk_word(&k.value)))
             .collect(),
         ast::AssignmentValue::Scalar(_) => Vec::new(),
-    };
-    element.into_iter().chain(keys).collect()
+    }
 }
 
 /// `-` closes the descriptor. A move strips the suffix written in the
@@ -1259,20 +1260,26 @@ mod tests {
                 Part::Opaque,
             ]
         );
-        // Assignments keep the subscript of an element and each explicit
-        // key of a compound assignment; a scalar assignment keeps none.
+        // Assignments keep the index of an element and, apart from it, each
+        // explicit key of a compound assignment; a scalar keeps neither.
         let s = simple_of("A[$(x)]+=y B=([$(z)]=w [k]=v) C=1");
-        let subs: Vec<Vec<&str>> = s
+        let indexes: Vec<Option<&str>> = s
             .assigns
             .iter()
-            .map(|a| a.subscripts.iter().map(|w| w.raw.as_str()).collect())
+            .map(|a| a.index.as_ref().map(|w| w.raw.as_str()))
             .collect();
-        assert_eq!(subs, [vec!["$(x)"], vec!["$(z)", "k"], vec![]]);
+        assert_eq!(indexes, [Some("$(x)"), None, None]);
+        let keys: Vec<Vec<&str>> = s
+            .assigns
+            .iter()
+            .map(|a| a.keys.iter().map(|w| w.raw.as_str()).collect())
+            .collect();
+        assert_eq!(keys, [vec![], vec!["$(z)", "k"], vec![]]);
         let appends: Vec<bool> = s.assigns.iter().map(|a| a.append).collect();
         assert_eq!(appends, [true, false, false]);
         assert!(s.assigns[..2].iter().all(|a| a.value.is_none()));
         assert!(matches!(
-            s.assigns[0].subscripts[0].parts.as_deref(),
+            s.assigns[0].index.as_ref().and_then(|w| w.parts.as_deref()),
             Some([Part::CmdSub(cmd)]) if cmd == "x"
         ));
     }
