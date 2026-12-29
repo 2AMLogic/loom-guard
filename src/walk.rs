@@ -476,10 +476,11 @@ impl Exits {
         // A definite cd or unset may have cleared an earlier cwd guess or
         // custom IFS on every path that reaches the following command.
         sc.merge(scopes, fds);
-        sc.guess_cwd = exits.clone().find_map(|s| s.guess_cwd.clone());
-        sc.ifs = Ifs::Default;
+        sc.guesses.clear();
+        sc.forget_ifs();
         for end in exits {
-            sc.ifs.merge(end.ifs.clone());
+            sc.add_guesses(&end.guesses, end.guesses_dropped);
+            sc.merge_ifs(end);
         }
         self.into_flow()
     }
@@ -666,9 +667,18 @@ pub struct Walk {
     pub invocations: Vec<Invocation>,
     /// Construct classes the walk could not resolve, in order, deduplicated.
     pub unresolved: Vec<&'static str>,
+    /// Classes met in a guessed reading (`Invocation::log_only`). Kept apart
+    /// so none of them changes how the real reading's matches enforce.
+    pub guessed: Vec<&'static str>,
 }
 
 impl Walk {
+    fn note_guessed(&mut self, class: &'static str) {
+        if !self.guessed.contains(&class) {
+            self.guessed.push(class);
+        }
+    }
+
     pub fn note(&mut self, class: &'static str) {
         if !self.unresolved.contains(&class) {
             self.unresolved.push(class);
@@ -679,6 +689,9 @@ impl Walk {
         self.invocations.extend(other.invocations);
         for c in other.unresolved {
             self.note(c);
+        }
+        for c in other.guessed {
+            self.note_guessed(c);
         }
     }
 }
@@ -714,6 +727,9 @@ impl Ifs {
     }
 }
 
+/// Most directories kept as guesses at once; more are dropped and recorded.
+const MAX_GUESSES: usize = 4;
+
 /// What the shell knows at a point in the program.
 #[derive(Debug, Clone, Default)]
 struct Scope {
@@ -740,10 +756,16 @@ struct Scope {
     /// `target` the chain moved there, so later commands are judged from both.
     /// Counts only while `cwd` still equals `entry`.
     maybe_cwd: Option<(String, String)>,
-    /// A directory the builtin could enter if unquoted operands vanish.
-    /// Commands also run through the walker from here in log mode only.
-    guess_cwd: Option<String>,
+    /// Directories a `cd` could have entered if unquoted operands vanish,
+    /// one per path that may have run. Commands also run through the walker
+    /// from each in log mode only.
+    guesses: Vec<String>,
+    /// A guess beyond [`MAX_GUESSES`] was dropped.
+    guesses_dropped: bool,
     ifs: Ifs,
+    /// Set by `local IFS` in a function: the delimiters its return restores,
+    /// and `$IFS` with them.
+    shadowed_ifs: Option<(Ifs, Option<String>)>,
     pipe_context: PipeContext,
     /// Open descriptors with tracked input: a compound command's stdin
     /// and bindings a bare `exec` keeps for the rest of the shell.
@@ -761,7 +783,81 @@ impl Scope {
 
     fn forget_cwd(&mut self) {
         self.cwd = None;
-        self.guess_cwd = None;
+        self.clear_guesses();
+    }
+
+    fn clear_guesses(&mut self) {
+        self.guesses.clear();
+        self.guesses_dropped = false;
+    }
+
+    fn add_guesses(&mut self, more: &[String], dropped: bool) {
+        self.guesses_dropped |= dropped;
+        for g in more {
+            if self.guesses.contains(g) {
+                continue;
+            }
+            if self.guesses.len() < MAX_GUESSES {
+                self.guesses.push(g.clone());
+            } else {
+                self.guesses_dropped = true;
+            }
+        }
+    }
+
+    fn forget_ifs(&mut self) {
+        self.ifs = Ifs::Default;
+        self.shadowed_ifs = None;
+    }
+
+    /// Union the delimiters of `o`, another path to this point. A path with
+    /// no `local IFS` restores what it has now.
+    fn merge_ifs(&mut self, o: &Scope) {
+        if self.shadowed_ifs.is_some() || o.shadowed_ifs.is_some() {
+            let under = |s: &Scope| {
+                s.shadowed_ifs
+                    .clone()
+                    .unwrap_or_else(|| (s.ifs.clone(), s.vars.get("IFS").cloned()))
+            };
+            let (mut ifs, value) = under(self);
+            let (other, other_value) = under(o);
+            ifs.merge(other);
+            self.shadowed_ifs = Some((ifs, value.filter(|v| Some(v) == other_value.as_ref())));
+        }
+        self.ifs.merge(o.ifs.clone());
+    }
+
+    /// `local IFS`, `local IFS=…`: this function's own delimiters.
+    fn shadow_ifs(&mut self) {
+        if self.readonly.contains("IFS") {
+            return;
+        }
+        if self.shadowed_ifs.is_none() {
+            self.shadowed_ifs = Some((self.ifs.clone(), self.vars.get("IFS").cloned()));
+        }
+        // Unset until assigned: default splitting.
+        self.vars.remove("IFS");
+        self.ifs = Ifs::Default;
+    }
+
+    /// The return of a function: undo its `local IFS`, and bring back the
+    /// caller's own.
+    fn leave_function(&mut self, outer: &Option<(Ifs, Option<String>)>) {
+        if let Some((ifs, value)) = std::mem::replace(&mut self.shadowed_ifs, outer.clone()) {
+            self.ifs = ifs;
+            match value {
+                Some(v) => self.vars.insert("IFS".to_owned(), v),
+                None => self.vars.remove("IFS"),
+            };
+        }
+    }
+
+    /// A new shell process sets up its own `IFS`, whatever it inherits.
+    fn fresh_shell(&self) -> Scope {
+        let mut s = self.clone();
+        s.vars.remove("IFS");
+        s.forget_ifs();
+        s
     }
 
     /// What bash's `$PWD` holds: the spelled cwd while it still holds.
@@ -836,6 +932,7 @@ impl Scope {
     /// reader.
     fn merge(&mut self, outcomes: Vec<Scope>, fds: Descriptors) {
         for o in outcomes {
+            self.merge_ifs(&o);
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
                 // definite in another is unknown.
@@ -845,10 +942,7 @@ impl Scope {
                 self.maybe_cwd = None;
             }
             self.vars.retain(|k, v| o.vars.get(k) == Some(v));
-            if self.guess_cwd.is_none() {
-                self.guess_cwd = o.guess_cwd;
-            }
-            self.ifs.merge(o.ifs);
+            self.add_guesses(&o.guesses, o.guesses_dropped);
             if o.inherited_shell != self.inherited_shell {
                 self.inherited_shell = None;
             }
@@ -1039,7 +1133,7 @@ impl Walker<'_> {
     fn as_if(sc: &Scope, failed: Option<String>) -> Option<Scope> {
         let mut s = sc.clone();
         s.cwd = Some(failed?);
-        s.guess_cwd = None;
+        s.clear_guesses();
         Some(s)
     }
 
@@ -1305,6 +1399,9 @@ impl Walker<'_> {
             }
             Node::Redirected(body, redirs) => {
                 let mut r = self.redirects(redirs, sc);
+                // A relative target also lands in each directory the shell
+                // may be in instead.
+                let guessed = std::mem::take(&mut r.guessed);
                 let start = self.out.invocations.len();
                 // The redirects hold for the body; the enclosing descriptors
                 // are back afterwards. A move of an inherited descriptor
@@ -1332,6 +1429,12 @@ impl Walker<'_> {
                         inv.writes = r.writes;
                         self.out.invocations.push(inv);
                     }
+                }
+                for (cwd, path) in guessed {
+                    let mut inv = Invocation::new(vec![Arg::lit(":")], Some(cwd));
+                    inv.writes = vec![Some(path)];
+                    inv.log_only = true;
+                    self.out.invocations.push(inv);
                 }
                 flow
             }
@@ -1379,8 +1482,8 @@ impl Walker<'_> {
             }
         }
         // The continuing branches carry the cwd guesses and delimiters out.
-        sc.guess_cwd = None;
-        sc.ifs = Ifs::Default;
+        sc.clear_guesses();
+        sc.forget_ifs();
         sc.merge(scopes, join_descriptors(fds));
         Exits::either_all(by_status.into_iter()).into_flow()
     }
@@ -1684,11 +1787,25 @@ impl Walker<'_> {
                         v
                     }
                 }
-                Part::VarOr { name, .. }
-                | Part::Expansion {
-                    value: ExpansionValue::Variable(name),
+                Part::VarOr {
+                    name,
+                    default,
+                    or_null,
                     ..
-                } => sc.vars.get(name).map(String::as_str),
+                } => match default_of(sc, name, *or_null) {
+                    Used::Value(v) => Some(v),
+                    Used::Default => {
+                        Some(default.as_deref().unwrap_or("")).filter(|d| is_plain_text(d))
+                    }
+                    Used::Unknown => None,
+                },
+                Part::Expansion {
+                    value: ExpansionValue::Variable { name, or_null },
+                    ..
+                } => match default_of(sc, name, *or_null) {
+                    Used::Value(v) => Some(v),
+                    _ => None,
+                },
                 _ => None,
             };
             match piece {
@@ -1702,6 +1819,16 @@ impl Walker<'_> {
             glob,
             may_vanish: false,
         }
+    }
+
+    /// A redirect operand. Under a changed `IFS` one that may split is an
+    /// ambiguous redirect, not one path.
+    fn redirect_target(&mut self, w: &Word, sc: &Scope) -> Arg {
+        if sc.ifs != Ifs::Default && unresolved_splitting(w, sc) {
+            self.out.note("word-splitting");
+            return Arg::unknown(&w.raw);
+        }
+        self.resolve(w, sc)
     }
 
     fn abs(&self, a: &Arg, sc: &Scope) -> Option<String> {
@@ -1732,7 +1859,7 @@ impl Walker<'_> {
             let (to, mut input) = match red {
                 Redirect::File { fd, op, target } => {
                     self.word_subs(target, sc, Some(&r.bound()));
-                    let target = self.resolve(target, sc);
+                    let target = self.redirect_target(target, sc);
                     let to = fd.unwrap_or(match op {
                         RedirectOp::Read | RedirectOp::ReadWrite => 0,
                         _ => 1,
@@ -1778,7 +1905,7 @@ impl Walker<'_> {
                     if let Some(input) = named_input {
                         (to, input)
                     } else {
-                        let target = self.resolve(target, sc);
+                        let target = self.redirect_target(target, sc);
                         dup = target
                             .as_str()
                             .and_then(|text| parse::dup_from(text, *move_source))
@@ -1921,6 +2048,11 @@ impl Walker<'_> {
                 r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
             }
         }
+        if let Some(t) = target.as_str().filter(|t| !t.starts_with('/')) {
+            for g in &sc.guesses {
+                r.guessed.push((g.clone(), repo::join(g, t)));
+            }
+        }
         r.writes.push(path);
     }
 
@@ -1939,7 +2071,7 @@ impl Walker<'_> {
         if let Some(target) = alt {
             let mut other = sc.clone();
             other.maybe_cwd = None;
-            other.guess_cwd = None;
+            other.clear_guesses();
             other.cwd = Some(target);
             other.spelled = None;
             let start = self.out.invocations.len();
@@ -1948,11 +2080,14 @@ impl Walker<'_> {
                 inv.speculative = true;
             }
         }
-        if let Some(target) = &sc.guess_cwd {
+        if sc.guesses_dropped {
+            self.out.note("cwd-guess-limit");
+        }
+        for target in sc.guesses.clone() {
             let mut other = sc.clone();
-            other.guess_cwd = None;
+            other.clear_guesses();
             other.maybe_cwd = None;
-            other.cwd = Some(target.clone());
+            other.cwd = Some(target);
             other.spelled = None;
             // Nothing the guessed reading does reaches the real one.
             let kept = (
@@ -1962,10 +2097,15 @@ impl Walker<'_> {
                 self.last_missing.clone(),
             );
             let start = self.out.invocations.len();
+            let notes = self.out.unresolved.len();
             self.simple_at(s, &mut other, written_from);
             (self.created, self.failed_cd, self.missing_cd, self.last_missing) = kept;
             for inv in &mut self.out.invocations[start..] {
                 inv.log_only = true;
+            }
+            // Its diagnostics must not weigh on the real reading's verdict.
+            for class in self.out.unresolved.split_off(notes) {
+                self.out.note_guessed(class);
             }
         }
         self.simple_at(s, sc, written_from)
@@ -2193,6 +2333,7 @@ impl Walker<'_> {
         }
         self.depth += 1;
         self.frames += 1;
+        let outer = sc.shadowed_ifs.take();
         let mut outcomes = None;
         let exits = if let [body] = bodies {
             Exits::invocation(self.node(body, sc, from), sc)
@@ -2218,6 +2359,8 @@ impl Walker<'_> {
             sc.merge(scopes, fds);
         }
         let mut flow = exits.finish(sc, Vec::new());
+        sc.leave_function(&outer);
+        flow.at_exits(|s| s.leave_function(&outer));
         flow.falls = true;
         flow
     }
@@ -2268,8 +2411,19 @@ impl Walker<'_> {
                     a.as_str()
                         .is_some_and(|t| t.starts_with('-') && t.contains('n'))
                 });
+                // In a function these declare locals, unless `-g`.
+                let local = self.frames > 0
+                    && (name == "local"
+                        || matches!(name.as_str(), "declare" | "typeset")
+                            && !args.iter().any(|a| {
+                                a.as_str()
+                                    .is_some_and(|t| t.starts_with('-') && t.contains('g'))
+                            }));
                 for a in args.iter().filter(|a| !a.is_option()) {
                     let raw = a.as_str().unwrap_or(&a.raw);
+                    if local && matches!(raw.split(['=', '+', '[']).next(), Some("IFS")) {
+                        sc.shadow_ifs();
+                    }
                     let Some((n, v)) = raw.split_once('=') else {
                         if name == "readonly" {
                             sc.readonly.insert(raw.to_owned());
@@ -2436,7 +2590,7 @@ impl Walker<'_> {
                         {
                             self.out.note("interpreter-payload");
                         } else {
-                            self.payload(&src, sc, false, "shell-payload");
+                            self.payload(&src, &mut sc.fresh_shell(), false, "shell-payload");
                         }
                     }
                 }
@@ -2518,11 +2672,13 @@ impl Walker<'_> {
                     sc.forget_cwd();
                 }
                 if let Some(t) = target {
-                    sc.guess_cwd = Some(if (self.enterable)(&t) {
+                    let guess = if (self.enterable)(&t) {
                         (self.physical)(&t)
                     } else {
                         t
-                    });
+                    };
+                    sc.clear_guesses();
+                    sc.guesses.push(guess);
                 }
                 return;
             }
@@ -2612,7 +2768,7 @@ impl Walker<'_> {
     fn enter(&self, sc: &mut Scope, target: String) {
         // A definite cwd settles what a failed-cd chain left open.
         sc.maybe_cwd = None;
-        sc.guess_cwd = None;
+        sc.clear_guesses();
         if (self.enterable)(&target) {
             let phys = (self.physical)(&target);
             sc.spelled = (phys != target).then(|| (target, phys.clone()));
@@ -2724,6 +2880,7 @@ impl Walker<'_> {
     /// `bash -c '…'`, `sh <<EOF`, `echo … | bash`, `bash x.sh` (written
     /// earlier in this command).
     fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
+        let sc = &mut sc.fresh_shell();
         let args = inv.args();
         let mut i = 0;
         let mut c_flag = false;
@@ -2951,7 +3108,7 @@ impl Walker<'_> {
             || started
                 .name()
                 .is_some_and(|n| ["rbash", "csh", "tcsh", "yash", "posh"].contains(&n));
-        let mut inner = sc.clone();
+        let mut inner = sc.fresh_shell();
         inner.pipe_context = PipeContext::Forwarded;
         if !known {
             for input in inner.fds.values_mut() {
@@ -3302,6 +3459,9 @@ impl Walker<'_> {
 #[derive(Default)]
 struct Redirs {
     writes: Vec<Option<String>>,
+    /// `(cwd, path)` for a relative write target under each of
+    /// `Scope::guesses`.
+    guessed: Vec<(String, String)>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output, with the
@@ -3491,13 +3651,26 @@ fn field_presence(w: &Word, sc: &Scope) -> FieldPresence {
             Part::VarOr {
                 name,
                 default,
+                or_null,
                 quoted: false,
-            } if name != "PWD" && default.as_deref().unwrap_or("").is_empty() => sc.vars.get(name),
+            } if name != "PWD" => {
+                let empty = default.as_deref().unwrap_or("").is_empty();
+                match default_of(sc, name, *or_null) {
+                    Used::Value(_) => sc.vars.get(name),
+                    Used::Default if empty => sc.vars.get(name),
+                    // Unset takes the default; empty, with `-`, does not.
+                    Used::Unknown if empty || !*or_null => None,
+                    _ => return FieldPresence::Present,
+                }
+            }
             Part::Expansion {
-                value: ExpansionValue::Variable(n),
+                value: ExpansionValue::Variable { name, or_null },
                 quoted: false,
                 ..
-            } => sc.vars.get(n).filter(|v| !v.is_empty()),
+            } => match default_of(sc, name, *or_null) {
+                Used::Value(_) => sc.vars.get(name),
+                _ => None,
+            },
             Part::CmdSub(_, false)
             | Part::Expansion {
                 value: ExpansionValue::Unknown,
@@ -3545,10 +3718,50 @@ fn unresolved_splitting(w: &Word, sc: &Scope) -> bool {
             .any(|c| IFS_WHITESPACE.contains(&c) || ifs.contains(&c)),
         _ => true,
     };
-    parts
-        .iter()
-        .filter_map(Part::unquoted_variable)
-        .any(affected)
+    // A substitution's output splits on any delimiter it happens to hold.
+    let splits = match &sc.ifs {
+        Ifs::Default => false,
+        Ifs::Changed(ifs) => !ifs.is_empty(),
+        Ifs::Unknown => true,
+    };
+    parts.iter().any(|p| match p {
+        Part::CmdSub(_, false)
+        | Part::Expansion {
+            value: ExpansionValue::Unknown,
+            quoted: false,
+            ..
+        } => splits,
+        Part::VarOr {
+            name,
+            default: Some(d),
+            or_null,
+            quoted: false,
+        } if matches!(default_of(sc, name, *or_null), Used::Default) => {
+            matches!(&sc.ifs, Ifs::Changed(ifs) if d.chars().any(|c| ifs.contains(&c)))
+        }
+        _ => p.unquoted_variable().is_some_and(affected),
+    })
+}
+
+/// What `${name-default}` / `${name:-default}` takes.
+enum Used<'a> {
+    Value(&'a str),
+    Default,
+    /// Unset or never seen: either one.
+    Unknown,
+}
+
+fn default_of<'a>(sc: &'a Scope, name: &str, or_null: bool) -> Used<'a> {
+    match sc.vars.get(name) {
+        Some(v) if v.is_empty() && or_null => Used::Default,
+        Some(v) => Used::Value(v),
+        None => Used::Unknown,
+    }
+}
+
+/// Text that expands to itself as one word.
+fn is_plain_text(t: &str) -> bool {
+    !t.contains(|c: char| c.is_whitespace() || "$`'\"\\*?[{~".contains(c))
 }
 
 fn is_assignment(t: &str) -> bool {
@@ -4023,6 +4236,119 @@ mod tests {
                     .all(|i| !i.log_only),
                 "{next}"
             );
+        }
+    }
+
+    #[test]
+    fn a_default_is_taken_as_its_operator_says() {
+        let args = |src: &str| {
+            let w = run(src, "/start");
+            w.invocations
+                .iter()
+                .rfind(|i| !i.log_only && i.name() == Some("echo"))
+                .unwrap()
+                .args()
+                .iter()
+                .map(|a| a.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let one = |t: &str| Some(t.to_owned());
+        assert_eq!(args("V=; echo ${V-fallback} /f"), [one("/f")]);
+        assert_eq!(args("V=; echo ${V:-fallback} /f"), [one("fallback"), one("/f")]);
+        assert_eq!(args("V=x; echo ${V-fallback}"), [one("x")]);
+        assert_eq!(args("V=; echo ${V-$(x)} /f"), [one("/f")]);
+        assert_eq!(args("V=; echo ${V:-$(x)} /f"), [None, one("/f")]);
+        for op in ["-", ":="] {
+            let w = run(&format!("V=; cd ${{V{op}fallback}} /fixture; pwd"), "/start");
+            let pwd = w.invocations.last().unwrap();
+            let cwd = if op == "-" { "/fixture" } else { "/start" };
+            assert_eq!(pwd.cwd.as_deref(), Some(cwd), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_branch_join_keeps_each_guessed_directory() {
+        let guessed = |src: &str| {
+            let w = run(src, "/start");
+            let mut dirs: Vec<_> = w
+                .invocations
+                .iter()
+                .filter(|i| i.log_only && i.name() == Some("pwd"))
+                .filter_map(|i| i.cwd.clone())
+                .collect();
+            dirs.sort();
+            (dirs, w.unresolved.contains(&"cwd-guess-limit"))
+        };
+        for src in [
+            "if x; then cd $o /a; else cd $o /b; fi; pwd",
+            "case x in y) cd $o /a;; *) cd $o /b;; esac; pwd",
+            "f() { if x; then cd $o /a; return; fi; cd $o /b; }; f; pwd",
+        ] {
+            assert_eq!(guessed(src), (vec!["/a".into(), "/b".into()], false), "{src}");
+        }
+        let arms: String = (0..=MAX_GUESSES)
+            .map(|i| format!("{i}) cd $o /d{i};; "))
+            .collect();
+        let (dirs, dropped) = guessed(&format!("case $x in {arms}esac; pwd"));
+        assert_eq!((dirs.len(), dropped), (MAX_GUESSES, true));
+    }
+
+    #[test]
+    fn a_groups_relative_output_lands_in_each_directory() {
+        let w = run("cd $o /other; { :; } > out", "/start");
+        let writes = |log_only| {
+            w.invocations
+                .iter()
+                .filter(|i| i.log_only == log_only)
+                .flat_map(|i| i.writes.clone())
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(writes(false), ["/start/out"]);
+        assert_eq!(writes(true), ["/other/out"]);
+    }
+
+    #[test]
+    fn a_changed_ifs_splits_redirect_operands_and_substitutions() {
+        for (cmd, split) in [
+            (": < $V", true),
+            (": > $V", true),
+            (": >& $V", true),
+            ("{ :; } > $V", true),
+            ("echo $(printf a:b)", true),
+            ("echo pre`printf a:b`", true),
+            (": > $(printf a:b)", true),
+            (r#": < "$V""#, false),
+            (r#"echo "$(printf a:b)""#, false),
+        ] {
+            let w = run(&format!("IFS=:; V=a:b; {cmd}"), "/start");
+            assert_eq!(w.unresolved.contains(&"word-splitting"), split, "{cmd}");
+        }
+        for ifs in ["", "IFS=; "] {
+            let w = run(&format!("{ifs}echo $(printf a:b)"), "/start");
+            assert!(!w.unresolved.contains(&"word-splitting"), "{ifs}");
+        }
+    }
+
+    #[test]
+    fn a_custom_ifs_ends_with_its_shell_or_function() {
+        for (cmd, split) in [
+            ("IFS=:; bash -c 'V=a:b; echo $V'", false),
+            ("IFS=:; bash <<'E'\nV=a:b; echo $V\nE", false),
+            ("IFS=:; (V=a:b; echo $V)", true),
+            ("IFS=:; x=$(V=a:b; echo $V)", true),
+            ("f() { local IFS=:; }; f; V=a:b; echo $V", false),
+            ("f() { declare IFS=:; return; }; f; V=a:b; echo $V", false),
+            ("f() { if x; then local IFS=:; fi; }; f; V=a:b; echo $V", false),
+            ("f() { local IFS=:; V=a:b; echo $V; }; f", true),
+            ("f() { local IFS=:; g; }; g() { V=a:b; echo $V; }; f", true),
+            ("f() { declare -g IFS=:; }; f; V=a:b; echo $V", true),
+            ("f() { IFS=:; }; f; V=a:b; echo $V", true),
+            ("IFS=:; f() { local IFS; }; f; V=a:b; echo $V", true),
+            ("IFS=:; f() { local IFS; V=a:b; echo $V; }; f", false),
+        ] {
+            let w = run(cmd, "/start");
+            assert_eq!(w.unresolved.contains(&"word-splitting"), split, "{cmd}");
         }
     }
 

@@ -5234,3 +5234,9 @@ allow	core	IFS=:; V=a:b; echo "pre"${V:-}		worktree	LOOM_WORKTREE_PATH={{WT}} LO
 allow	core	IFS=:; V=a:b; echo pre"${V:-}"		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a quoted expansion after a literal prefix is one field
 allow	primary-checkout	git $(echo "$OPTS") status		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	the inner quotes leave the outer substitution unquoted
 deny	catastrophic	cd $OPTS /home; r{{}}m -r agent		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	only the guessed directory resolves the operand to the fixture home
+deny	primary-checkout	V=; cd ${V-fallback} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	an empty value does not take a - default, so no word is left
+allow	primary-checkout	V=; cd ${V:-fallback} {{REPO}} && git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	control: an empty value takes a :- default, so the cd fails
+deny	write-confinement	cd $OPTS {{REPO}}; { :; } > fixture.out		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a group resolves a relative output in the guessed directory too
+deny	primary-checkout	if x; then cd $OPTS {{WT}}; else cd $OPTS {{REPO}}; fi; git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a branch join keeps both guessed directories
+allow	core	IFS=:; V=a:b; : < $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a changed IFS leaves a redirect operand unresolved
+allow	core	f() { local IFS=:; }; f; V=a:b; echo $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a local IFS ends with its function

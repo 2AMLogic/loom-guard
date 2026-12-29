@@ -179,6 +179,10 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
     let ctx = rules::Ctx::new(probe, home, cfg, &req.env, cwd);
     let hits = rules::check_all(&req.command, &mut walked, &ctx);
     let ambiguous_heredoc = walked.unresolved.contains(&"heredoc-locale-delim");
+    // Recorded like any other, but only after the real reading was judged.
+    for class in std::mem::take(&mut walked.guessed) {
+        walked.note(class);
+    }
 
     let mut matches: Vec<Match> = hits
         .iter()

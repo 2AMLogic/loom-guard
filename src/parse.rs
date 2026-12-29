@@ -16,8 +16,8 @@ use brush_parser::ast::{
     IoFileRedirectKind as K, IoFileRedirectTarget as T, IoRedirect as R,
 };
 use brush_parser::word::{
-    self, DoubleQuotedTextKind, Parameter, ParameterExpr as PE, SpecialParameter, TildeExpr,
-    WordPiece,
+    self, DoubleQuotedTextKind, Parameter, ParameterExpr as PE, ParameterTestType,
+    SpecialParameter, TildeExpr, WordPiece,
 };
 use brush_parser::{ParserOptions, Token};
 
@@ -149,6 +149,9 @@ pub enum Part {
     VarOr {
         name: String,
         default: Option<String>,
+        /// `:-` / `:=`: an empty value takes the default too, not only an
+        /// unset one (`-` / `=`).
+        or_null: bool,
         quoted: bool,
     },
     /// Raw program text inside `$( … )` or backticks, and its outer quote context.
@@ -166,7 +169,12 @@ pub enum Part {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpansionValue {
-    Variable(String),
+    /// The named variable, or the default when unset (and, with `or_null`,
+    /// when empty).
+    Variable {
+        name: String,
+        or_null: bool,
+    },
     /// The exact number is unresolved, but the expansion retains an argument.
     Number,
     Unknown,
@@ -182,7 +190,7 @@ impl Part {
                 ..
             }
             | Self::Expansion {
-                value: ExpansionValue::Variable(n),
+                value: ExpansionValue::Variable { name: n, .. },
                 quoted: false,
                 ..
             } => Some(n),
@@ -1036,24 +1044,29 @@ fn param(pe: &PE, context: Option<DoubleQuotedTextKind>) -> Part {
             parameter,
             indirect,
             default_value,
-            ..
+            test_type,
         }
         | PE::AssignDefaultValues {
             parameter,
             indirect,
             default_value,
-            ..
+            test_type,
         } => {
+            let or_null = matches!(test_type, ParameterTestType::UnsetOrNull);
             let words = operand_words(default_value.as_deref(), default_context);
             if let (Parameter::Named(name), false) = (parameter, indirect) {
                 if words.is_empty() {
                     return Part::VarOr {
                         name: name.clone(),
                         default: default_value.clone(),
+                        or_null,
                         quoted,
                     };
                 }
-                value = ExpansionValue::Variable(name.clone());
+                value = ExpansionValue::Variable {
+                    name: name.clone(),
+                    or_null,
+                };
             }
             words
         }

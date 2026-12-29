@@ -4522,3 +4522,33 @@ fn a_catastrophic_hit_only_in_the_vanishing_operand_reading_keeps_its_id() {
     assert!(v.unresolved.contains(&"cwd-ambiguous"), "{v:?}");
     assert!(!v.matches.iter().any(|m| m.rule == "catastrophic:rm-home"));
 }
+
+#[test]
+fn a_diagnostic_from_a_guessed_cwd_alone_downgrades_nothing() {
+    let json = serde_json::json!({"guards": {"modes": {
+        "worktree-write-confinement": "deny",
+    }}});
+    let cfg = Config::resolve(|_| None, Some(&json));
+    let [lower, upper] = ["u00e9", "u00E9"].map(|u| cat(&["\\", u]));
+    // The script is found, and its ambiguous delimiter read, only from the
+    // guessed directory.
+    let command = cat(&[
+        "cat > /tmp/s.sh <<'XEND'\ncat <<$'",
+        &lower,
+        "'\nbody\n",
+        &upper,
+        "\nXEND\necho hi > ",
+        REPO,
+        "/fixture.out; cd $OPTS /tmp; bash s.sh",
+    ]);
+    let req = Request {
+        command,
+        cwd: Some(WT.to_owned()),
+        home: Some(HOME.to_owned()),
+        env: BTreeMap::from([("LOOM_SWEEP_ID".to_owned(), "step-1".to_owned())]),
+    };
+    let v = evaluate_with(&req, &cfg, &Probe);
+    assert!(v.unresolved.contains(&"heredoc-locale-delim"), "{v:?}");
+    assert_eq!(v.decision, Decision::Deny, "{v:?}");
+    assert_eq!(v.rule, Some("worktree-write-confinement"), "{v:?}");
+}
