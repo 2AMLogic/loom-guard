@@ -15,7 +15,9 @@ its GitHub Release notes, so a tag cannot be released without one.
   assignment `A=([…]=x)`. Each live substitution now matches what its inner
   command matches alone. Length expansions require an initialized base,
   conditional operands follow known scalar bindings, and readonly compound
-  assignments skip their keys. A single-quoted associative key and an
+  assignments skip their keys. An assignment made by a redirect stays in
+  this shell only for builtins, functions and groups, and literal `:=`
+  defaults and selected `+` alternatives carry forward. A single-quoted associative key and an
   escaped dollar stay inert, as bash reads them. A
   subscript the guard cannot parse allows with a `subscript-parse-error`
   diagnostic, and one that fails the whole parse with the parse failure

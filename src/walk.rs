@@ -690,6 +690,8 @@ enum PipeContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Binding {
     Scalar(Option<String>),
+    /// A scalar known to be nonempty, whose value is unknown.
+    NonEmpty,
     /// An array whose base may be declared without any assignment.
     Array(Option<bool>),
     Present,
@@ -697,8 +699,17 @@ enum Binding {
 }
 
 impl Binding {
+    /// A scalar, or unset, known to hold at least one character.
+    fn is_nonempty_scalar(&self) -> bool {
+        match self {
+            Self::NonEmpty => true,
+            Self::Scalar(value) => value.as_ref().is_some_and(|v| !v.is_empty()),
+            _ => false,
+        }
+    }
+
     fn is_initialized(&self) -> bool {
-        matches!(self, Self::Scalar(_) | Self::Array(Some(true)) | Self::Present)
+        matches!(self, Self::Scalar(_) | Self::NonEmpty | Self::Array(Some(true)) | Self::Present)
     }
 }
 
@@ -720,7 +731,7 @@ struct Scope {
     vars: HashMap<String, Binding>,
     /// A temporary scope records the parameter assignments that also affect
     /// the enclosing shell (`${name:=word}` in a prefix or redirect).
-    parameter_assignments: Option<HashMap<String, Option<String>>>,
+    parameter_assignments: Option<HashMap<String, Binding>>,
     /// `$SHELL` as the command inherited it, until the command changes it.
     /// Kept out of `vars`: only `su -p` reads it.
     inherited_shell: Option<String>,
@@ -783,6 +794,7 @@ impl Scope {
         let set = match self.vars.get(&condition.name) {
             Some(Binding::Scalar(_)) if !condition.test_null => true,
             Some(Binding::Scalar(Some(value))) => !value.is_empty(),
+            Some(Binding::NonEmpty) => true,
             Some(Binding::Unset | Binding::Array(Some(false))) => false,
             // An array may lack element zero. Its contents stay opaque.
             _ => return None,
@@ -792,22 +804,27 @@ impl Scope {
 
     /// A scalar write to an array sets element zero, leaving its type intact.
     fn assign_scalar(&mut self, name: &str, text: Option<String>) {
+        self.write_scalar(name, Binding::Scalar(text));
+    }
+
+    /// [`Scope::assign_scalar`], with what is known of the written value.
+    fn write_scalar(&mut self, name: &str, value: Binding) {
         let binding = match self.vars.get(name) {
             Some(Binding::Array(_)) => Binding::Array(Some(true)),
             Some(Binding::Present) => Binding::Present,
-            _ => Binding::Scalar(text),
+            _ => value,
         };
         self.bind(name, Some(binding));
     }
 
-    fn assign_default(&mut self, name: &str, text: Option<String>) {
+    fn assign_default(&mut self, name: &str, value: Binding) {
         if self.readonly(name).is_some() {
             return;
         }
         if let Some(assignments) = &mut self.parameter_assignments {
-            assignments.insert(name.to_owned(), text.clone());
+            assignments.insert(name.to_owned(), value.clone());
         }
-        self.assign_scalar(name, text);
+        self.write_scalar(name, value);
     }
 
     fn temporary_expansion(&self) -> Self {
@@ -817,8 +834,8 @@ impl Scope {
     }
 
     fn apply_parameter_assignments(&mut self, temporary: Scope) {
-        for (name, text) in temporary.parameter_assignments.into_iter().flatten() {
-            self.assign_default(&name, text);
+        for (name, value) in temporary.parameter_assignments.into_iter().flatten() {
+            self.assign_default(&name, value);
         }
     }
 
@@ -835,11 +852,13 @@ impl Scope {
             return;
         };
         match self.vars.get(name) {
-            Some(Binding::Scalar(_)) if !index.is_empty() && index.bytes().all(|b| b == b'0') => {
+            Some(Binding::Scalar(_) | Binding::NonEmpty)
+                if !index.is_empty() && index.bytes().all(|b| b == b'0') =>
+            {
                 self.bind(name, Some(Binding::Unset));
             }
             // Bash rejects these indexes on a scalar and leaves it alone.
-            Some(Binding::Scalar(_))
+            Some(Binding::Scalar(_) | Binding::NonEmpty)
                 if matches!(index, "@" | "*") || index.parse::<i64>().is_ok_and(|i| i != 0) => {}
             // The array itself remains set when its elements are removed.
             Some(Binding::Array(_) | Binding::Unset) => {}
@@ -1030,7 +1049,13 @@ impl Scope {
             }
             self.vars.retain(|k, v| match o.vars.get(k) {
                 Some(other) if other == v => true,
-                Some(Binding::Scalar(_)) if matches!(v, Binding::Scalar(_)) => {
+                Some(other) if v.is_nonempty_scalar() && other.is_nonempty_scalar() => {
+                    *v = Binding::NonEmpty;
+                    true
+                }
+                Some(Binding::Scalar(_) | Binding::NonEmpty)
+                    if matches!(v, Binding::Scalar(_) | Binding::NonEmpty) =>
+                {
                     *v = Binding::Scalar(None);
                     true
                 }
@@ -1522,6 +1547,10 @@ impl Walker<'_> {
                 Flow::on(None)
             }
             Node::Redirected(body, redirs) => {
+                // A subshell expands its redirects itself: what they assign
+                // is seen by its body and lost to this shell.
+                let mut child = matches!(**body, Node::Child(_)).then(|| sc.temporary_expansion());
+                let sc = child.as_mut().unwrap_or(sc);
                 let mut r = self.redirects(redirs, sc);
                 let start = self.out.invocations.len();
                 // The redirects hold for the body; the enclosing descriptors
@@ -1927,12 +1956,15 @@ impl Walker<'_> {
         let assigns = condition.kind == OperandKind::AssignDefault && walk;
         let returns_default =
             matches!(condition.kind, OperandKind::Default | OperandKind::AssignDefault);
+        let alternative = condition.kind == OperandKind::Alternative;
         match sc.operand_selected(condition) {
+            // `+`/`:+` expands to nothing when its operand is not selected.
+            Some(false) if resolve && alternative => Some((String::new(), false)),
             Some(false) if resolve && returns_default => {
                 sc.value(&condition.name).map(|v| (v.to_owned(), false))
             }
             Some(false) => None,
-            Some(true) if assigns || (resolve && returns_default) => {
+            Some(true) if assigns || (resolve && (returns_default || alternative)) => {
                 let value = operands.first().map_or_else(
                     || Some((String::new(), false)),
                     |word| {
@@ -1948,10 +1980,12 @@ impl Walker<'_> {
                 if assigns {
                     sc.assign_default(
                         &condition.name,
-                        value.as_ref().map(|(text, _)| text.clone()),
+                        Binding::Scalar(value.as_ref().map(|(text, _)| text.clone())),
                     );
                 }
-                value
+                // The walk does not field-split an expansion, so keep an
+                // alternative that bash may split opaque.
+                value.filter(|(text, _)| !alternative || !text.contains(char::is_whitespace))
             }
             Some(true) if walk => {
                 for word in operands {
@@ -1959,11 +1993,27 @@ impl Walker<'_> {
                 }
                 None
             }
-            None if walk && !operands.is_empty() => {
+            None if walk => {
                 // The operand might run. Its assignments are not definite.
                 let mut possible = sc.clone();
+                let mut nonempty = false;
                 for word in operands {
-                    self.word_subs(word, &mut possible, preceding);
+                    if assigns {
+                        let arg = self.resolve(word, &mut possible, preceding);
+                        nonempty = arg.as_str().is_some_and(|text| !text.is_empty());
+                    } else {
+                        self.word_subs(word, &mut possible, preceding);
+                    }
+                }
+                // Either way `=` leaves the name set, and `:=` with a
+                // nonempty default leaves it nonempty.
+                if assigns {
+                    let known = if condition.test_null && nonempty {
+                        Binding::NonEmpty
+                    } else {
+                        Binding::Scalar(None)
+                    };
+                    sc.assign_default(&condition.name, known);
                 }
                 None
             }
@@ -1987,7 +2037,12 @@ impl Walker<'_> {
                 .flat_map(|w| self.expand_brace(w, sc))
                 .collect();
         }
-        vec![self.resolve(w, sc, None)]
+        let arg = self.resolve(w, sc, None);
+        // Bash removes an unquoted word that expands to nothing.
+        if arg.as_str() == Some("") && !w.raw.contains(['"', '\'']) {
+            return Vec::new();
+        }
+        vec![arg]
     }
 
     fn expand_brace(&mut self, w: &Word, sc: &mut Scope) -> Vec<Arg> {
@@ -2206,6 +2261,7 @@ impl Walker<'_> {
                 if scalar != Some(false) && !sc.readonly(&var.name).is_some() {
                     let name = var.name.as_str();
                     sc.vars.remove(name);
+                    r.named_fds.push(name.to_owned());
                     if scalar == Some(true) {
                         named_inputs.insert(name, input);
                     } else {
@@ -2228,6 +2284,10 @@ impl Walker<'_> {
     }
 
     fn record_redirect_write(&mut self, r: &mut Redirs, target: &Arg, sc: &Scope) {
+        // Bash cannot open an empty name, so nothing is written.
+        if target.as_str() == Some("") {
+            return;
+        }
         let path = self.abs(target, sc);
         match &path {
             None => self.out.note("redirect-target"),
@@ -2331,15 +2391,16 @@ impl Walker<'_> {
         }
 
         // Bash expands the command words before applying redirects in order.
-        // Without a command, fd assignments live only for the redirects.
-        let mut r = if argv.is_empty() && !s.redirects.is_empty() {
-            let mut redirect_scope = sc.temporary_expansion();
-            let r = self.redirects(&s.redirects, &mut redirect_scope);
-            sc.apply_parameter_assignments(redirect_scope);
-            r
-        } else {
-            self.redirects(&s.redirects, sc)
-        };
+        // What a redirect assigns lasts only if this shell applies it, which
+        // depends on the command. Without one, fd assignments live only for
+        // the redirects.
+        let mut redirect_scope = (!s.redirects.is_empty()).then(|| sc.temporary_expansion());
+        let mut r = self.redirects(&s.redirects, redirect_scope.as_mut().unwrap_or(&mut *sc));
+        if argv.is_empty() {
+            if let Some(redirect_scope) = redirect_scope.take() {
+                sc.apply_parameter_assignments(redirect_scope);
+            }
+        }
         if argv.is_empty() {
             r.apply_moves(sc, true);
             // A redirection on its own opens and closes its fd: bash stores
@@ -2414,8 +2475,23 @@ impl Walker<'_> {
         } else {
             None
         };
+        let same_shell = func.is_some() || inv.is_shell_builtin() || keeps_redirects;
+        if let Some(redirect_scope) = redirect_scope {
+            if same_shell {
+                sc.apply_parameter_assignments(redirect_scope);
+            } else if name.is_none() {
+                // A computed command may be a builtin or an external one.
+                let mut possible = sc.clone();
+                possible.apply_parameter_assignments(redirect_scope);
+                let fds = sc.fds.clone();
+                sc.merge(vec![possible], fds);
+            }
+        }
+        // A named fd's variable is unknown after any command.
+        for name in &r.named_fds {
+            sc.vars.remove(name);
+        }
         if !r.moved_from_scope.is_empty() {
-            let same_shell = func.is_some() || inv.is_shell_builtin() || keeps_redirects;
             r.apply_moves(sc, same_shell);
         }
         let run = |w: &mut Self, sc: &mut Scope| -> (Option<Stdin>, Flow) {
@@ -3580,6 +3656,8 @@ struct Redirs {
     /// Descriptors first touched as the source of a move. No destination
     /// saved their original bindings for restoration in the calling shell.
     moved_from_scope: HashSet<i32>,
+    /// Variables a `{var}` redirect overwrote.
+    named_fds: Vec<String>,
     /// What the command reads after `0<&0`: fd 0 as it already was, which
     /// is not a binding to restore, so it stays out of `fds`.
     inherited: Option<InputBinding>,

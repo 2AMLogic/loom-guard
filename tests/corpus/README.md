@@ -86,7 +86,7 @@ program. The bash guard takes the shell word directly after the pipe and
 allows every form, so the `deny` rows state the requirement. The controls
 carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
 
-The thirty-seven `loom-guard#183` rows hold the line for a command substitution
+The forty-three `loom-guard#183` rows hold the line for a command substitution
 inside an array subscript in the element, length and default-value forms of
 `${A[…]}`, an element assignment
 with and without `+=`, and the explicit key of a compound assignment. The
@@ -104,6 +104,9 @@ colon only tests whether the scalar is set. A literal default can set that
 binding through `:=` or a scalar assignment. A readonly compound assignment
 skips its keys whether the attribute came from `readonly` or `declare -r`.
 A bare element assignment to the same array still reads the index.
+An assignment made by a redirect lasts in the calling shell for a builtin,
+but not for an external command. A literal `:=` default leaves a name
+nonempty, and a selected `:+` alternative is the value of its expansion.
 
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see

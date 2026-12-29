@@ -344,6 +344,51 @@ fn parameter_defaults_update_later_operand_selection() {
     );
 }
 
+/// Only a redirect the current shell applies keeps what it assigns.
+#[test]
+fn a_redirect_assigns_only_in_the_shell_that_applies_it() {
+    for (command, kept) in [
+        (r#"true <<<"${op:=checkout}""#, true),
+        (r#"command true <<<"${op:=checkout}""#, true),
+        (r#"{ /usr/bin/true; } <<<"${op:=checkout}""#, true),
+        (r#"f() { :; }; f <<<"${op:=checkout}""#, true),
+        (r#"/usr/bin/true <<<"${op:=checkout}""#, false),
+        (r#"command /usr/bin/true <<<"${op:=checkout}""#, false),
+        (r#"env true <<<"${op:=checkout}""#, false),
+        (r#"( : ) <<<"${op:=checkout}""#, false),
+    ] {
+        let cmd = format!(r#"unset op; {command}; git "${{op:-status}}" nosuchref"#);
+        assert_checkout_substitution(&cmd, kept);
+    }
+}
+
+/// `:=` on a name the walk does not know leaves it set and nonempty, and a
+/// selected `+` alternative is the value of its expansion.
+#[test]
+fn defaults_and_alternatives_leave_facts_about_their_result() {
+    for (setup, runs) in [
+        (r#": "${answer:=ready}""#, false),
+        (r#": "${answer=ready}""#, true),
+        (r#": "${answer:=}""#, true),
+        (r#": "${answer:=$unknown}""#, true),
+        (r#"/usr/bin/true <<<"${answer:=ready}""#, true),
+        (r#"true <<<"${answer:=ready}""#, false),
+        (r#"mode=on; answer=${mode:+ready}"#, false),
+        (r#"mode=on; answer=${mode+ready}"#, false),
+        (r#"mode=; answer=${mode:+ready}"#, true),
+        (r#"unset mode; answer=${mode+ready}"#, true),
+    ] {
+        let cmd = format!(r#"{setup}; : "${{answer:-${{A[$(git checkout nosuchref)]}}}}""#);
+        assert_checkout_substitution(&cmd, runs);
+    }
+    // An unselected alternative is empty, and unquoted it is no argument.
+    assert_checkout_substitution(r#"mode=; git ${mode:+-v} checkout nosuchref"#, true);
+    assert_checkout_substitution(
+        r#"mode=; answer=${mode:+ready}; : "${answer:+${A[$(git checkout nosuchref)]}}""#,
+        false,
+    );
+}
+
 #[test]
 fn readonly_arrays_skip_compound_keys_but_read_bare_element_indexes() {
     for (command, runs) in [
