@@ -175,6 +175,122 @@ fn a_named_default_with_a_substitution_still_resolves_a_known_variable() {
     }
 }
 
+/// loom-guard#183: bash runs the command substitution inside an array
+/// subscript, whatever form the subscript takes.
+#[test]
+fn judges_substitutions_in_array_subscripts() {
+    // Use the same command in each subscript so its verdict isolates
+    // whether the walker reached the substitution. The probe does no shell
+    // or file I/O.
+    let inner = "git checkout nosuchref";
+    let alone = eval_in(inner, REPO);
+    assert_eq!(alone.rule, Some("primary-checkout-mutation:checkout"), "{alone:?}");
+    assert_eq!(alone.would, Some(Decision::Deny), "{alone:?}");
+    let [target] = alone.matches.as_slice() else {
+        panic!("{alone:?}")
+    };
+    for template in [
+        r#"echo "${A[$(CMD)]}""#,
+        r#"echo "${#A[$(CMD)]}""#,
+        r#"echo "${A[$(CMD)]:-x}""#,
+        r#"A[$(CMD)]=x"#,
+        r#"A[$(CMD)]+=x"#,
+        r#"A=([$(( $(CMD) + 0 ))]=x)"#,
+        r#"A=([$(CMD)]=x)"#,
+        // A substitution nested in another one, and backticks.
+        r#"echo "${A[$(echo "$(CMD)")]}""#,
+        r#"echo "${A[`CMD`]}""#,
+        r#"A[$(echo `CMD`)]+=x"#,
+        r#"A=([$(( `CMD` + 0 ))]=x)"#,
+        // The other parameter forms that carry a subscript.
+        r#"echo "${A[$(CMD)]:=$(CMD)}""#,
+        r#"echo "${A[$(CMD)]:?msg}""#,
+        r#"echo "${A[$(CMD)]:+alt}""#,
+        r#"echo "${A[$(CMD)]:0:1}""#,
+        r#"echo "${A[$(CMD)]#x}""#,
+        r#"echo "${A[$(CMD)]/x/y}""#,
+        r#"echo "${A[$(CMD)]^^}""#,
+        r#"echo "${!A[$(CMD)]}""#,
+        // Unquoted, and in positions the walker reads apart from arguments.
+        r#"echo ${A[$(CMD)]}"#,
+        r#"for x in "${A[$(CMD)]}"; do echo "$x"; done"#,
+        r#"case "${A[$(CMD)]}" in *) echo ok ;; esac"#,
+        r#"cat <<EOF
+${A[$(CMD)]}
+EOF"#,
+    ] {
+        let cmd = template.replace("CMD", inner);
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+        assert!(v.matches.contains(target), "{cmd}: {v:?}");
+        assert_eq!(v.would, alone.would, "{cmd}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        // The control: the same form with a harmless substitution allows
+        // without the match.
+        let control = template.replace("CMD", "printf 0");
+        let v = eval_in(&control, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{control}: {v:?}");
+        assert!(!v.matches.contains(target), "{control}: {v:?}");
+    }
+    // As a redirect target the element stays unresolvable; its substitution
+    // is judged all the same.
+    let v = eval_in(r#"echo hi > "${A[$(git checkout nosuchref)]}""#, REPO);
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert!(v.matches.contains(target), "{v:?}");
+}
+
+#[test]
+fn literal_array_subscripts_are_inert() {
+    // Bash leaves a single-quoted associative key and an escaped dollar as
+    // literal text, in every form, inside double quotes as well.
+    let text = "$(git checkout nosuchref)";
+    for cmd in [
+        format!(r#"declare -A D; echo "${{D['{text}']}}""#),
+        format!(r#"declare -A D; echo "${{#D['{text}']}}""#),
+        format!(r#"declare -A D; echo "${{D['{text}']:-x}}""#),
+        format!(r#"declare -A D; echo ${{D['{text}']}}"#),
+        format!(r#"declare -A D; D['{text}']=x"#),
+        format!(r#"declare -A D; D['{text}']+=x"#),
+        format!(r#"declare -A D; D=(['{text}']=x)"#),
+        format!(r#"echo "${{A[\{text}]}}""#),
+        format!(r#"echo "${{#A[\{text}]}}""#),
+        format!(r#"echo "${{A[\{text}]:-x}}""#),
+        // An associative key that is quoted text only.
+        r#"declare -A D; D=(["a b"]=x)"#.to_owned(),
+        r#"echo "${A[x]}""#.to_owned(),
+        r#"A[$i]=x; B=([k]=v)"#.to_owned(),
+    ] {
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert!(v.matches.is_empty() && v.unresolved.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
+#[test]
+fn an_unparsable_subscript_allows_with_a_diagnostic() {
+    // A key the word parser cannot read is recorded as such, and judges
+    // nothing. Bash rejects the line as well.
+    let v = eval_in("A=([$[1]=x)", REPO);
+    assert_eq!(v.decision, Decision::Allow, "{v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{v:?}");
+    assert_eq!(v.unresolved, ["subscript-parse-error"], "{v:?}");
+    assert!(v.matches.is_empty(), "{v:?}");
+    // The rest of the line is still judged.
+    let v = eval_in("A=([$[1]=x) git checkout nosuchref", REPO);
+    assert_eq!(v.rule, Some("primary-checkout-mutation:checkout"), "{v:?}");
+    assert_eq!(v.would, Some(Decision::Deny), "{v:?}");
+    assert_eq!(v.unresolved, ["subscript-parse-error"], "{v:?}");
+    // A subscript that fails the whole parse allows with the parse failure.
+    for cmd in [r#"A=(["unterminated]=x)"#, r#"echo ${A[a'b]}"#] {
+        let v = eval_in(cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Failed, "{cmd}: {v:?}");
+        assert_eq!(v.unresolved, ["parse-error"], "{cmd}: {v:?}");
+        assert!(v.matches.is_empty(), "{cmd}: {v:?}");
+    }
+}
+
 #[test]
 fn catastrophic_rm_spellings() {
     let rf = "rm -r";

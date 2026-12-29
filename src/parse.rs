@@ -124,6 +124,9 @@ pub struct Assign {
     pub value: Option<Word>,
     /// `NAME+=value`.
     pub append: bool,
+    /// The subscripts whose substitutions run: `[i]` of `d[i]=x`, and each
+    /// explicit key of `d=([k]=v)`. Empty for a scalar assignment.
+    pub subscripts: Vec<Word>,
 }
 
 /// One shell word: its raw text and its expansion pieces.
@@ -157,6 +160,10 @@ pub enum Part {
         value_from: Option<String>,
         operands: Vec<Word>,
     },
+    /// The subscript of an array expansion (`$(…)` in `${A[$(…)]}`), read
+    /// as a word of its own: its substitutions run before the expansion is
+    /// read, and the expansion itself stays unresolvable.
+    Subscript(Word),
     /// Anything else (`$1`, `$?`, `${#x}`, `$(( ))`, `~+`, `<(…)`, …).
     /// Unresolvable.
     Opaque,
@@ -664,6 +671,7 @@ fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
                     name: a.name.base_name().to_owned(),
                     value,
                     append: a.append,
+                    subscripts: subscripts_of(a),
                 });
             } else {
                 // Once the command word is present, keep the original operand.
@@ -692,6 +700,24 @@ fn redirect_fd(fd: Option<i32>, kind: &K) -> i32 {
         K::Read | K::ReadAndWrite | K::DuplicateInput => 0,
         _ => 1,
     })
+}
+
+/// The subscripts of assignment `a` whose substitutions bash runs: the
+/// index of an element assignment, then each explicit key of a compound
+/// one, as written. The values of an array assignment are not kept.
+fn subscripts_of(a: &ast::Assignment) -> Vec<Word> {
+    let element = match &a.name {
+        ast::AssignmentName::ArrayElementName(_, index) => Some(mk_word(index)),
+        ast::AssignmentName::VariableName(_) => None,
+    };
+    let keys = match &a.value {
+        ast::AssignmentValue::Array(items) => items
+            .iter()
+            .filter_map(|(key, _)| key.as_ref().map(|k| mk_word(&k.value)))
+            .collect(),
+        ast::AssignmentValue::Scalar(_) => Vec::new(),
+    };
+    element.into_iter().chain(keys).collect()
 }
 
 /// `-` closes the descriptor. A move strips the suffix written in the
@@ -926,8 +952,46 @@ fn pieces_into(
             WordPiece::ArithmeticExpression(a) => {
                 out.push(arithmetic_operands(a, None));
             }
-            WordPiece::ParameterExpansion(pe) => out.push(param(pe, context)),
+            WordPiece::ParameterExpansion(pe) => {
+                // Bash reads the subscript before the rest of the expansion.
+                if let Some(index) = subscript(pe) {
+                    // As a word of its own, whatever quotes enclose the
+                    // expansion: a single-quoted key stays inert inside
+                    // `"${A['…']}"` too.
+                    out.push(Part::Subscript(mk_word(index)));
+                }
+                out.push(param(pe, context));
+            }
         }
+    }
+}
+
+/// The array subscript of `pe`'s parameter, as written. `None` for a
+/// plain name, a positional or a special parameter.
+fn subscript(pe: &PE) -> Option<&str> {
+    let parameter = match pe {
+        PE::Parameter { parameter, .. }
+        | PE::UseDefaultValues { parameter, .. }
+        | PE::AssignDefaultValues { parameter, .. }
+        | PE::IndicateErrorIfNullOrUnset { parameter, .. }
+        | PE::UseAlternativeValue { parameter, .. }
+        | PE::ParameterLength { parameter, .. }
+        | PE::RemoveSmallestSuffixPattern { parameter, .. }
+        | PE::RemoveLargestSuffixPattern { parameter, .. }
+        | PE::RemoveSmallestPrefixPattern { parameter, .. }
+        | PE::RemoveLargestPrefixPattern { parameter, .. }
+        | PE::Substring { parameter, .. }
+        | PE::Transform { parameter, .. }
+        | PE::UppercaseFirstChar { parameter, .. }
+        | PE::UppercasePattern { parameter, .. }
+        | PE::LowercaseFirstChar { parameter, .. }
+        | PE::LowercasePattern { parameter, .. }
+        | PE::ReplaceSubstring { parameter, .. } => parameter,
+        PE::VariableNames { .. } | PE::MemberKeys { .. } => return None,
+    };
+    match parameter {
+        Parameter::NamedWithIndex { index, .. } => Some(index.as_str()),
+        _ => None,
     }
 }
 
@@ -1124,6 +1188,93 @@ mod tests {
             vec![Part::Var("HOME".into(), false), lit("/x", false)]
         );
         assert_eq!(parse_word("$(pwd)").unwrap(), vec![Part::CmdSub("pwd".into())]);
+    }
+
+    /// loom-guard#183: a subscript is a word of its own, read before the
+    /// expansion it belongs to, whatever quotes enclose that expansion.
+    #[test]
+    fn array_subscripts_are_words_of_their_own() {
+        let word = |raw: &str, parts: Vec<Part>| Word {
+            raw: raw.into(),
+            parts: Some(parts),
+        };
+        let sub = |raw: &str, parts: Vec<Part>| Part::Subscript(word(raw, parts));
+        let cmd = |s: &str| Part::CmdSub(s.into());
+        // Inside double quotes a single-quoted key stays inert, and an
+        // escaped dollar is text, as bash reads an associative key.
+        assert_eq!(
+            parse_word("\"${D['$(x)']}\"").unwrap(),
+            [sub("'$(x)'", vec![lit("$(x)", true)]), Part::Opaque]
+        );
+        assert_eq!(
+            parse_word(r#"${A[\$(x)]}"#).unwrap(),
+            [
+                sub(r"\$(x)", vec![lit("$", true), lit("(x)", false)]),
+                Part::Opaque
+            ]
+        );
+        // A bare, a double-quoted, a backtick and a nested substitution run.
+        assert_eq!(
+            parse_word("\"${#A[$(x)]}\"").unwrap(),
+            [sub("$(x)", vec![cmd("x")]), Part::Opaque]
+        );
+        assert_eq!(
+            parse_word("\"${A[\"$(x)\"]}\"").unwrap(),
+            [sub("\"$(x)\"", vec![cmd("x")]), Part::Opaque]
+        );
+        assert_eq!(parse_word("${A[`x`]}").unwrap(), [sub("`x`", vec![cmd("x")]), Part::Opaque]);
+        // The subscript comes first, then the form's own operands.
+        assert_eq!(
+            parse_word("\"${A[$(x)]:-$(y)}\"").unwrap(),
+            [
+                sub("$(x)", vec![cmd("x")]),
+                Part::Expansion {
+                    value_from: None,
+                    operands: vec![word("$(y)", vec![cmd("y")])],
+                },
+            ]
+        );
+        // A plain name has no subscript, and a known default still resolves.
+        assert_eq!(
+            parse_word("\"${A:-x}\"").unwrap(),
+            [Part::VarOr {
+                name: "A".into(),
+                default: Some("x".into()),
+            }]
+        );
+        // An arithmetic key keeps its inner substitution reachable.
+        assert_eq!(
+            parse_word("${A[$(( $(x) + 0 ))]}").unwrap(),
+            [
+                sub(
+                    "$(( $(x) + 0 ))",
+                    vec![Part::Expansion {
+                        value_from: None,
+                        operands: vec![word(
+                            " $(x) + 0 ",
+                            vec![lit(" ", true), cmd("x"), lit(" + 0 ", true)]
+                        )],
+                    }],
+                ),
+                Part::Opaque,
+            ]
+        );
+        // Assignments keep the subscript of an element and each explicit
+        // key of a compound assignment; a scalar assignment keeps none.
+        let s = simple_of("A[$(x)]+=y B=([$(z)]=w [k]=v) C=1");
+        let subs: Vec<Vec<&str>> = s
+            .assigns
+            .iter()
+            .map(|a| a.subscripts.iter().map(|w| w.raw.as_str()).collect())
+            .collect();
+        assert_eq!(subs, [vec!["$(x)"], vec!["$(z)", "k"], vec![]]);
+        let appends: Vec<bool> = s.assigns.iter().map(|a| a.append).collect();
+        assert_eq!(appends, [true, false, false]);
+        assert!(s.assigns[..2].iter().all(|a| a.value.is_none()));
+        assert!(matches!(
+            s.assigns[0].subscripts[0].parts.as_deref(),
+            Some([Part::CmdSub(cmd)]) if cmd == "x"
+        ));
     }
 
     #[test]

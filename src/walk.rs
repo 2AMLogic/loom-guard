@@ -1512,9 +1512,28 @@ impl Walker<'_> {
 
     /// Walk the command substitutions inside a word.
     fn word_subs(&mut self, w: &Word, sc: &mut Scope, preceding: Option<&Descriptors>) {
+        self.subs_of(w, sc, preceding, "nested-parse-error");
+    }
+
+    /// Walk the command substitutions inside an array subscript, which
+    /// bash runs before it reads the element. A subscript that does not
+    /// parse is recorded as such and judges nothing.
+    fn subscript_subs(&mut self, w: &Word, sc: &mut Scope, preceding: Option<&Descriptors>) {
+        self.subs_of(w, sc, preceding, "subscript-parse-error");
+    }
+
+    /// [`Walker::word_subs`] with the class recorded for a word that did
+    /// not parse.
+    fn subs_of(
+        &mut self,
+        w: &Word,
+        sc: &mut Scope,
+        preceding: Option<&Descriptors>,
+        class: &'static str,
+    ) {
         match &w.parts {
             Some(parts) => self.parts_subs(parts, sc, preceding),
-            None => self.out.note("nested-parse-error"),
+            None => self.out.note(class),
         }
     }
 
@@ -1535,6 +1554,7 @@ impl Walker<'_> {
                         self.word_subs(word, sc, preceding);
                     }
                 }
+                Part::Subscript(word) => self.subscript_subs(word, sc, preceding),
                 // Callers of walk can also supply a VarOr with a raw default.
                 Part::VarOr {
                     default: Some(d), ..
@@ -1629,7 +1649,7 @@ impl Walker<'_> {
             let (var, red) = match red {
                 Redirect::NamedFd { var, inner } => {
                     if let Some(sub) = &var.subscript {
-                        self.word_subs(sub, sc, Some(&r.bound()));
+                        self.subscript_subs(sub, sc, Some(&r.bound()));
                     }
                     (Some(var), inner.as_ref())
                 }
@@ -1863,8 +1883,12 @@ impl Walker<'_> {
         sc: &mut Scope,
         written_from: Option<&str>,
     ) -> (Feed, Flow) {
-        // Substitutions run first, in the current cwd.
+        // Substitutions run first, in the current cwd: an array subscript
+        // before the value it indexes.
         for a in &s.assigns {
+            for sub in &a.subscripts {
+                self.subscript_subs(sub, sc, None);
+            }
             if let Some(v) = &a.value {
                 self.word_subs(v, sc, None);
             }
