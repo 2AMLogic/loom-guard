@@ -840,7 +840,7 @@ fn leaves_loop_early(node: &Node) -> bool {
             leaves_loop_early(n)
         }
         Node::Redirected(n, _) => leaves_loop_early(n),
-        Node::Opaque { .. } => false,
+        Node::Opaque { .. } | Node::Uncertain(_) => false,
     }
 }
 
@@ -1276,6 +1276,10 @@ impl Walker<'_> {
                 for w in words {
                     self.word_subs(w, sc, None);
                 }
+                Flow::on(None)
+            }
+            Node::Uncertain(class) => {
+                self.out.note(class);
                 Flow::on(None)
             }
         }

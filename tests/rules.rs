@@ -4437,11 +4437,45 @@ fn extended_glob_words_are_not_negations() {
         "[[ a == !(b) ]] && echo",
         "for f in !(a); do echo; done",
         "cat < !(a)",
+        "names=(!(example))",
+        "names=(a !(b) c)",
+        "names+=(\n!(b)\n)",
+        "local names=(!(a)); echo",
         "!(a)/run",
         "echo '!(a)' \"!(b)\" # !(c)",
     ] {
         let v = eval(cmd);
         assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
         assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    }
+}
+
+/// After an earlier line enables extglob, `!(…)` expands to file names.
+#[test]
+fn compact_negation_under_enabled_extglob_is_unresolved() {
+    let rm = cat(&["rm -r", "f /"]);
+    for template in [
+        "shopt -s extglob\n!(CMD)",
+        "shopt -qs nullglob extglob\ntrue; !(CMD)",
+        "builtin shopt -s 'extglob'\n!(CMD)",
+        "false && shopt -s extglob\n!(CMD)",
+    ] {
+        for body in [rm.as_str(), "printenv DEMO_API_TOKEN"] {
+            let cmd = template.replace("CMD", body);
+            let v = eval(&cmd);
+            assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+            assert_eq!((v.rule, v.would), (None, None), "{cmd:?}: {v:?}");
+        }
+    }
+    // Bash reads a whole line before running it, and the spaced form is a
+    // negation either way.
+    for template in [
+        "shopt -s extglob; !(CMD)",
+        "shopt -u extglob\n!(CMD)",
+        "echo shopt -s extglob\n!(CMD)",
+        "shopt -s extglob\n! (CMD)",
+        "names=(a b) ; !(CMD)",
+    ] {
+        denied_by(&template.replace("CMD", &rm), "catastrophic:rm-root");
     }
 }

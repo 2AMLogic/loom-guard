@@ -5213,9 +5213,9 @@ allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#1
 # PR #176: in both cleanup cases the child uses its relative fallback path.
 allow	core	f() { local target="$src"; bash -c 'r{{}}m -rf "${target:-./build-output}"'; }; src=/ f		worktree			loom-guard#169	the child uses its fallback when the function local is unexported
 allow	core	target=/ exec -c bash -c 'r{{}}m -rf "${target:-./build-output}"'		worktree			loom-guard#169	exec -c clears the prefix assignment before the child uses its fallback
-deny	core	!(r{{}}m -rf /)		worktree		loom-guard#190	compact negated subshell: root remove
-deny	core	! (r{{}}m -rf /)		worktree		loom-guard#190	control: spaced negated subshell: root remove
-deny	core	!(gh repo de{{}}lete acme/widgets)		worktree		loom-guard#190	compact negated subshell: repo removal
-deny	core	! (gh repo de{{}}lete acme/widgets)		worktree		loom-guard#190	control: spaced negated subshell: repo removal
-allow	core	printf '%s\n' !(example)		worktree		loom-guard#190	control: an extended glob argument
-allow	core	case x in !(a)) echo ok;; esac		worktree		loom-guard#190	control: an extended glob case pattern
+deny	core	!(r{{}}m -rf /)		worktree			loom-guard#190	compact negated subshell: root remove
+deny	core	! (r{{}}m -rf /)		worktree			loom-guard#190	control: spaced negated subshell: root remove
+deny	core	!(gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	compact negated subshell: repo removal
+deny	core	! (gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	control: spaced negated subshell: repo removal
+allow	core	printf '%s\n' !(example)		worktree			loom-guard#190	control: an extended glob argument
+allow	core	case x in !(a)) echo ok;; esac		worktree			loom-guard#190	control: an extended glob case pattern

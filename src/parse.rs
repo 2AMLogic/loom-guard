@@ -74,6 +74,9 @@ pub enum Node {
     Opaque {
         words: Vec<Word>,
     },
+    /// Syntax with more than one reading, of the construct class given. It is
+    /// recorded as unresolved.
+    Uncertain(&'static str),
 }
 
 /// What a `case` arm does after its body. Only an arm that falls through hands
@@ -253,9 +256,13 @@ pub(crate) fn parse_program(src: &str) -> Result<Node, String> {
 /// Parse a whole program whose here-document delimiters are already
 /// normalized. `Err` carries the parser's message.
 pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
-    let src = &*space_negated_subshells(src);
+    let (src, uncertain) = space_negated_subshells(src);
+    let src = &*src;
     let (prog, blanked) = parse_ast(src)?;
     let mut items = Vec::new();
+    if uncertain {
+        items.push(Node::Uncertain("extglob-negation"));
+    }
     for cc in &prog.complete_commands {
         items.push(list(cc, src, &blanked));
     }
@@ -267,19 +274,23 @@ pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
 /// body as a negated subshell, while the parser, which has extglob on, reads
 /// one glob word and would not see it. As an argument or a `case` pattern,
 /// `!(…)` stays a glob.
-fn space_negated_subshells(src: &str) -> Cow<'_, str> {
+///
+/// After an earlier line has run `shopt -s extglob`, bash may read `!(…)` as a
+/// glob whose matches are only known when it runs. Such a command is left as
+/// written and the second value is `true`.
+fn space_negated_subshells(src: &str) -> (Cow<'_, str>, bool) {
     if !src.contains('!') {
-        return Cow::Borrowed(src);
+        return (Cow::Borrowed(src), false);
     }
     let mut opts = options();
     opts.enable_extended_globbing = false;
     // A line that does not tokenize does not parse either.
     let Ok(toks) = brush_parser::uncached_tokenize_str(src, &opts.tokenizer_options()) else {
-        return Cow::Borrowed(src);
+        return (Cow::Borrowed(src), false);
     };
-    let at = negated_subshells(src, &toks);
+    let (at, uncertain) = negated_subshells(src, &toks);
     if at.is_empty() {
-        return Cow::Borrowed(src);
+        return (Cow::Borrowed(src), uncertain);
     }
     let mut out = String::with_capacity(src.len() + at.len());
     let mut from = 0;
@@ -289,19 +300,35 @@ fn space_negated_subshells(src: &str) -> Cow<'_, str> {
         from = end;
     }
     out.push_str(&src[from..]);
-    Cow::Owned(out)
+    (Cow::Owned(out), uncertain)
 }
 
 /// The byte offsets just past each `!` of `toks` (read with extglob off) that
-/// negates a subshell written against it.
-fn negated_subshells(src: &str, toks: &[Token]) -> Vec<usize> {
+/// negates a subshell written against it, and whether any other such `!(…)`
+/// may be a glob instead.
+fn negated_subshells(src: &str, toks: &[Token]) -> (Vec<usize>, bool) {
     let mut out = Vec::new();
+    let mut uncertain = false;
+    // Whether extglob may be enabled when this line is read, and whether this
+    // line enables it for the ones after.
+    let (mut extglob, mut enables) = (false, false);
+    // The parentheses open in an array assignment, whose words are elements.
+    let mut array = 0usize;
     // Whether the next token may start a command.
     let mut start = true;
     // One entry per open `case`: whether its patterns are being read, and
     // the parentheses open inside them.
     let mut cases: Vec<(bool, usize)> = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
+        if array > 0 || opens_array(src, toks, i) {
+            match tok {
+                Token::Operator(o, _) if o == "(" => array += 1,
+                Token::Operator(o, _) if o == ")" => array -= 1,
+                _ => {}
+            }
+            start = false;
+            continue;
+        }
         if let Some((pattern @ true, depth)) = cases.last_mut() {
             match tok.to_str() {
                 // The optional `(` before a first pattern is not counted.
@@ -325,11 +352,22 @@ fn negated_subshells(src: &str, toks: &[Token]) -> Vec<usize> {
                         case.0 = true;
                     }
                 }
+                if op == "\n" {
+                    extglob |= enables;
+                }
                 start = !op.starts_with(['<', '>']) && op != "&>" && op != "&>>";
             }
             Token::Word(word, loc) => {
                 if start && word == "!" && is_whole_subshell(src, toks, i) {
-                    out.push(loc.end.byte_offset);
+                    if extglob {
+                        uncertain = true;
+                    } else {
+                        out.push(loc.end.byte_offset);
+                    }
+                }
+                let builtin = i > 0 && matches!(toks[i - 1].to_str(), "builtin" | "command");
+                if word == "shopt" && (start || builtin) {
+                    enables |= sets_extglob(&toks[i + 1..]);
                 }
                 if start && word == "case" {
                     cases.push((false, 0));
@@ -358,7 +396,35 @@ fn negated_subshells(src: &str, toks: &[Token]) -> Vec<usize> {
             }
         }
     }
-    out
+    (out, uncertain)
+}
+
+/// Whether `toks[i]` is the `(` of `name=(…)`.
+fn opens_array(src: &str, toks: &[Token], i: usize) -> bool {
+    let Token::Operator(op, loc) = &toks[i] else {
+        return false;
+    };
+    let Some(Token::Word(word, before)) = i.checked_sub(1).map(|b| &toks[b]) else {
+        return false;
+    };
+    op == "("
+        && word.ends_with('=')
+        && src
+            .get(before.end.byte_offset..loc.start.byte_offset)
+            .is_some_and(joins)
+}
+
+/// Whether the arguments of a `shopt`, at the start of `toks`, set extglob.
+fn sets_extglob(toks: &[Token]) -> bool {
+    let (mut set, mut named) = (false, false);
+    for tok in toks {
+        let Token::Word(word, _) = tok else {
+            break;
+        };
+        set |= word.starts_with('-') && word.contains('s');
+        named |= word.trim_matches(['\'', '"']) == "extglob";
+    }
+    set && named
 }
 
 /// Whether the `!` at `toks[i]` is followed at once by a `(…)` that ends the
