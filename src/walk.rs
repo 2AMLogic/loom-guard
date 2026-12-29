@@ -25,9 +25,10 @@
 //! heredoc earlier in the same command and then run) are parsed again, to a
 //! bounded depth.
 //!
-//! Nothing here guesses. A word built from something the walk cannot know
-//! (an unset variable, a command substitution's output) stays unresolved, and
-//! the construct is recorded so the verdict can say so.
+//! A word built from something the walk cannot know (an unset variable, a
+//! command substitution's output) stays unresolved. If that word can vanish
+//! from a `cd`, the walker also checks possible directories in log mode,
+//! within one budget for the evaluation.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -510,8 +511,8 @@ pub struct Invocation {
     /// Judged from the alternate cwd of a failed-cd chain (`Scope::maybe_cwd`):
     /// a directory the walk only suspects, so it may log but never enforce.
     pub speculative: bool,
-    /// Judged from `Scope::guess_cwd`: no rule it fires enforces, whatever
-    /// mode the rule is configured in.
+    /// A match reached only from a directory in `Scope::guesses` is logged
+    /// even when its rule normally enforces.
     pub log_only: bool,
 }
 
@@ -729,6 +730,9 @@ impl Ifs {
 
 /// Most directories kept as guesses at once; more are dropped and recorded.
 const MAX_GUESSES: usize = 4;
+/// Total alternate directory readings per evaluation, including nested
+/// payloads and alternate parses. Allows four full sets of candidate cwds.
+const MAX_GUESS_READINGS: usize = 16;
 
 /// What the shell knows at a point in the program.
 #[derive(Debug, Clone, Default)]
@@ -789,6 +793,15 @@ impl Scope {
     fn clear_guesses(&mut self) {
         self.guesses.clear();
         self.guesses_dropped = false;
+    }
+
+    fn at_alternate_cwd(&self, cwd: &str) -> Self {
+        let mut other = self.clone();
+        other.clear_guesses();
+        other.maybe_cwd = None;
+        other.cwd = Some(cwd.to_owned());
+        other.spelled = None;
+        other
     }
 
     fn add_guesses(&mut self, more: &[String], dropped: bool) {
@@ -1016,47 +1029,80 @@ pub fn walk(
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> Walk {
-    walk_flow(root, cwd, home, shell, exists, enterable, physical).0
+    WalkContext::new(cwd, home, shell, exists, enterable, physical).walk(root)
 }
 
-/// [`walk`], also returning where control leaves the program.
-fn walk_flow(
-    root: &Node,
-    cwd: Option<&str>,
-    home: Option<&str>,
-    shell: Option<&str>,
-    exists: &dyn Fn(&str) -> bool,
-    enterable: &dyn Fn(&str) -> bool,
-    physical: &dyn Fn(&str) -> String,
-) -> (Walk, Flow) {
-    let mut scope = Scope {
-        cwd: cwd.map(repo::normalize),
-        inherited_shell: shell.map(str::to_owned),
-        ..Scope::default()
-    };
-    if let Some(h) = home {
-        scope.vars.insert("HOME".to_owned(), h.to_owned());
+/// Each top-level parse starts with the same shell state. All parses of
+/// one request share the remaining budget for guessed directories.
+pub(crate) struct WalkContext<'a> {
+    cwd: Option<&'a str>,
+    home: Option<&'a str>,
+    shell: Option<&'a str>,
+    exists: &'a dyn Fn(&str) -> bool,
+    enterable: &'a dyn Fn(&str) -> bool,
+    physical: &'a dyn Fn(&str) -> String,
+    guess_readings_left: usize,
+}
+
+impl<'a> WalkContext<'a> {
+    pub(crate) fn new(
+        cwd: Option<&'a str>,
+        home: Option<&'a str>,
+        shell: Option<&'a str>,
+        exists: &'a dyn Fn(&str) -> bool,
+        enterable: &'a dyn Fn(&str) -> bool,
+        physical: &'a dyn Fn(&str) -> String,
+    ) -> Self {
+        Self {
+            cwd,
+            home,
+            shell,
+            exists,
+            enterable,
+            physical,
+            guess_readings_left: MAX_GUESS_READINGS,
+        }
     }
-    let mut w = Walker {
-        out: Walk::default(),
-        depth: 0,
-        exists,
-        enterable,
-        physical,
-        created: HashSet::new(),
-        cd_chained: false,
-        failed_cd: None,
-        missing_cd: false,
-        last_missing: None,
-        frames: 0,
-    };
-    let flow = w.node(root, &mut scope, None);
-    (w.out, flow)
+
+    pub(crate) fn walk(&mut self, root: &Node) -> Walk {
+        self.walk_flow(root).0
+    }
+
+    fn walk_flow(&mut self, root: &Node) -> (Walk, Flow) {
+        let mut scope = Scope {
+            cwd: self.cwd.map(repo::normalize),
+            inherited_shell: self.shell.map(str::to_owned),
+            ..Scope::default()
+        };
+        if let Some(h) = self.home {
+            scope.vars.insert("HOME".to_owned(), h.to_owned());
+        }
+        let mut w = Walker {
+            out: Walk::default(),
+            depth: 0,
+            exists: self.exists,
+            enterable: self.enterable,
+            physical: self.physical,
+            guess_readings_left: &mut self.guess_readings_left,
+            in_guess: false,
+            created: HashSet::new(),
+            cd_chained: false,
+            failed_cd: None,
+            missing_cd: false,
+            last_missing: None,
+            frames: 0,
+        };
+        let flow = w.node(root, &mut scope, None);
+        (w.out, flow)
+    }
 }
 
 struct Walker<'a> {
     out: Walk,
     depth: usize,
+    guess_readings_left: &'a mut usize,
+    /// Commands reached inside a guessed reading draw from the same budget.
+    in_guess: bool,
     exists: &'a dyn Fn(&str) -> bool,
     enterable: &'a dyn Fn(&str) -> bool,
     physical: &'a dyn Fn(&str) -> String,
@@ -1114,6 +1160,24 @@ pub fn is_interpreter(name: &str) -> bool {
 type Feed = Option<(Stdin, String)>;
 
 impl Walker<'_> {
+    fn guess_budget_exhausted(&mut self) -> bool {
+        let exhausted = *self.guess_readings_left == 0;
+        if exhausted {
+            self.out.note("cwd-guess-limit");
+        }
+        exhausted
+    }
+
+    /// Charge a guessed reading before doing its work so recursive calls
+    /// see the reduced budget. A skipped reading is visible in the verdict.
+    fn take_guess_reading(&mut self) -> bool {
+        if self.guess_budget_exhausted() {
+            return false;
+        }
+        *self.guess_readings_left -= 1;
+        true
+    }
+
     /// A directory this command made before using it.
     fn made(&self, p: &str) -> bool {
         self.created.iter().any(|c| repo::is_within(c, p))
@@ -1142,6 +1206,11 @@ impl Walker<'_> {
     /// as written, for the local fallback. Returns where control goes afterwards
     /// ([`Flow`]).
     fn node(&mut self, n: &Node, sc: &mut Scope, from: Option<&str>) -> Flow {
+        // A compound command can do work of its own (including redirects)
+        // even if every simple command in its body would be skipped.
+        if self.in_guess && self.guess_budget_exhausted() {
+            return Flow::on(None);
+        }
         match n {
             Node::Simple(s) => self.simple(s, sc, from).1,
             Node::Seq(v) => {
@@ -1398,10 +1467,8 @@ impl Walker<'_> {
                 Flow::on(None)
             }
             Node::Redirected(body, redirs) => {
-                let mut r = self.redirects(redirs, sc);
-                // A relative target also lands in each directory the shell
-                // may be in instead.
-                let guessed = std::mem::take(&mut r.guessed);
+                let mut guessed_writes = Vec::new();
+                let mut r = self.redirects(redirs, sc, Some(&mut guessed_writes));
                 let start = self.out.invocations.len();
                 // The redirects hold for the body; the enclosing descriptors
                 // are back afterwards. A move of an inherited descriptor
@@ -1430,12 +1497,7 @@ impl Walker<'_> {
                         self.out.invocations.push(inv);
                     }
                 }
-                for (cwd, path) in guessed {
-                    let mut inv = Invocation::new(vec![Arg::lit(":")], Some(cwd));
-                    inv.writes = vec![Some(path)];
-                    inv.log_only = true;
-                    self.out.invocations.push(inv);
-                }
+                self.out.invocations.extend(guessed_writes);
                 flow
             }
             Node::Function(name, body) => {
@@ -1841,7 +1903,12 @@ impl Walker<'_> {
 
     /// Resolve redirects left to right. An operand is expanded with the
     /// incoming bindings and the effects of any preceding redirects.
-    fn redirects(&mut self, rs: &[Redirect], sc: &mut Scope) -> Redirs {
+    fn redirects(
+        &mut self,
+        rs: &[Redirect],
+        sc: &mut Scope,
+        mut group_writes: Option<&mut Vec<Invocation>>,
+    ) -> Redirs {
         let mut r = Redirs::default();
         // Track bindings whose descriptor number Bash allocates at runtime.
         let mut named_inputs: HashMap<&str, InputBinding> = HashMap::new();
@@ -1871,7 +1938,12 @@ impl Walker<'_> {
                             }
                         }
                     } else {
-                        self.record_redirect_write(&mut r, &target, sc);
+                        self.record_redirect_write(
+                            &mut r,
+                            &target,
+                            sc,
+                            group_writes.as_deref_mut(),
+                        );
                         if matches!(op, RedirectOp::WriteBoth | RedirectOp::AppendBoth) {
                             r.fds.insert(2, InputBinding::redirected(Stdin::Unknown));
                         }
@@ -1911,7 +1983,12 @@ impl Walker<'_> {
                             .and_then(|text| parse::dup_from(text, *move_source))
                             .map(|from| (from, *move_source));
                         if dup.is_none() && *output && !move_source {
-                            self.record_redirect_write(&mut r, &target, sc);
+                            self.record_redirect_write(
+                                &mut r,
+                                &target,
+                                sc,
+                                group_writes.as_deref_mut(),
+                            );
                             if matches!(fd, None | Some(1)) && var.is_none() {
                                 // `>&file` and `1>&file` both redirect stdout and stderr.
                                 r.fds.insert(2, InputBinding::redirected(Stdin::Unknown));
@@ -2037,7 +2114,13 @@ impl Walker<'_> {
         r
     }
 
-    fn record_redirect_write(&mut self, r: &mut Redirs, target: &Arg, sc: &Scope) {
+    fn record_redirect_write(
+        &mut self,
+        r: &mut Redirs,
+        target: &Arg,
+        sc: &Scope,
+        group_writes: Option<&mut Vec<Invocation>>,
+    ) {
         let path = self.abs(target, sc);
         match &path {
             None => self.out.note("redirect-target"),
@@ -2048,12 +2131,23 @@ impl Walker<'_> {
                 r.fails |= !self.dir_exists(parent) && !parent.starts_with("/dev");
             }
         }
-        if let Some(t) = target.as_str().filter(|t| !t.starts_with('/')) {
-            for g in &sc.guesses {
-                r.guessed.push((g.clone(), repo::join(g, t)));
+        r.writes.push(path);
+
+        // A simple command already resolves this redirect during its
+        // alternate reading. A group's redirect is opened outside its body.
+        if let (Some(writes), Some(t)) =
+            (group_writes, target.as_str().filter(|t| !t.starts_with('/')))
+        {
+            for cwd in &sc.guesses {
+                if !self.take_guess_reading() {
+                    break;
+                }
+                let mut inv = Invocation::new(vec![Arg::lit(":")], Some(cwd.clone()));
+                inv.writes.push(Some(repo::join(cwd, t)));
+                inv.log_only = true;
+                writes.push(inv);
             }
         }
-        r.writes.push(path);
     }
 
     /// Walk one simple command. Returns what it feeds a following pipeline
@@ -2065,17 +2159,12 @@ impl Walker<'_> {
         // judge the command from the other one too, on a scope that is
         // dropped afterwards.
         let alt = match (&sc.maybe_cwd, &sc.cwd) {
-            (Some((entry, target)), Some(c)) if entry == c => Some(target.clone()),
+            (Some((entry, target)), Some(c)) if entry == c => Some(target.as_str()),
             _ => None,
         };
         if let Some(target) = alt {
-            let mut other = sc.clone();
-            other.maybe_cwd = None;
-            other.clear_guesses();
-            other.cwd = Some(target);
-            other.spelled = None;
             let start = self.out.invocations.len();
-            self.simple_at(s, &mut other, written_from);
+            self.simple_at(s, &mut sc.at_alternate_cwd(target), written_from);
             for inv in &mut self.out.invocations[start..] {
                 inv.speculative = true;
             }
@@ -2083,28 +2172,27 @@ impl Walker<'_> {
         if sc.guesses_dropped {
             self.out.note("cwd-guess-limit");
         }
-        for target in sc.guesses.clone() {
-            let mut other = sc.clone();
-            other.clear_guesses();
-            other.maybe_cwd = None;
-            other.cwd = Some(target);
-            other.spelled = None;
-            // Nothing the guessed reading does reaches the real one.
-            let kept = (
-                self.created.clone(),
-                self.failed_cd.clone(),
-                self.missing_cd,
-                self.last_missing.clone(),
-            );
-            let start = self.out.invocations.len();
-            let notes = self.out.unresolved.len();
-            self.simple_at(s, &mut other, written_from);
-            (self.created, self.failed_cd, self.missing_cd, self.last_missing) = kept;
-            for inv in &mut self.out.invocations[start..] {
-                inv.log_only = true;
+        for target in &sc.guesses {
+            if self.guess_budget_exhausted() {
+                break;
             }
-            // Its diagnostics must not weigh on the real reading's verdict.
-            for class in self.out.unresolved.split_off(notes) {
+            // Isolate this reading's shell effects and diagnostics. Its nested
+            // commands still draw from the evaluation's remaining budget.
+            let mut guess = Walker {
+                in_guess: true,
+                guess_readings_left: self.guess_readings_left,
+                out: Walk::default(),
+                created: self.created.clone(),
+                failed_cd: self.failed_cd.clone(),
+                last_missing: self.last_missing.clone(),
+                ..*self
+            };
+            guess.simple_at(s, &mut sc.at_alternate_cwd(target), written_from);
+            for mut inv in guess.out.invocations {
+                inv.log_only = true;
+                self.out.invocations.push(inv);
+            }
+            for class in guess.out.guessed.into_iter().chain(guess.out.unresolved) {
                 self.out.note_guessed(class);
             }
         }
@@ -2117,6 +2205,9 @@ impl Walker<'_> {
         sc: &mut Scope,
         written_from: Option<&str>,
     ) -> (Feed, Flow) {
+        if self.in_guess && !self.take_guess_reading() {
+            return (None, Flow::on(None));
+        }
         // Substitutions run first, in the current cwd.
         for a in &s.assigns {
             if let Some(v) = &a.value {
@@ -2166,7 +2257,7 @@ impl Walker<'_> {
         } else {
             &mut *sc
         };
-        let mut r = self.redirects(&s.redirects, redirect_scope);
+        let mut r = self.redirects(&s.redirects, redirect_scope, None);
         if argv.is_empty() {
             r.apply_moves(sc, true);
             // Bare assignments set shell variables.
@@ -3459,9 +3550,6 @@ impl Walker<'_> {
 #[derive(Default)]
 struct Redirs {
     writes: Vec<Option<String>>,
-    /// `(cwd, path)` for a relative write target under each of
-    /// `Scope::guesses`.
-    guessed: Vec<(String, String)>,
     /// A redirect that cannot be opened: the command does not run.
     fails: bool,
     /// `> >(cmd)`: walked after the command, fed its output, with the
@@ -4089,15 +4177,10 @@ mod tests {
     fn status_of(src: &str) -> Option<bool> {
         let exists = |p: &str| !p.contains("missing");
         let enterable = |p: &str| exists(p) && !p.contains("unenterable");
-        walk_flow(
-            &parse::parse_program(src).unwrap(),
-            Some("/s"),
-            Some("/home/u"),
-            None,
-            &exists,
-            &enterable,
-            &|p: &str| p.to_owned(),
-        )
+        WalkContext::new(Some("/s"), Some("/home/u"), None, &exists, &enterable, &|p: &str| {
+            p.to_owned()
+        })
+        .walk_flow(&parse::parse_program(src).unwrap())
         .1
         .status
     }
@@ -4306,6 +4389,57 @@ mod tests {
         };
         assert_eq!(writes(false), ["/start/out"]);
         assert_eq!(writes(true), ["/other/out"]);
+    }
+
+    #[test]
+    fn nested_directory_readings_share_one_budget() {
+        let mut ctx =
+            WalkContext::new(Some("/start"), None, None, &|_| true, &|_| true, &str::to_owned);
+        ctx.guess_readings_left = 4;
+        let node = parse::parse_program(
+            "if x; then cd $o /a; else cd $o /b; fi; \
+             bash -c 'cd $o /inner; pwd; { :; } > /fixture/out'; echo done",
+        )
+        .unwrap();
+        let w = ctx.walk(&node);
+        assert_eq!(w.invocations.iter().filter(|i| i.log_only).count(), 4);
+        assert!(w
+            .invocations
+            .iter()
+            .any(|i| i.log_only && i.cwd.as_deref() == Some("/inner")));
+        assert!(w.unresolved.contains(&"cwd-guess-limit"));
+        for name in ["pwd", "echo"] {
+            assert!(w.invocations.iter().any(|i| !i.log_only
+                && i.name() == Some(name)
+                && i.cwd.as_deref() == Some("/start")));
+        }
+    }
+
+    #[test]
+    fn alternate_parses_and_group_writes_share_the_guess_budget() {
+        let mut ctx =
+            WalkContext::new(Some("/start"), None, None, &|_| true, &|_| true, &str::to_owned);
+        ctx.guess_readings_left = 2;
+        let node = parse::parse_program("cd $o /other; { pwd > inner; } > outer").unwrap();
+        // The first parse uses its two readings exactly: one for the group's
+        // redirect and one for the simple command, including its redirect.
+        for available in [true, false] {
+            let w = ctx.walk(&node);
+            assert_eq!(w.unresolved.contains(&"cwd-guess-limit"), !available);
+            let writes = |guessed| {
+                w.invocations
+                    .iter()
+                    .filter(|i| i.log_only == guessed)
+                    .flat_map(|i| i.writes.iter().filter_map(Option::as_deref))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(writes(false), ["/start/inner", "/start/outer"]);
+            if available {
+                assert_eq!(writes(true), ["/other/inner", "/other/outer"]);
+            } else {
+                assert!(writes(true).is_empty());
+            }
+        }
     }
 
     #[test]

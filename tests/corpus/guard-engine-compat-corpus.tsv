@@ -5240,3 +5240,4 @@ deny	write-confinement	cd $OPTS {{REPO}}; { :; } > fixture.out		worktree	LOOM_WO
 deny	primary-checkout	if x; then cd $OPTS {{WT}}; else cd $OPTS {{REPO}}; fi; git commit -m x		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a branch join keeps both guessed directories
 allow	core	IFS=:; V=a:b; : < $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a changed IFS leaves a redirect operand unresolved
 allow	core	f() { local IFS=:; }; f; V=a:b; echo $V		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a local IFS ends with its function
+deny	write-confinement	cd $OPTS {{OUT}}; for label in a b c d; do :; :; :; :; done; touch {{REPO}}/fixture.out		worktree	LOOM_WORKTREE_PATH={{WT}} LOOM_SWEEP_ID=step-builder-1-1		loom-guard#184	a definite output still enforces after the directory guess budget runs out	{"guards":{"modes":{"worktree-write-confinement":"deny"}}}
