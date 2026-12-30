@@ -4503,8 +4503,12 @@ fn compact_negation_judges_the_subshell_body() {
             "!(CMD) 2>&1",
             "!(CMD) >log | cat",
             "true && !(CMD)",
-            "ls @(a|b); !(CMD)",
             "echo hi\n!(CMD)",
+            "!(CMD)\nls @(a|b)",
+            "if !(CMD) then :; fi\nls @(a|b)",
+            "printf '%s' '$(echo @(one|two))'; !(CMD)",
+            "cat <<'E'; !(CMD)\n$(echo @(one|two))\nE",
+            "ls @(one|two); shopt -u extglob; echo \"$(!(CMD))\"",
             "( !(CMD) )",
             "{ !(CMD); }",
             "if !(CMD) then :; fi",
@@ -4515,7 +4519,6 @@ fn compact_negation_judges_the_subshell_body() {
             "function f() { !(CMD); }; f",
             "echo \"$(!(CMD))\"",
             "case x in x) !(CMD);; esac",
-            "case x in !(y)) :;; esac; !(CMD)",
             "cat <<E\ntext\nE\n!(CMD)",
         ] {
             denied_by(&template.replace("CMD", body), rule);
@@ -4552,6 +4555,39 @@ fn extended_glob_words_are_not_negations() {
     }
 }
 
+fn unresolved_compact_command(cmd: &str) {
+    let v = eval(cmd);
+    assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    assert_eq!((v.rule, v.would), (None, None), "{cmd:?}: {v:?}");
+    assert!(v.unresolved.contains(&"extglob-negation"), "{cmd:?}: {v:?}");
+    assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+}
+
+/// The grammar must admit the negated subshell with extglob off for the
+/// entire complete command, including siblings and compound command bodies.
+#[test]
+fn compact_negation_requires_a_consistent_parse() {
+    for template in [
+        "!(CMD @(one|two))",
+        "ls @(a|b); !(CMD)",
+        "!(CMD); ls @(a|b)",
+        "case x in !(y)) :;; esac; !(CMD)",
+        "if true; then\nls @(a|b)\n!(CMD)\nfi",
+        "ls @(a|b) &&\n!(CMD)",
+        r#"ls @(one|two); echo "$(!(CMD))""#,
+        r#"echo "$(echo @(one|two))"; !(CMD)"#,
+        r#"echo "${x:-$(echo @(one|two))}"; !(CMD)"#,
+    ] {
+        for body in [
+            "printenv DEMO_API_TOKEN",
+            &cat(&["gh repo ", "delete acme/widgets"]),
+        ] {
+            unresolved_compact_command(&template.replace("CMD", body));
+        }
+    }
+}
+
 /// After an earlier line enables extglob, `!(…)` expands to file names.
 #[test]
 fn compact_negation_under_enabled_extglob_is_unresolved() {
@@ -4573,12 +4609,7 @@ fn compact_negation_under_enabled_extglob_is_unresolved() {
         "eval \"$SCRIPT\"\n!(CMD)",
     ] {
         for body in [rm.as_str(), "printenv DEMO_API_TOKEN"] {
-            let cmd = template.replace("CMD", body);
-            let v = eval(&cmd);
-            assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
-            assert_eq!((v.rule, v.would), (None, None), "{cmd:?}: {v:?}");
-            assert!(v.unresolved.contains(&"extglob-negation"), "{cmd:?}: {v:?}");
-            assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+            unresolved_compact_command(&template.replace("CMD", body));
         }
     }
     // Bash reads a whole line before running it, and the spaced form is a
@@ -4597,6 +4628,36 @@ fn compact_negation_under_enabled_extglob_is_unresolved() {
         "echo shopt -s extglob\n!(CMD)",
         "shopt -s extglob\n! (CMD)",
         "names=(a b) ; !(CMD)",
+    ] {
+        denied_by(&template.replace("CMD", &rm), "catastrophic:rm-root");
+    }
+}
+
+#[test]
+fn compact_negation_in_child_bash_uses_exported_options() {
+    let rm = cat(&["rm -r", "f /"]);
+    for template in [
+        "shopt -s extglob\nexport BASHOPTS\nbash -xc '!(CMD)'",
+        "shopt -s extglob; declare -x BASHOPTS; bash -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; export +n BASHOPTS; bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; bash -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; bash +O extglob -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; dash -c \"bash -c '!(CMD)'\"",
+        "env BASHOPTS=extglob bash -c \"bash -c '!(CMD)'\"",
+        "env -i BASHOPTS=extglob bash -c '!(CMD)'",
+    ] {
+        for body in [rm.as_str(), "printenv DEMO_API_TOKEN"] {
+            unresolved_compact_command(&template.replace("CMD", body));
+        }
+    }
+    for template in [
+        "shopt -s extglob; export BASHOPTS; export -n BASHOPTS; bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; shopt -u extglob; bash -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; bash -pc '!(CMD)'",
+        "shopt -s extglob; (export BASHOPTS); bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; env -u BASHOPTS bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; env -i bash -c '!(CMD)'",
+        "env BASHOPTS=extglob env -u BASHOPTS bash -c '!(CMD)'",
     ] {
         denied_by(&template.replace("CMD", &rm), "catastrophic:rm-root");
     }

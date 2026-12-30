@@ -5236,3 +5236,10 @@ allow	core	shopt -s extglob{{NL}}echo "$(!(r{{}}m -rf /))"		worktree			loom-guar
 allow	core	shopt -s extglob{{NL}}cat < <(!(r{{}}m -rf /))		worktree			loom-guard#190	process substitution is read with the enclosing command's extglob mode
 allow	core	bash -O extglob -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	Bash starts with extglob enabled before reading its payload
 deny	core	shopt -s extglob{{NL}}bash -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	a new Bash starts with its own extglob mode
+allow	core	!(printenv DEMO_API_TOKEN @(one|two))		worktree			loom-guard#190	a nested extended glob requires the glob reading for the complete command
+allow	core	printf %s @(one|two); !(gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	a sibling extended glob requires the same mode for the compact command
+allow	core	case x in !(y)) :;; esac; !(r{{}}m -rf /)		worktree			loom-guard#190	a case pattern and a compact command are read together
+allow	core	echo "$(echo @(one|two))"; !(r{{}}m -rf /)		worktree			loom-guard#190	the enclosed substitution must also parse in the same mode
+deny	core	!(r{{}}m -rf /){{NL}}printf %s @(one|two)		worktree			loom-guard#190	an extended glob on a later line does not change an earlier read
+allow	core	shopt -s extglob{{NL}}export BASHOPTS{{NL}}bash -xc '!(gh repo de{{}}lete acme/widgets)'		worktree			loom-guard#190	a child Bash imports extglob from the exported live BASHOPTS
+deny	core	shopt -s extglob; export BASHOPTS; export -n BASHOPTS; bash -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	removing the export attribute starts the child with its default options

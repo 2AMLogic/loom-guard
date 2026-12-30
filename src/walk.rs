@@ -483,6 +483,8 @@ pub struct Invocation {
     pub argv: Vec<Arg>,
     /// `NAME=value` prefixes in effect for this command (including `env`'s).
     pub assigns: Vec<(String, Arg)>,
+    /// An `env` launcher removed the inherited BASHOPTS before startup.
+    clears_bashopts: bool,
     /// Launchers that were peeled (`sudo`, `env`, `xargs`, …), outermost first.
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
@@ -507,6 +509,7 @@ impl Invocation {
         Invocation {
             argv,
             assigns: vec![],
+            clears_bashopts: false,
             via: vec![],
             cwd,
             writes: vec![],
@@ -554,6 +557,14 @@ impl Invocation {
             .rev()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v)
+    }
+
+    /// Remove inherited and prefix assignments before processing any
+    /// assignments that follow `env -i` or `env -u NAME`.
+    fn clear_env(&mut self, name: Option<&str>) {
+        self.assigns
+            .retain(|(n, _)| name.is_some_and(|name| name != n));
+        self.clears_bashopts |= name.is_none_or(|name| name == "BASHOPTS");
     }
 
     /// Resolve a path operand against this command's cwd.
@@ -709,6 +720,10 @@ struct Scope {
     funcs: HashMap<String, Vec<FunctionDefinition>>,
     /// Bash can read later commands with extglob on if any path enabled it.
     may_extglob: bool,
+    /// If BASHOPTS may be exported, whether that export can carry extglob.
+    /// Bash updates the value as options change. Other shells can pass the
+    /// imported environment variable on to a descendant Bash.
+    exported_bashopts: Option<bool>,
     /// Files this command wrote with known content (`cat > x.sh <<EOF`).
     files: HashMap<String, String>,
     /// After a chain whose `cd` has a missing target: `(entry, target)`. The
@@ -723,6 +738,13 @@ struct Scope {
 }
 
 impl Scope {
+    fn set_extglob(&mut self, enabled: bool) {
+        self.may_extglob = enabled;
+        if self.exported_bashopts.is_some() {
+            self.exported_bashopts = Some(enabled);
+        }
+    }
+
     /// Where a `cd` operand is joined: the spelled cwd while it still holds.
     fn cd_base(&self) -> Option<&str> {
         match (&self.spelled, &self.cwd) {
@@ -787,6 +809,9 @@ impl Scope {
     fn merge(&mut self, outcomes: Vec<Scope>, fds: Descriptors) {
         for o in outcomes {
             self.may_extglob |= o.may_extglob;
+            if let Some(enabled) = o.exported_bashopts {
+                *self.exported_bashopts.get_or_insert(false) |= enabled;
+            }
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
                 // definite in another is unknown.
@@ -849,7 +874,11 @@ fn leaves_loop_early(node: &Node) -> bool {
             leaves_loop_early(n)
         }
         Node::Redirected(n, _) => leaves_loop_early(n),
-        Node::Opaque { .. } | Node::CompactNegation { .. } => false,
+        Node::ExtglobRead { enabled, disabled } => {
+            disabled.as_deref().is_some_and(leaves_loop_early)
+                || enabled.as_deref().is_some_and(leaves_loop_early)
+        }
+        Node::Opaque { .. } | Node::GlobCommand(_) => false,
     }
 }
 
@@ -965,6 +994,62 @@ fn shopt_extglob(args: &[Arg]) -> Option<bool> {
         }
     }
     (named && set != unset).then_some(set)
+}
+
+/// Whether a variable builtin adds or removes BASHOPTS's export attribute.
+fn bashopts_export(inv: &Invocation, in_frame: bool) -> Option<bool> {
+    let declare = match inv.argv.first()?.as_str()? {
+        "export" => false,
+        "declare" | "typeset" => true,
+        _ => return None,
+    };
+    let mut exported = (!declare).then_some(true);
+    let mut global = !in_frame || !declare;
+    let mut can_remove = true;
+    let mut args = inv.args().iter().peekable();
+    while let Some(arg) = args.peek().and_then(|a| a.as_str()) {
+        if arg == "--" {
+            args.next();
+            break;
+        }
+        let flags = arg
+            .strip_prefix('-')
+            .or_else(|| arg.strip_prefix('+').filter(|_| declare));
+        let Some(flags) = flags else { break };
+        if declare {
+            if flags.contains(['f', 'F', 'p']) {
+                return None;
+            }
+            global |= arg.starts_with('-') && flags.contains('g');
+            can_remove &= flags.chars().all(|c| matches!(c, 'x' | 'g'));
+            if flags.contains('x') {
+                exported = Some(arg.starts_with('-'));
+            }
+        } else {
+            if !flags.chars().all(|c| matches!(c, 'n' | 'p')) {
+                return None;
+            }
+            if flags.contains('n') {
+                exported = Some(false);
+            }
+        }
+        args.next();
+    }
+    let exported = exported?;
+    if !(exported || global && can_remove) {
+        return None;
+    }
+    args.any(|a| match a.as_str().filter(|_| !a.glob) {
+        Some("BASHOPTS") => true,
+        Some(word) => {
+            !declare
+                && word
+                    .strip_prefix("BASHOPTS")
+                    .is_some_and(|s| s.starts_with('=') || s.starts_with("+="))
+        }
+        None => exported, // a computed name may export it, but cannot prove removal
+    })
+    .then_some(exported)
 }
 
 /// Interpreters whose inline programs the guard does not read.
@@ -1308,14 +1393,28 @@ impl Walker<'_> {
                 }
                 Flow::on(None)
             }
-            Node::CompactNegation { subshell, glob } => {
-                if self.read_with_extglob {
-                    self.out.note("extglob-negation");
-                    glob.as_ref()
-                        .map_or_else(|| Flow::on(None), |s| self.simple(s, sc, from).1)
-                } else {
-                    self.node(subshell, sc, from)
+            Node::ExtglobRead { enabled, disabled } => {
+                if disabled.is_none() {
+                    // Only the enabled reading parses. Substitutions start
+                    // with that option too, until an executed shopt changes it.
+                    self.read_with_extglob = true;
+                    sc.set_extglob(true);
                 }
+                let reading = if self.read_with_extglob {
+                    enabled
+                } else {
+                    disabled
+                };
+                if let Some(node) = reading {
+                    self.node(node, sc, from)
+                } else {
+                    self.out.note("extglob-negation");
+                    Flow::on(None)
+                }
+            }
+            Node::GlobCommand(s) => {
+                self.out.note("extglob-negation");
+                self.simple(s, sc, from).1
             }
         }
     }
@@ -2244,6 +2343,12 @@ impl Walker<'_> {
                 );
             }
             "export" | "declare" | "typeset" | "local" | "readonly" if in_shell => {
+                if !fails {
+                    if let Some(exported) = bashopts_export(inv, self.frames != 0) {
+                        sc.exported_bashopts = exported
+                            .then_some(sc.may_extglob || sc.exported_bashopts == Some(true));
+                    }
+                }
                 let nameref = args.iter().any(|a| {
                     a.as_str()
                         .is_some_and(|t| t.starts_with('-') && t.contains('n'))
@@ -2290,7 +2395,7 @@ impl Walker<'_> {
             "shopt" if in_shell && inv.argv[0].is("shopt") => {
                 if let Some(extglob) = shopt_extglob(args) {
                     if extglob || !fails {
-                        sc.may_extglob = extglob;
+                        sc.set_extglob(extglob);
                     }
                 }
             }
@@ -2312,6 +2417,7 @@ impl Walker<'_> {
                         // An unread file can set any variable.
                         self.out.note("source");
                         sc.may_extglob = true;
+                        sc.exported_bashopts = Some(true);
                         let home = sc.vars.get("HOME").cloned();
                         sc.vars.clear();
                         sc.inherited_shell = None;
@@ -2329,7 +2435,10 @@ impl Walker<'_> {
                     return (None, self.payload(&src.join(" "), sc, true, "eval-payload"));
                 } else {
                     self.out.note("eval-computed");
-                    sc.may_extglob |= in_shell;
+                    if in_shell {
+                        sc.may_extglob = true;
+                        sc.exported_bashopts = Some(true);
+                    }
                 }
             }
             "echo" => {
@@ -2682,11 +2791,17 @@ impl Walker<'_> {
     fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
         let args = inv.args();
         let bash = inv.name() == Some("bash");
-        let mut may_extglob = bash
-            && inv.assign("BASHOPTS").is_some_and(|a| {
-                a.as_str()
-                    .is_none_or(|options| options.split(':').any(|name| name == "extglob"))
-            });
+        let bashopts = match inv.assign("BASHOPTS") {
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .is_none_or(|options| options.split(':').any(|name| name == "extglob")),
+            ),
+            None if inv.clears_bashopts => None,
+            None => sc.exported_bashopts,
+        };
+        let mut may_extglob = false;
+        let mut privileged = false;
         let mut i = 0;
         let mut c_flag = false;
         while i < args.len() {
@@ -2706,6 +2821,9 @@ impl Walker<'_> {
                     // Bash accepts these flags in a group, including before
                     // `c`. Each `o` or `O` takes the next option name.
                     if bash {
+                        if flags.contains('p') {
+                            privileged = t.starts_with('-');
+                        }
                         for flag in flags.chars().filter(|c| matches!(c, 'o' | 'O')) {
                             i += 1;
                             if let ('O', Some(arg)) = (flag, args.get(i)) {
@@ -2728,7 +2846,13 @@ impl Walker<'_> {
         // An invoked Bash starts with its own options. Shell substitutions
         // and eval use the existing shell's scope instead.
         let mut inner = sc.clone();
-        inner.may_extglob = may_extglob;
+        // Bash imports BASHOPTS after its command-line option settings.
+        inner.may_extglob = may_extglob || (bash && !privileged && bashopts == Some(true));
+        inner.exported_bashopts = if bash {
+            bashopts.map(|_| inner.may_extglob)
+        } else {
+            bashopts
+        };
         let sc = &mut inner;
         if c_flag {
             if let Some(a) = args.get(i) {
@@ -3157,8 +3281,17 @@ impl Walker<'_> {
             }
             match t {
                 "--" => return Some(i + 1),
-                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => i += 1,
-                "-u" | "--unset" => i += 2,
+                "-i" | "--ignore-environment" | "-" => {
+                    inv.clear_env(None);
+                    i += 1;
+                }
+                "-0" | "--null" | "-v" | "--debug" => i += 1,
+                "-u" | "--unset" => {
+                    if let Some(name) = args.get(i + 1).and_then(Arg::as_str) {
+                        inv.clear_env(Some(name));
+                    }
+                    i += 2;
+                }
                 "-C" | "--chdir" => {
                     inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
                     if inv.cwd.is_none() {
@@ -3170,7 +3303,10 @@ impl Walker<'_> {
                     inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
                     i += 1;
                 }
-                _ if t.starts_with("--unset=") => i += 1,
+                _ if t.starts_with("--unset=") || t.starts_with("-u") => {
+                    inv.clear_env(t.strip_prefix("--unset=").or_else(|| t.strip_prefix("-u")));
+                    i += 1;
+                }
                 _ if t.starts_with("-C") && t.len() > 2 => {
                     inv.cwd = inv.path(&Arg::lit(&t[2..]));
                     i += 1;
@@ -3178,6 +3314,9 @@ impl Walker<'_> {
                 _ if t.starts_with('-') && t.len() > 1 => {
                     // A flag cluster such as `-iC dir`.
                     if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                        if t.contains('i') {
+                            inv.clear_env(None);
+                        }
                         i += 1;
                         continue;
                     }
@@ -3186,6 +3325,9 @@ impl Walker<'_> {
                             .chars()
                             .all(|c| matches!(c, 'i' | '0' | 'v'))
                     {
+                        if t.contains('i') {
+                            inv.clear_env(None);
+                        }
                         inv.cwd = args.get(i + 1).and_then(|a| inv.path(a));
                         i += 2;
                         continue;
@@ -3290,6 +3432,7 @@ impl Walker<'_> {
                     .collect();
                 let mut e = Invocation::new(argv, inv.cwd.clone());
                 e.assigns = inv.assigns.clone();
+                e.clears_bashopts = inv.clears_bashopts;
                 e.via = vec!["find"];
                 extra.push(e);
             }
