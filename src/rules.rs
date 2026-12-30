@@ -293,14 +293,9 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// One rule firing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hit {
-    pub rule: &'static str,
-}
-
-/// Run every check over the walk.
-pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
+/// Run every check over the walk. Returns each rule that fired once, in the
+/// order it first fired.
+pub(crate) fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<&'static Rule> {
     let mut hits = Hits::default();
     let squeezed: String = cmd.chars().filter(|c| !c.is_whitespace()).collect();
     if squeezed.contains(":(){:|:&};:") {
@@ -312,11 +307,11 @@ pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
             // enforced (catastrophic) verdict needs a cwd the walk knows.
             let mut spec = Hits::default();
             check(inv, ctx, &mut spec);
-            for h in spec.list {
-                if rule(h.rule).is_some_and(|r| r.tier == Tier::Catastrophic) {
+            for r in spec.list {
+                if r.tier == Tier::Catastrophic {
                     hits.unresolved("cwd-ambiguous");
                 } else {
-                    hits.add(h.rule);
+                    hits.push(r);
                 }
             }
             for c in spec.classes {
@@ -334,7 +329,7 @@ pub fn check_all(cmd: &str, walk: &mut Walk, ctx: &Ctx) -> Vec<Hit> {
 
 #[derive(Default)]
 struct Hits {
-    list: Vec<Hit>,
+    list: Vec<&'static Rule>,
     classes: Vec<&'static str>,
 }
 
@@ -342,12 +337,16 @@ impl Hits {
     fn add(&mut self, id: &'static str) {
         // An unknown id is a bug the `every_added_id_exists` test catches;
         // in a release build it is dropped rather than crashing the hook.
-        debug_assert!(rule(id).is_some(), "unknown rule id {id}");
-        if rule(id).is_none() {
-            return;
+        let found = rule(id);
+        debug_assert!(found.is_some(), "unknown rule id {id}");
+        if let Some(r) = found {
+            self.push(r);
         }
-        if !self.list.iter().any(|h| h.rule == id) {
-            self.list.push(Hit { rule: id });
+    }
+
+    fn push(&mut self, rule: &'static Rule) {
+        if !self.list.iter().any(|r| r.id == rule.id) {
+            self.list.push(rule);
         }
     }
 

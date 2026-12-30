@@ -7,6 +7,13 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking (Rust API):** `rules::Hit` is removed and `rules::check_all` is no
+  longer public. Call `evaluate` or `evaluate_with` and read
+  `Verdict.matches`. Verdicts and the hook interface are unchanged
+  ([#160](https://github.com/2AMLogic/loom-guard/issues/160)).
+
 ### Fixed
 
 - The guard checks the body of a compact negated subshell (`!(…)`) in

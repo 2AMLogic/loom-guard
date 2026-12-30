@@ -187,7 +187,6 @@ pub fn evaluate_with(req: &Request, cfg: &Config, probe: &dyn RepoProbe) -> Verd
 
     let mut matches: Vec<Match> = hits
         .iter()
-        .filter_map(|h| rules::rule(h.rule))
         .map(|r| Match {
             rule: r.id,
             tier: r.tier,
