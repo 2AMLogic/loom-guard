@@ -57,9 +57,13 @@ fn run(verdict_mode: bool) -> Option<()> {
             .ok()
             .map(|p| p.to_string_lossy().into_owned()),
     };
-    if verdict_mode && cwd.is_none() {
-        return None;
-    }
+    // A completed verdict vouches for the policy of the directory the command
+    // runs in, so select it by the path the kernel resolves, not the spelling.
+    let cwd = if verdict_mode {
+        Some(physical_dir(&cwd?)?)
+    } else {
+        cwd
+    };
     let mut env = BTreeMap::new();
     for k in REQUEST_ENV {
         if let Ok(v) = std::env::var(k) {
@@ -107,4 +111,15 @@ fn run(verdict_mode: bool) -> Option<()> {
     });
     println!("{out}");
     Some(())
+}
+
+/// `path` with symlinks and `..` resolved as the kernel resolves them, if it
+/// names a directory this process can enter.
+fn physical_dir(path: &str) -> Option<String> {
+    let real = std::fs::canonicalize(path)
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()?;
+    FsProbe.enterable(&real).then_some(real)
 }

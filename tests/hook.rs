@@ -634,6 +634,54 @@ fn standalone_worktree_config_falls_back_to_primary() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A symlink followed by `..` names the directory the kernel reaches, and that
+/// directory's policy applies. A `cwd` that is no directory has no verdict.
+#[cfg(unix)]
+#[test]
+fn standalone_verdict_resolves_the_cwd() {
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!("loom-guard-cwd-{}", std::process::id()));
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let other = root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(repo.join("src"), other.join("link")).unwrap();
+    write_guards(&repo, LINKED, json!({"reversibleGh": true}));
+    let ask = [("REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE", "ask")];
+    for cwd in [repo.clone(), other.join("link/..")] {
+        let v = standalone_verdict(&cwd, "gh pr close 42", &ask);
+        assert_eq!(v["decision"], "ask", "{cwd:?}: {v}");
+    }
+
+    let file = root.join("file");
+    fs::write(&file, "").unwrap();
+    for cwd in [file, root.join("missing")] {
+        let input = json!({"cwd": cwd, "tool_input": {"command": "pwd"}}).to_string();
+        let (status, stdout) = run_input(binary().arg("--verdict"), &input);
+        assert_ne!(status, 0, "{cwd:?}");
+        assert!(stdout.is_empty(), "{cwd:?}: {stdout}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The documented `gitReadTree` migration: a higher tier's Bash tier string
+/// wins over a lower tier's `false`, and the rule mode sets enforcement.
+#[test]
+fn standalone_read_tree_tier_strings_enable_the_family() {
+    use serde_json::json;
+    let repo = std::env::temp_dir().join(format!("loom-guard-read-tree-{}", std::process::id()));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    write_guards(&repo, LOOM, json!({"gitReadTree": false}));
+    for tier in ["ask", "deny"] {
+        write_guards(&repo, LINKED, json!({"gitReadTree": tier, "modes": {"git-read-tree": tier}}));
+        let v = standalone_verdict(&repo, "git read-tree HEAD", &[]);
+        assert_eq!(v["decision"], tier, "{v}");
+        assert_eq!(v["rule"], "git-read-tree", "{v}");
+    }
+    fs::remove_dir_all(repo).unwrap();
+}
+
 /// `loom-guard#190`: the Bash running a command starts with the options an
 /// inherited `BASHOPTS` names, and so does a child Bash. With extglob on, a
 /// compact `!(…)` is a glob, so no rule may be read from its text.

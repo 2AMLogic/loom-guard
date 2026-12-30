@@ -237,6 +237,11 @@ fn parse_toggle(f: Family, v: &str) -> Option<bool> {
         // A string knob: only an explicit opt-out disables it.
         return Some(!matches!(v.as_str(), "off" | "permissive" | "0" | "no" | "false"));
     }
+    // Bash's tier strings turn the family on. The rule's mode is set apart,
+    // by `guards.modes.git-read-tree`.
+    if f == Family::GitReadTree && matches!(v.as_str(), "ask" | "deny") {
+        return Some(true);
+    }
     match v.as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),

@@ -96,6 +96,9 @@ policy, a timeout, a signal or a nonzero exit. Also fall back on empty,
 malformed, truncated or multiple JSON results, a missing or unknown version,
 or missing or invalid fields. Missing input, an invalid hook request, or
 failure to start or finish evaluation makes `--verdict` exit unsuccessfully.
+So does a `cwd` that is not an absolute path to a directory the process can
+enter. `--verdict` resolves its symlinks and `..` before it reads config or
+evaluates the command.
 The command itself can have a shell syntax error and still yield a completed
 verdict with `parse: "failed"`.
 
@@ -140,9 +143,9 @@ Set an individual rule's mode with `guards.modes.<rule-id>` in either Repo
 Skills config or the legacy Loom config. Modes resolve per rule id. The
 environment suffix is `GUARD_MODE_<RULE_ID>`, uppercase with non-alphanumerics
 replaced by underscores. The catastrophic tier enforces at least its shipped
-mode. Rust reads `gitReadTree` as a family switch. For the Bash tier strings
-`"ask"` and `"deny"`, set `guards.modes.git-read-tree` to the desired mode
-or keep Bash for that policy.
+mode. Rust reads `gitReadTree` as a family switch. The Bash tier strings
+`"ask"` and `"deny"` turn the family on but do not set the rule's mode. To
+enforce either tier, also set `guards.modes.git-read-tree` to it.
 
 `guards.forceScope` accepts the strings `all` (default), `off`, or `protected`. In
 protected scope, pushes with refspecs use the branches they name. A force
