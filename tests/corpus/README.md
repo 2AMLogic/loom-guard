@@ -4,6 +4,9 @@
 binary wrapper interface. `tests/hook.rs` runs those commands through
 `--verdict` and checks completion and reason types.
 
+`standalone-submodule.json` checks policy isolation in a real submodule
+before and after adding configuration to its superproject.
+
 `guard-engine-compat-corpus.tsv` is the bash guard's parity corpus, copied
 from `2AMLogic/loom` `tests/hooks/fixtures/guard-engine-compat-corpus.tsv`,
 with one local change: 60 rows that still held a catastrophic command, or

@@ -1,13 +1,13 @@
 //! What the guard needs to know about the git checkout a path is in.
 //!
 //! This is the only filesystem access evaluation makes: a few `stat`s walking
-//! up from a path, and reading the small `.git` / `HEAD` files. No `git`
+//! up from a path, and reading small Git metadata files. No `git`
 //! process is spawned (the bash guard's `git rev-parse` calls were a large
 //! share of its latency). Callers can supply their own [`RepoProbe`], which is
 //! how the tests run without a disk fixture.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The checkout a path lies in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,8 +16,8 @@ pub struct RepoInfo {
     /// for a linked worktree). A physical path (symlinks resolved), unlike
     /// the operands a command spells: compare through `RepoProbe::physical`.
     pub toplevel: String,
-    /// Toplevel of the primary checkout (equal to `toplevel` there). Physical,
-    /// like `toplevel`.
+    /// Physical toplevel of the primary checkout, or `toplevel` if Git
+    /// metadata does not identify a separate primary checkout.
     pub primary: String,
     /// Whether `toplevel` is the primary checkout.
     pub is_primary: bool,
@@ -121,30 +121,46 @@ impl RepoProbe for FsProbe {
                         toplevel: top,
                     });
                 }
-                // A linked worktree: `.git` is a file `gitdir: <common>/worktrees/<name>`.
-                let gitdir = fs::read_to_string(&dotgit).ok()?;
-                let gitdir = gitdir.strip_prefix("gitdir:")?.trim();
-                let gitdir = if Path::new(gitdir).is_absolute() {
-                    Path::new(gitdir).to_path_buf()
-                } else {
-                    cur.join(gitdir)
-                };
-                let branch = read_branch(&gitdir.join("HEAD"));
-                // <primary>/.git/worktrees/<name> → <primary>
-                let primary_path = gitdir.parent()?.parent()?.parent()?;
-                let primary = primary_path.to_string_lossy().into_owned();
+                // Submodules and checkouts with a separate Git directory
+                // also use gitfiles. Only a linked worktree shares metadata.
+                let gitfile = fs::read_to_string(&dotgit).ok()?;
+                let gitdir = cur.join(
+                    gitfile
+                        .strip_prefix("gitdir: ")?
+                        .trim_end_matches(['\r', '\n']),
+                );
+                let common = linked_worktree_common_dir(&gitdir, &dotgit);
+                let primary = common
+                    .as_deref()
+                    .filter(|dir| dir.ends_with(".git"))
+                    .and_then(Path::parent)
+                    .unwrap_or(cur);
                 return Some(RepoInfo {
                     toplevel: top,
-                    managed_worktrees: has_managed_worktrees(primary_path),
-                    default_branch: read_default_branch(&primary_path.join(".git")),
-                    primary,
-                    is_primary: false,
-                    branch,
+                    managed_worktrees: has_managed_worktrees(primary),
+                    default_branch: read_default_branch(common.as_deref().unwrap_or(&gitdir)),
+                    primary: primary.to_string_lossy().into_owned(),
+                    is_primary: common.is_none(),
+                    branch: read_branch(&gitdir.join("HEAD")),
                 });
             }
             cur = cur.parent()?;
         }
     }
+}
+
+/// Linked worktree metadata points to both the shared Git directory and
+/// the checkout's own gitfile. Verify both before sharing checkout policy.
+fn linked_worktree_common_dir(gitdir: &Path, dotgit: &Path) -> Option<PathBuf> {
+    let common = fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = fs::canonicalize(gitdir.join(common.trim_end_matches(['\r', '\n']))).ok()?;
+    let gitdir = fs::canonicalize(gitdir).ok()?;
+    if gitdir.parent()? != common.join("worktrees") {
+        return None;
+    }
+    let backlink = fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    let backlink = fs::canonicalize(gitdir.join(backlink.trim_end_matches(['\r', '\n']))).ok()?;
+    (backlink == dotgit).then_some(common)
 }
 
 fn read_branch(head: &Path) -> Option<String> {

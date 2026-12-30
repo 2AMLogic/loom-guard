@@ -508,6 +508,25 @@ fn write_guards(repo: &Path, file: &str, guards: serde_json::Value) {
     fs::write(path, serde_json::json!({"guards": guards}).to_string()).unwrap();
 }
 
+fn git(cwd: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=loom-guard test",
+            "-c",
+            "user.email=test@example.com",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn standalone_config_precedence() {
     use serde_json::json;
@@ -610,11 +629,11 @@ fn standalone_worktree_config_falls_back_to_primary() {
     use serde_json::json;
     let root = std::env::temp_dir().join(format!("loom-guard-config-wt-{}", std::process::id()));
     let primary = root.join("primary");
-    let gitdir = primary.join(".git/worktrees/topic");
     let worktree = root.join("topic");
-    fs::create_dir_all(&gitdir).unwrap();
-    fs::create_dir_all(&worktree).unwrap();
-    fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    fs::create_dir_all(&primary).unwrap();
+    git(&primary, &["init", "--quiet"]);
+    git(&primary, &["commit", "--quiet", "--allow-empty", "-m", "Initial commit"]);
+    git(&primary, &["worktree", "add", "--quiet", "--detach", "../topic"]);
 
     let check = || {
         standalone_verdict(
@@ -631,6 +650,52 @@ fn standalone_worktree_config_falls_back_to_primary() {
     assert_eq!(check()["decision"], "ask");
     write_guards(&worktree, LINKED, json!({"reversibleGh": false}));
     assert_eq!(check()["matches"], json!([]));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn standalone_submodule_config_stays_local() {
+    use serde_json::json;
+    let root =
+        std::env::temp_dir().join(format!("loom-guard-config-submodule-{}", std::process::id()));
+    let source = root.join("source");
+    let superproject = root.join("superproject");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&superproject).unwrap();
+    git(&source, &["init", "--quiet"]);
+    write_guards(&source, LOOM, json!({"reversibleGh": false}));
+    git(&source, &["add", LOOM]);
+    git(&source, &["commit", "--quiet", "-m", "Set guard policy"]);
+    git(&superproject, &["init", "--quiet"]);
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            "../source",
+            "module",
+        ],
+    );
+
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("corpus/standalone-submodule.json")).unwrap();
+    let submodule = superproject.join("module");
+    for case in cases.as_array().unwrap() {
+        if !case["superproject_guards"].is_null() {
+            write_guards(&superproject, LINKED, case["superproject_guards"].clone());
+        }
+        let v = standalone_verdict(
+            &submodule,
+            case["command"].as_str().unwrap(),
+            &[("REPO_GUARD_MODE_REVERSIBLE_GH_PR_CLOSE", "ask")],
+        );
+        assert_eq!(v["decision"], case["decision"], "{case}: {v}");
+        assert_eq!(v["parse"], "understood", "{case}: {v}");
+        assert_eq!(v["matches"], json!([]), "{case}: {v}");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

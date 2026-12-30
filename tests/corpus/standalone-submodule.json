@@ -1,0 +1,4 @@
+[
+  {"command": "gh pr close 42", "superproject_guards": null, "decision": "allow"},
+  {"command": "gh pr close 42", "superproject_guards": {"reversibleGh": true}, "decision": "allow"}
+]
