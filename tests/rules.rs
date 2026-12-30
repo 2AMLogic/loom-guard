@@ -555,6 +555,20 @@ fn chained_env_split_strings() {
     }
 }
 
+/// Spellings of a `-C`/`--chdir` whose one operand is unknown.
+fn unknown_env_chdirs() -> [&'static str; 8] {
+    [
+        "-C \"$X\"",
+        "--chdir \"$X\"",
+        "-iC \"$X\"",
+        "--chdir=\"$X\"",
+        "\"--chdir=$X\"",
+        "--chdir=\"$(pwd)\"",
+        "-Cprefix/\"$X\"",
+        "-C'prefix/'\"${X}\"",
+    ]
+}
+
 /// loom-guard#200: one `env` applies only its last `-C`/`--chdir`, against the
 /// cwd it started in.
 #[test]
@@ -575,7 +589,7 @@ fn env_applies_only_its_last_chdir() {
     for first in spell("/tmp")
         .into_iter()
         .chain(spell("sub"))
-        .chain(["-C \"$X\"".to_owned()])
+        .chain(unknown_env_chdirs().map(str::to_owned))
     {
         for last in spell(".") {
             let cmd = format!("env {first} {last} {rm}");
@@ -593,14 +607,27 @@ fn env_applies_only_its_last_chdir() {
             assert_eq!(v.rule, plain.rule, "{cmd:?}: {v:?}");
         }
     }
-    // The last operand is unresolved: so is the cwd. An attached unknown word
-    // is an unknown option, so only the separate spellings are here.
-    for last in ["-C \"$X\"", "--chdir \"$X\"", "-iC \"$X\""] {
+    // The last operand is unresolved: so is the cwd.
+    for last in unknown_env_chdirs() {
         let cmd = format!("env -C {REPO} {last} {rm}");
         let v = eval_in(&cmd, REPO);
         assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
         assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
         assert!(v.unresolved.contains(&"launcher-cwd"), "{cmd:?}: {v:?}");
+    }
+    // An attached word that may not be one operand stays an unknown option.
+    for word in [
+        "--chdir=$X",
+        "--chdir=\"$@\"",
+        "--chdir=\"${a[@]}\"",
+        "--chdir=\"${!X}\"",
+        "-C\"$X\"",
+        "-Cprefix/$X",
+    ] {
+        let cmd = format!("env {word} -C . {rm}");
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.unresolved.contains(&"launcher-option"), "{cmd:?}: {v:?}");
     }
     // Separate `env` processes still compose.
     let nested = format!("env -C .. env -C .. {rm}");

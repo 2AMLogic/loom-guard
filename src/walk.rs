@@ -3282,6 +3282,12 @@ impl Walker<'_> {
         let mut chdir: Option<Option<Arg>> = None;
         while let Some(arg) = rest.front() {
             let Some(t) = arg.as_str() else {
+                // A directory attached to its option is still one operand
+                // when its value is unknown: a later one supersedes it.
+                if is_attached_env_chdir(arg) {
+                    chdir = Some(rest.pop_front());
+                    continue;
+                }
                 if arg.is_option() {
                     self.out.note("launcher-option");
                     return None;
@@ -3640,6 +3646,13 @@ fn launcher_name(n: &str) -> &'static str {
         "xargs" => "xargs",
         _ => "launcher",
     }
+}
+
+/// Whether the unresolved word `a` is certainly one `--chdir=…` or `-C…`
+/// operand. `-C"$X"` is not: with `X` empty, `env` takes the next word.
+fn is_attached_env_chdir(a: &Arg) -> bool {
+    parse::one_word_prefix(&a.raw)
+        .is_some_and(|p| p.starts_with("--chdir=") || (p.starts_with("-C") && p.len() > 2))
 }
 
 /// Whether `a` is `env`'s split-string option: `-S` (alone or ending a flag

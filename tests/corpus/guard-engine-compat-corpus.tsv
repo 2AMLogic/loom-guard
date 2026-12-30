@@ -5243,3 +5243,5 @@ allow	core	echo "$(echo @(one|two))"; !(r{{}}m -rf /)		worktree			loom-guard#190
 deny	core	!(r{{}}m -rf /){{NL}}printf %s @(one|two)		worktree			loom-guard#190	an extended glob on a later line does not change an earlier read
 allow	core	shopt -s extglob{{NL}}export BASHOPTS{{NL}}bash -xc '!(gh repo de{{}}lete acme/widgets)'		worktree			loom-guard#190	a child Bash imports extglob from the exported live BASHOPTS
 deny	core	shopt -s extglob; export BASHOPTS; export -n BASHOPTS; bash -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	removing the export attribute starts the child with its default options
+deny	core	env --chdir="$X" -C / r{{}}m -rf .		worktree			loom-guard#200	a later literal directory supersedes an unknown attached one
+deny	core	env -Cprefix/"$X" -C / r{{}}m -rf .		worktree			loom-guard#200	the same for an unknown operand attached to -C

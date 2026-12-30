@@ -51,7 +51,9 @@ every decoded command is unchanged.
   negated subshell written `!(…)`, including inside a `function` body, with
   its spaced and extended-glob controls, including multiline `case`
   patterns, commands that require one consistent glob mode, and child shells
-  that inherit an exported `BASHOPTS`.
+  that inherit an exported `BASHOPTS`, and 2 with source `loom-guard#200`
+  ([loom-guard#200](https://github.com/2AMLogic/loom-guard/issues/200)), an
+  `env` directory with an unknown value that a later `-C` supersedes.
   They are not in Loom's file. The
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
