@@ -484,6 +484,8 @@ pub struct Invocation {
     pub argv: Vec<Arg>,
     /// `NAME=value` prefixes in effect for this command (including `env`'s).
     pub assigns: Vec<(String, Arg)>,
+    /// An `env` launcher removed the inherited BASHOPTS before startup.
+    clears_bashopts: bool,
     /// Launchers that were peeled (`sudo`, `env`, `xargs`, …), outermost first.
     pub via: Vec<&'static str>,
     /// Effective working directory; `None` when it is unknown.
@@ -508,6 +510,7 @@ impl Invocation {
         Invocation {
             argv,
             assigns: vec![],
+            clears_bashopts: false,
             via: vec![],
             cwd,
             writes: vec![],
@@ -555,6 +558,14 @@ impl Invocation {
             .rev()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v)
+    }
+
+    /// Remove inherited and prefix assignments before processing any
+    /// assignments that follow `env -i` or `env -u NAME`.
+    fn clear_env(&mut self, name: Option<&str>) {
+        self.assigns
+            .retain(|(n, _)| name.is_some_and(|name| name != n));
+        self.clears_bashopts |= name.is_none_or(|name| name == "BASHOPTS");
     }
 
     /// Resolve a path operand against this command's cwd.
@@ -683,6 +694,12 @@ enum PipeContext {
     Forwarded,
 }
 
+#[derive(Debug, Clone)]
+struct FunctionDefinition {
+    body: Rc<Node>,
+    read_with_extglob: bool,
+}
+
 /// What the shell knows at a point in the program.
 #[derive(Debug, Clone, Default)]
 struct Scope {
@@ -701,7 +718,13 @@ struct Scope {
     dirstack: Vec<Option<String>>,
     /// Each function's possible bodies (more than one after a definition in
     /// a branch that may not have run).
-    funcs: HashMap<String, Vec<Rc<Node>>>,
+    funcs: HashMap<String, Vec<FunctionDefinition>>,
+    /// Bash can read later commands with extglob on if any path enabled it.
+    may_extglob: bool,
+    /// If BASHOPTS may be exported, whether that export can carry extglob.
+    /// Bash updates the value as options change. Other shells can pass the
+    /// imported environment variable on to a descendant Bash.
+    exported_bashopts: Option<bool>,
     /// Files this command wrote with known content (`cat > x.sh <<EOF`).
     files: HashMap<String, String>,
     /// After a chain whose `cd` has a missing target: `(entry, target)`. The
@@ -716,6 +739,13 @@ struct Scope {
 }
 
 impl Scope {
+    fn set_extglob(&mut self, enabled: bool) {
+        self.may_extglob = enabled;
+        if self.exported_bashopts.is_some() {
+            self.exported_bashopts = Some(enabled);
+        }
+    }
+
     /// Where a `cd` operand is joined: the spelled cwd while it still holds.
     fn cd_base(&self) -> Option<&str> {
         match (&self.spelled, &self.cwd) {
@@ -779,6 +809,10 @@ impl Scope {
     /// reader.
     fn merge(&mut self, outcomes: Vec<Scope>, fds: Descriptors) {
         for o in outcomes {
+            self.may_extglob |= o.may_extglob;
+            if let Some(enabled) = o.exported_bashopts {
+                *self.exported_bashopts.get_or_insert(false) |= enabled;
+            }
             if o.cwd != self.cwd || o.maybe_cwd != self.maybe_cwd {
                 // A cwd that is one of two candidates in some outcome and
                 // definite in another is unknown.
@@ -797,7 +831,7 @@ impl Scope {
             for (k, bodies) in o.funcs {
                 let mine = self.funcs.entry(k).or_default();
                 for b in bodies {
-                    if !mine.iter().any(|m| Rc::ptr_eq(m, &b)) {
+                    if !mine.iter().any(|m| Rc::ptr_eq(&m.body, &b.body)) {
                         mine.push(b);
                     }
                 }
@@ -819,7 +853,7 @@ fn leaves_loop_early(node: &Node) -> bool {
             .words
             .first()
             .is_some_and(|w| matches!(w.raw.as_str(), "break" | "continue")),
-        Node::Seq(v) | Node::Pipeline(v) => v.iter().any(leaves_loop_early),
+        Node::Program(v) | Node::Seq(v) | Node::Pipeline(v) => v.iter().any(leaves_loop_early),
         Node::AndOr(first, rest) => {
             leaves_loop_early(first) || rest.iter().any(|(_, n)| leaves_loop_early(n))
         }
@@ -841,12 +875,31 @@ fn leaves_loop_early(node: &Node) -> bool {
             leaves_loop_early(n)
         }
         Node::Redirected(n, _) => leaves_loop_early(n),
-        Node::Opaque { .. } => false,
+        Node::ExtglobRead { enabled, disabled } => {
+            disabled.as_deref().is_some_and(leaves_loop_early)
+                || enabled.as_deref().is_some_and(leaves_loop_early)
+        }
+        Node::Opaque { .. } | Node::GlobCommand(_) => false,
     }
 }
 
-/// Walk a parsed program from `cwd` (absolute) with `home`, and `shell` the
-/// inherited `$SHELL` where the caller knows it. `exists` tells
+/// What the command's shell takes from the environment it starts in, where
+/// the caller knows it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Inherited<'a> {
+    /// `$SHELL`.
+    pub shell: Option<&'a str>,
+    /// `$BASHOPTS`: the options Bash turns on at startup.
+    pub bashopts: Option<&'a str>,
+}
+
+/// Whether a `BASHOPTS` value turns extglob on in a Bash that imports it.
+fn names_extglob(bashopts: &str) -> bool {
+    bashopts.split(':').any(|name| name == "extglob")
+}
+
+/// Walk a parsed program from `cwd` (absolute) with `home` and what the shell
+/// `inherited`. `exists` tells
 /// whether a path exists (a `cd` to a missing directory fails), and
 /// `enterable` whether it is a directory the process can enter (a `cd` to
 /// any other path that exists fails too). `physical` resolves the symlinks
@@ -856,12 +909,12 @@ pub fn walk(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
-    shell: Option<&str>,
+    inherited: Inherited,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> Walk {
-    walk_flow(root, cwd, home, shell, exists, enterable, physical).0
+    walk_flow(root, cwd, home, inherited, exists, enterable, physical).0
 }
 
 /// [`walk`], also returning where control leaves the program.
@@ -869,19 +922,23 @@ fn walk_flow(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
-    shell: Option<&str>,
+    inherited: Inherited,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> (Walk, Flow) {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
-        inherited_shell: shell.map(str::to_owned),
+        inherited_shell: inherited.shell.map(str::to_owned),
         ..Scope::default()
     };
     if let Some(h) = home {
         scope.vars.insert("HOME".to_owned(), h.to_owned());
     }
+    // An inherited BASHOPTS stays exported, so a child Bash imports it too.
+    scope.exported_bashopts = inherited.bashopts.map(names_extglob);
+    scope.may_extglob = scope.exported_bashopts == Some(true);
+    let read_with_extglob = scope.may_extglob;
     let mut w = Walker {
         out: Walk::default(),
         depth: 0,
@@ -894,6 +951,7 @@ fn walk_flow(
         missing_cd: false,
         last_missing: None,
         frames: 0,
+        read_with_extglob,
     };
     let flow = w.node(root, &mut scope, None);
     (w.out, flow)
@@ -924,10 +982,95 @@ struct Walker<'a> {
     /// `return` ends. Outside them bash reports an error and goes on, and a
     /// child shell is in none of this shell's.
     frames: usize,
+    /// The option when Bash read the complete command being walked. A
+    /// `shopt` can affect the next command Bash reads, or an `eval`, but
+    /// cannot reinterpret syntax that has already been read.
+    read_with_extglob: bool,
 }
 
 /// Shells whose `-c` string or stdin is shell code the guard can read.
 pub const SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"];
+
+/// Option changes from the resolved arguments of Bash's `shopt` builtin.
+fn shopt_extglob(args: &[Arg]) -> Option<bool> {
+    let (mut set, mut unset, mut named) = (false, false, false);
+    let mut options = true;
+    for arg in args {
+        let Some(arg) = arg.as_str().filter(|_| !arg.glob) else {
+            // Expansion can supply an option or its operand.
+            return Some(true);
+        };
+        if options && arg == "--" {
+            options = false;
+        } else if let Some(flags) = arg.strip_prefix('-').filter(|f| options && !f.is_empty()) {
+            if !flags.chars().all(|c| matches!(c, 'p' | 'q' | 's' | 'u')) {
+                return None;
+            }
+            set |= flags.contains('s');
+            unset |= flags.contains('u');
+        } else {
+            options = false;
+            named |= arg == "extglob";
+        }
+    }
+    (named && set != unset).then_some(set)
+}
+
+/// Whether a variable builtin adds or removes BASHOPTS's export attribute.
+fn bashopts_export(inv: &Invocation, in_frame: bool) -> Option<bool> {
+    let declare = match inv.argv.first()?.as_str()? {
+        "export" => false,
+        "declare" | "typeset" => true,
+        _ => return None,
+    };
+    let mut exported = (!declare).then_some(true);
+    let mut global = !in_frame || !declare;
+    let mut can_remove = true;
+    let mut args = inv.args().iter().peekable();
+    while let Some(arg) = args.peek().and_then(|a| a.as_str()) {
+        if arg == "--" {
+            args.next();
+            break;
+        }
+        let flags = arg
+            .strip_prefix('-')
+            .or_else(|| arg.strip_prefix('+').filter(|_| declare));
+        let Some(flags) = flags else { break };
+        if declare {
+            if flags.contains(['f', 'F', 'p']) {
+                return None;
+            }
+            global |= arg.starts_with('-') && flags.contains('g');
+            can_remove &= flags.chars().all(|c| matches!(c, 'x' | 'g'));
+            if flags.contains('x') {
+                exported = Some(arg.starts_with('-'));
+            }
+        } else {
+            if !flags.chars().all(|c| matches!(c, 'n' | 'p')) {
+                return None;
+            }
+            if flags.contains('n') {
+                exported = Some(false);
+            }
+        }
+        args.next();
+    }
+    let exported = exported?;
+    if !(exported || global && can_remove) {
+        return None;
+    }
+    args.any(|a| match a.as_str().filter(|_| !a.glob) {
+        Some("BASHOPTS") => true,
+        Some(word) => {
+            !declare
+                && word
+                    .strip_prefix("BASHOPTS")
+                    .is_some_and(|s| s.starts_with('=') || s.starts_with("+="))
+        }
+        None => exported, // a computed name may export it, but cannot prove removal
+    })
+    .then_some(exported)
+}
 
 /// Interpreters whose inline programs the guard does not read.
 pub fn is_interpreter(name: &str) -> bool {
@@ -988,17 +1131,8 @@ impl Walker<'_> {
     fn node(&mut self, n: &Node, sc: &mut Scope, from: Option<&str>) -> Flow {
         match n {
             Node::Simple(s) => self.simple(s, sc, from).1,
-            Node::Seq(v) => {
-                let mut flow = Flow::on(None);
-                for c in v {
-                    // A `return` ended the invocation: what follows never runs.
-                    if !flow.falls {
-                        break;
-                    }
-                    flow = flow.then(self.node(c, sc, from));
-                }
-                flow
-            }
+            Node::Program(v) => self.sequence(v, sc, from, true),
+            Node::Seq(v) => self.sequence(v, sc, from, false),
             Node::AndOr(first, rest) => {
                 // A missing target: the rest of an `&&` chain is judged as if
                 // the cd worked; the rest is judged from where it started.
@@ -1060,7 +1194,7 @@ impl Walker<'_> {
                             path.funcs
                                 .entry(name.clone())
                                 .or_default()
-                                .push(Rc::new((**body).clone()));
+                                .push(self.function_definition(body));
                         }
                     }
                 }
@@ -1270,7 +1404,7 @@ impl Walker<'_> {
             }
             Node::Function(name, body) => {
                 sc.funcs
-                    .insert(name.clone(), vec![Rc::new((**body).clone())]);
+                    .insert(name.clone(), vec![self.function_definition(body)]);
                 Flow::on(None)
             }
             Node::Opaque { words } => {
@@ -1279,6 +1413,53 @@ impl Walker<'_> {
                 }
                 Flow::on(None)
             }
+            Node::ExtglobRead { enabled, disabled } => {
+                if disabled.is_none() {
+                    // Only the enabled reading parses. Substitutions start
+                    // with that option too, until an executed shopt changes it.
+                    self.read_with_extglob = true;
+                    sc.set_extglob(true);
+                }
+                let reading = if self.read_with_extglob {
+                    enabled
+                } else {
+                    disabled
+                };
+                if let Some(node) = reading {
+                    self.node(node, sc, from)
+                } else {
+                    self.out.note("extglob-negation");
+                    Flow::on(None)
+                }
+            }
+            Node::GlobCommand(s) => {
+                self.out.note("extglob-negation");
+                self.simple(s, sc, from).1
+            }
+        }
+    }
+
+    fn sequence(&mut self, nodes: &[Node], sc: &mut Scope, from: Option<&str>, read: bool) -> Flow {
+        let saved = self.read_with_extglob;
+        let mut flow = Flow::on(None);
+        for node in nodes {
+            // A `return` ended the invocation: what follows never runs.
+            if !flow.falls {
+                break;
+            }
+            if read {
+                self.read_with_extglob = sc.may_extglob;
+            }
+            flow = flow.then(self.node(node, sc, from));
+        }
+        self.read_with_extglob = saved;
+        flow
+    }
+
+    fn function_definition(&self, body: &Node) -> FunctionDefinition {
+        FunctionDefinition {
+            body: Rc::new(body.clone()),
+            read_with_extglob: self.read_with_extglob,
         }
     }
 
@@ -1441,6 +1622,17 @@ impl Walker<'_> {
         same_shell: bool,
         class: &'static str,
     ) -> Flow {
+        self.parse_payload(src, sc, same_shell, class, false)
+    }
+
+    fn parse_payload(
+        &mut self,
+        src: &str,
+        sc: &mut Scope,
+        same_shell: bool,
+        class: &'static str,
+        read_with_parent: bool,
+    ) -> Flow {
         if self.depth >= MAX_DEPTH {
             self.out.note("nesting-depth");
             return Flow::on(None);
@@ -1450,13 +1642,13 @@ impl Walker<'_> {
                 Ok(n) => {
                     self.depth += 1;
                     let flow = if same_shell {
-                        self.node(&n, sc, None)
+                        self.walk_payload(&n, sc, read_with_parent)
                     } else {
                         // A child shell is in no function of this one: a
                         // `return` there reports an error and goes on.
                         let outer = std::mem::take(&mut self.frames);
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.walk_payload(&n, &mut inner, read_with_parent);
                         self.frames = outer;
                         Flow::on(None)
                     };
@@ -1487,7 +1679,7 @@ impl Walker<'_> {
                     if let Ok(n) = parsed {
                         any_parsed = true;
                         let mut inner = sc.clone();
-                        self.node(&n, &mut inner, None);
+                        self.walk_payload(&n, &mut inner, read_with_parent);
                         if same_shell {
                             outcomes.push(inner);
                         }
@@ -1511,6 +1703,18 @@ impl Walker<'_> {
         }
     }
 
+    fn walk_payload(&mut self, node: &Node, sc: &mut Scope, read_with_parent: bool) -> Flow {
+        match node {
+            // When the enclosing command was read with extglob off, Bash
+            // has already identified the subshell syntax. Otherwise the
+            // substitution's commands are read using its current options.
+            Node::Program(items) if read_with_parent && !self.read_with_extglob => {
+                self.sequence(items, sc, None, false)
+            }
+            _ => self.node(node, sc, None),
+        }
+    }
+
     /// Walk the command substitutions inside a word.
     fn word_subs(&mut self, w: &Word, sc: &mut Scope, preceding: Option<&Descriptors>) {
         match &w.parts {
@@ -1522,13 +1726,17 @@ impl Walker<'_> {
     fn parts_subs(&mut self, parts: &[Part], sc: &mut Scope, preceding: Option<&Descriptors>) {
         for p in parts {
             match p {
-                Part::CmdSub(src) => {
+                Part::CmdSub {
+                    source,
+                    read_with_parent,
+                } => {
+                    let run = |w: &mut Self, sc: &mut Scope| {
+                        w.parse_payload(source, sc, false, "nested-parse-error", *read_with_parent)
+                    };
                     if let Some(fds) = preceding {
-                        self.with_fds(sc, fds.clone(), |w, sc| {
-                            ((), w.payload(src, sc, false, "nested-parse-error"))
-                        });
+                        self.with_fds(sc, fds.clone(), |w, sc| ((), run(w, sc)));
                     } else {
-                        self.payload(src, sc, false, "nested-parse-error");
+                        run(self, sc);
                     }
                 }
                 Part::Expansion { operands, .. } => {
@@ -2073,28 +2281,32 @@ impl Walker<'_> {
     /// what a pipeline hands the call: `from` names the stage before it.
     /// The call goes on in what the body left, by the status it left with:
     /// a `return` is one way for it to end.
-    fn call(&mut self, bodies: &[Rc<Node>], sc: &mut Scope, from: Option<&str>) -> Flow {
+    fn call(&mut self, bodies: &[FunctionDefinition], sc: &mut Scope, from: Option<&str>) -> Flow {
         if self.depth >= MAX_DEPTH {
             self.out.note("function-recursion");
             return Flow::on(None);
         }
         self.depth += 1;
         self.frames += 1;
+        let read_with_extglob = self.read_with_extglob;
         let mut outcomes = None;
         let exits = if let [body] = bodies {
-            Exits::invocation(self.node(body, sc, from), sc)
+            self.read_with_extglob = body.read_with_extglob;
+            Exits::invocation(self.node(&body.body, sc, from), sc)
         } else {
             let mut scopes = Vec::new();
             let mut exits = Vec::new();
             for b in bodies {
                 let mut inner = sc.clone();
-                let flow = self.node(b, &mut inner, from);
+                self.read_with_extglob = b.read_with_extglob;
+                let flow = self.node(&b.body, &mut inner, from);
                 exits.push(Exits::invocation(flow, &inner));
                 scopes.push(inner);
             }
             outcomes = Some(scopes);
             Exits::either_all(exits.into_iter())
         };
+        self.read_with_extglob = read_with_extglob;
         self.frames -= 1;
         self.depth -= 1;
         if let Some(scopes) = outcomes {
@@ -2151,6 +2363,12 @@ impl Walker<'_> {
                 );
             }
             "export" | "declare" | "typeset" | "local" | "readonly" if in_shell => {
+                if !fails {
+                    if let Some(exported) = bashopts_export(inv, self.frames != 0) {
+                        sc.exported_bashopts = exported
+                            .then_some(sc.may_extglob || sc.exported_bashopts == Some(true));
+                    }
+                }
                 let nameref = args.iter().any(|a| {
                     a.as_str()
                         .is_some_and(|t| t.starts_with('-') && t.contains('n'))
@@ -2194,6 +2412,13 @@ impl Walker<'_> {
             "read" | "mapfile" | "readarray" | "getopts" | "printf" if in_shell => {
                 return (self.assigning_builtin(&name, inv, sc), flow);
             }
+            "shopt" if in_shell && inv.argv[0].is("shopt") => {
+                if let Some(extglob) = shopt_extglob(args) {
+                    if extglob || !fails {
+                        sc.set_extglob(extglob);
+                    }
+                }
+            }
             "source" | "." if in_shell => {
                 let script = args.first().and_then(|a| inv.path(a));
                 match script.and_then(|p| sc.files.get(&p).cloned()) {
@@ -2211,6 +2436,8 @@ impl Walker<'_> {
                     None => {
                         // An unread file can set any variable.
                         self.out.note("source");
+                        sc.may_extglob = true;
+                        sc.exported_bashopts = Some(true);
                         let home = sc.vars.get("HOME").cloned();
                         sc.vars.clear();
                         sc.inherited_shell = None;
@@ -2228,6 +2455,10 @@ impl Walker<'_> {
                     return (None, self.payload(&src.join(" "), sc, true, "eval-payload"));
                 } else {
                     self.out.note("eval-computed");
+                    if in_shell {
+                        sc.may_extglob = true;
+                        sc.exported_bashopts = Some(true);
+                    }
                 }
             }
             "echo" => {
@@ -2579,6 +2810,14 @@ impl Walker<'_> {
     /// earlier in this command).
     fn shell(&mut self, inv: &Invocation, sc: &mut Scope) {
         let args = inv.args();
+        let bash = inv.name() == Some("bash");
+        let bashopts = match inv.assign("BASHOPTS") {
+            Some(value) => Some(value.as_str().is_none_or(names_extglob)),
+            None if inv.clears_bashopts => None,
+            None => sc.exported_bashopts,
+        };
+        let mut may_extglob = false;
+        let mut privileged = false;
         let mut i = 0;
         let mut c_flag = false;
         while i < args.len() {
@@ -2588,18 +2827,49 @@ impl Walker<'_> {
                 break;
             }
             if t.starts_with('-') || t.starts_with('+') {
-                if !t.starts_with("--") && t[1..].contains('c') {
-                    c_flag = true;
-                }
-                // `-o opt` / `-O opt` take an operand.
-                if matches!(t, "-o" | "-O" | "+o" | "+O" | "--rcfile" | "--init-file") {
-                    i += 1;
+                if t.starts_with("--") {
+                    if matches!(t, "--rcfile" | "--init-file") {
+                        i += 1;
+                    }
+                } else {
+                    let flags = &t[1..];
+                    c_flag |= flags.contains('c');
+                    // Bash accepts these flags in a group, including before
+                    // `c`. Each `o` or `O` takes the next option name.
+                    if bash {
+                        if flags.contains('p') {
+                            privileged = t.starts_with('-');
+                        }
+                        for flag in flags.chars().filter(|c| matches!(c, 'o' | 'O')) {
+                            i += 1;
+                            if let ('O', Some(arg)) = (flag, args.get(i)) {
+                                match arg.as_str() {
+                                    Some("extglob") => may_extglob = t.starts_with('-'),
+                                    None if t.starts_with('-') => may_extglob = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else if matches!(flags, "o" | "O") {
+                        i += 1;
+                    }
                 }
                 i += 1;
                 continue;
             }
             break;
         }
+        // An invoked Bash starts with its own options. Shell substitutions
+        // and eval use the existing shell's scope instead.
+        let mut inner = sc.clone();
+        // Bash imports BASHOPTS after its command-line option settings.
+        inner.may_extglob = may_extglob || (bash && !privileged && bashopts == Some(true));
+        inner.exported_bashopts = if bash {
+            bashopts.map(|_| inner.may_extglob)
+        } else {
+            bashopts
+        };
+        let sc = &mut inner;
         if c_flag {
             if let Some(a) = args.get(i) {
                 match (a.as_str(), &inv.xargs_input) {
@@ -3043,8 +3313,17 @@ impl Walker<'_> {
                     rest.pop_front();
                     break;
                 }
-                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => 1,
-                "-u" | "--unset" => 2,
+                "-i" | "--ignore-environment" | "-" => {
+                    inv.clear_env(None);
+                    1
+                }
+                "-0" | "--null" | "-v" | "--debug" => 1,
+                "-u" | "--unset" => {
+                    if let Some(name) = rest.get(1).and_then(Arg::as_str) {
+                        inv.clear_env(Some(name));
+                    }
+                    2
+                }
                 "-C" | "--chdir" => {
                     chdir = Some(rest.get(1).cloned());
                     2
@@ -3053,24 +3332,29 @@ impl Walker<'_> {
                     chdir = Some(Some(Arg::lit(&t["--chdir=".len()..])));
                     1
                 }
-                _ if t.starts_with("--unset=") => 1,
+                _ if t.starts_with("--unset=") || t.starts_with("-u") => {
+                    inv.clear_env(t.strip_prefix("--unset=").or_else(|| t.strip_prefix("-u")));
+                    1
+                }
                 _ if t.starts_with("-C") && t.len() > 2 => {
                     chdir = Some(Some(Arg::lit(&t[2..])));
                     1
                 }
                 _ if t.starts_with('-') && t.len() > 1 => {
                     // A flag cluster such as `-iC dir`.
-                    if t[1..].chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
-                        1
-                    } else if t[1..].ends_with('C')
-                        && t[1..t.len() - 1]
-                            .chars()
-                            .all(|c| matches!(c, 'i' | '0' | 'v'))
-                    {
+                    let flags = &t[1..];
+                    let simple = flags.strip_suffix('C').unwrap_or(flags);
+                    if !simple.chars().all(|c| matches!(c, 'i' | '0' | 'v')) {
+                        return None;
+                    }
+                    if simple.contains('i') {
+                        inv.clear_env(None);
+                    }
+                    if flags.ends_with('C') {
                         chdir = Some(rest.get(1).cloned());
                         2
                     } else {
-                        return None;
+                        1
                     }
                 }
                 _ if is_assignment(t) => {
@@ -3179,6 +3463,7 @@ impl Walker<'_> {
                     .collect();
                 let mut e = Invocation::new(argv, inv.cwd.clone());
                 e.assigns = inv.assigns.clone();
+                e.clears_bashopts = inv.clears_bashopts;
                 e.via = vec!["find"];
                 extra.push(e);
             }
@@ -3691,7 +3976,7 @@ mod tests {
             &parse::parse_program(src).unwrap(),
             Some(cwd),
             Some("/home/u"),
-            None,
+            Inherited::default(),
             &exists,
             &enterable,
             &|p: &str| p.to_owned(),
@@ -3753,7 +4038,7 @@ mod tests {
             &parse::parse_program(src).unwrap(),
             Some("/s"),
             Some("/home/u"),
-            None,
+            Inherited::default(),
             &exists,
             &enterable,
             &|p: &str| p.to_owned(),
@@ -4181,6 +4466,15 @@ mod tests {
         assert!(i.assign("FOO").is_some_and(|a| a.is("1")));
         let w = run("X=\"timeout 5\"; $X git commit", "/s");
         assert_eq!(w.invocations[0].name(), Some("git"));
+    }
+
+    #[test]
+    fn clustered_env_chdir_clears_env_and_uses_the_last_directory() {
+        let w = run("FOO=before env -C first -iC last pwd", "/start");
+        let inv = &w.invocations[0];
+        assert_eq!(inv.name(), Some("pwd"));
+        assert!(inv.assign("FOO").is_none());
+        assert_eq!(inv.cwd.as_deref(), Some("/start/last"));
     }
 
     #[test]

@@ -46,7 +46,13 @@ every decoded command is unchanged.
   which bash fails, keeping the cwd, and 9 with source `loom-guard#25`
   ([loom-guard#25](https://github.com/2AMLogic/loom-guard/issues/25)), a
   relative write after a `cd` that fails in a chain (a missing operand) or
-  with `HOME=`/`OLDPWD=` on it. They are not in Loom's file. The
+  with `HOME=`/`OLDPWD=` on it, and 21 with source `loom-guard#190`
+  ([loom-guard#190](https://github.com/2AMLogic/loom-guard/issues/190)), a
+  negated subshell written `!(…)`, including inside a `function` body, with
+  its spaced and extended-glob controls, including multiline `case`
+  patterns, commands that require one consistent glob mode, and child shells
+  that inherit an exported `BASHOPTS`.
+  They are not in Loom's file. The
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
