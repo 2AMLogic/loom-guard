@@ -440,6 +440,241 @@ fn protected_force_ops_still_take_the_checked_out_branch() {
     assert_eq!(v.rule, Some("catastrophic:force-push-default"), "{v:?}");
 }
 
+/// loom-guard#194: a literal `env -S` string is judged as the words it splits
+/// into.
+#[test]
+fn env_split_string_is_judged_as_its_words() {
+    let delete = cat(&["gh repo del", "ete o/r --yes"]);
+    let spellings = |s: &str| {
+        [
+            format!("env -S {s}"),
+            format!("env --split-string {s}"),
+            format!("env --split-string={s}"),
+            format!("env -S{s}"),
+            format!("env -iS {s}"),
+        ]
+    };
+    denied_by(&format!("env {delete}"), "catastrophic:gh-repo-delete");
+    for cmd in spellings(&format!("'{delete}'")) {
+        denied_by(&cmd, "catastrophic:gh-repo-delete");
+    }
+    for cmd in spellings("'printf hello'") {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+    }
+    // Quoted words, a trailing argument, env's own options in and around the
+    // string, assignments and a nested shell.
+    let rm = cat(&["rm -r", "f"]);
+    for cmd in [
+        cat(&["env -S 'gh repo del", "ete' o/r --yes"]),
+        cat(&["env -S 'gh \"repo\" del", "ete \"o/my repo\"'"]),
+        cat(&["env -S \"sh -c 'gh repo del", "ete o/r --yes'\""]),
+        cat(&["env -S '-i A=1 gh repo del", "ete o/r --yes'"]),
+    ] {
+        denied_by(&cmd, "catastrophic:gh-repo-delete");
+    }
+    for cmd in [
+        cat(&["env -C / -S '", &rm, " .'"]),
+        cat(&["env -S '-C / ", &rm, "' ."]),
+        cat(&["env -S '", &rm, "' /"]),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+    // The argument boundaries are env's: one argument holding a space is one
+    // path, not two.
+    let one = eval(&cat(&["env -S '", &rm, " \"/tmp/a /\"'"]));
+    assert_eq!(one.decision, Decision::Allow, "{one:?}");
+    assert_eq!(one.parse, ParseStatus::Understood, "{one:?}");
+}
+
+/// loom-guard#194: a string that is unknown, malformed or outside the
+/// supported grammar is unresolved, and nothing is enforced on a guess.
+#[test]
+fn unsupported_env_split_string_is_unresolved() {
+    let delete = cat(&["gh repo del", "ete o/r --yes"]);
+    for cmd in [
+        "env -S".to_owned(),
+        "env -S \"$X\"".to_owned(),
+        "env --split-string \"$X\"".to_owned(),
+        "env --split-string=\"$X\"".to_owned(),
+        "env -S *".to_owned(),
+        format!("env -S \"{delete} '\""),
+        format!("env -S '{delete} \"'"),
+        format!("env -S '{delete} ${{X}}'"),
+        format!("env -S '{delete} \"$X\"'"),
+        format!("env -S '{delete} \\t'"),
+        format!("env -S '# x' {delete}"),
+    ] {
+        let v = eval(&cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    }
+    // What the walker sees on its own is still judged.
+    denied_by(&format!("env -S \"$({delete})\""), "catastrophic:gh-repo-delete");
+}
+
+/// loom-guard#198: a long run of `-S` is rewritten in linear time, and is
+/// still judged to the end. Rewriting in quadratic time takes minutes at this
+/// length, far past the generous bound.
+#[test]
+fn repeated_env_split_string_is_linear() {
+    const N: usize = 200_000;
+    let rm = cat(&["rm -r", "f /"]);
+    let start = std::time::Instant::now();
+    for padding in [
+        "-S ".repeat(N),
+        format!("{} ", "-S".repeat(N)),
+        format!("{} ", "--split-string=".repeat(N)),
+    ] {
+        denied_by(&format!("env {padding}{rm}"), "catastrophic:rm-root");
+        let v = eval(&format!("env {padding}x"));
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
+/// loom-guard#198: an attached chain means what its innermost string means.
+#[test]
+fn chained_env_split_strings() {
+    let rm = cat(&["rm -r", "f"]);
+    for cmd in [
+        format!("env -S-S-iS{} /", rm),
+        format!("env -S'-S-S {rm} /'"),
+        format!("env --split-string=--split-string='{rm} /'"),
+        format!("env -S '-S-S' '{rm} /'"),
+    ] {
+        denied_by(&cmd, "catastrophic:rm-root");
+    }
+    for cmd in ["env -S-S#x", "env -S-S*", "env -S-S\\$X", "env -S-S"] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    }
+}
+
+/// Spellings of a `-C`/`--chdir` whose one operand is unknown.
+fn unknown_env_chdirs() -> [&'static str; 8] {
+    [
+        "-C \"$X\"",
+        "--chdir \"$X\"",
+        "-iC \"$X\"",
+        "--chdir=\"$X\"",
+        "\"--chdir=$X\"",
+        "--chdir=\"$(pwd)\"",
+        "-Cprefix/\"$X\"",
+        "-C'prefix/'\"${X}\"",
+    ]
+}
+
+/// loom-guard#200: one `env` applies only its last `-C`/`--chdir`, against the
+/// cwd it started in.
+#[test]
+fn env_applies_only_its_last_chdir() {
+    let rm = cat(&["rm -r", "f ."]);
+    let spell = |dir: &str| {
+        [
+            format!("-C {dir}"),
+            format!("--chdir {dir}"),
+            format!("--chdir={dir}"),
+            format!("-C{dir}"),
+            format!("-iC {dir}"),
+            format!("-S '-C {dir}'"),
+        ]
+    };
+    // The last operand is relative: earlier ones do not matter, resolvable or
+    // not.
+    for first in spell("/tmp")
+        .into_iter()
+        .chain(spell("sub"))
+        .chain(unknown_env_chdirs().map(str::to_owned))
+    {
+        for last in spell(".") {
+            let cmd = format!("env {first} {last} {rm}");
+            let v = eval_in(&cmd, REPO);
+            assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+            assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{cmd:?}: {v:?}");
+        }
+    }
+    let plain = eval_in(&rm, "/tmp");
+    for first in spell(REPO) {
+        for last in spell(".") {
+            let cmd = format!("env {first} {last} {rm}");
+            let v = eval_in(&cmd, "/tmp");
+            assert_eq!(v.decision, plain.decision, "{cmd:?}: {v:?}");
+            assert_eq!(v.rule, plain.rule, "{cmd:?}: {v:?}");
+        }
+    }
+    // The last operand is unresolved: so is the cwd.
+    for last in unknown_env_chdirs() {
+        let cmd = format!("env -C {REPO} {last} {rm}");
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+        assert!(v.unresolved.contains(&"launcher-cwd"), "{cmd:?}: {v:?}");
+    }
+    // An attached word that may not be one operand stays an unknown option.
+    for word in [
+        "--chdir=$X",
+        "--chdir=\"$@\"",
+        "--chdir=\"${a[@]}\"",
+        "--chdir=\"${!X}\"",
+        "-C\"$X\"",
+        "-Cprefix/$X",
+    ] {
+        let cmd = format!("env {word} -C . {rm}");
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert!(v.unresolved.contains(&"launcher-option"), "{cmd:?}: {v:?}");
+    }
+    // Separate `env` processes still compose.
+    let nested = format!("env -C .. env -C .. {rm}");
+    let v = eval_in(&nested, &format!("{REPO}/a/b"));
+    assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{nested:?}: {v:?}");
+}
+
+/// loom-guard#200: a long run of relative `-C` is not joined up, and the
+/// command after it is still judged. Joining each one takes several seconds per
+/// spelling at this length in a release build, and far longer in this one.
+#[test]
+fn repeated_env_chdir_is_linear() {
+    const N: usize = 20_000;
+    let rm = cat(&["rm -r", "f /"]);
+    let start = std::time::Instant::now();
+    for unit in ["-C a ", "-Ca ", "--chdir=a ", "--chdir a ", "-iC a "] {
+        let padding = unit.repeat(N);
+        denied_by(&format!("env {padding}{rm}"), "catastrophic:rm-root");
+        let v = eval(&format!("env {padding}x"));
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
+/// loom-guard#194: a command name looked up at run time stays unresolved; the
+/// lookup inside the substitution is still walked.
+#[test]
+fn looked_up_command_names_are_unresolved() {
+    for cmd in [
+        "$(which printf) hello",
+        "$(command -v printf) hello",
+        "$(echo $(which printf)) hello",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    }
+    denied_by(
+        &cat(&["$(echo $(gh repo del", "ete o/r --yes)) hello"]),
+        "catastrophic:gh-repo-delete",
+    );
+    let v = eval("cmd=printf; $cmd hello");
+    assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+}
+
 #[test]
 fn remote_repo_delete() {
     denied_by(&cat(&["gh repo del", "ete o/r --yes"]), "catastrophic:gh-repo-delete");
@@ -4386,5 +4621,184 @@ fn rules_in_no_family_fire_with_every_family_off() {
         } else {
             assert!(fires(s, &off), "{}: {cmd:?} is silent with every family off", r.id);
         }
+    }
+}
+
+/// `!(…)` as a whole command is a negated subshell when extglob is off.
+#[test]
+fn compact_negation_judges_the_subshell_body() {
+    let rm = cat(&["rm -r", "f /"]);
+    let del = cat(&["gh repo ", "delete acme/widgets"]);
+    for (body, rule) in [
+        (&rm, "catastrophic:rm-root"),
+        (&del, "catastrophic:gh-repo-delete"),
+    ] {
+        for template in [
+            "!(CMD)",
+            "! (CMD)",
+            "!\\\n(CMD)",
+            "! !(CMD)",
+            "!(!(CMD))",
+            "!(true; CMD)",
+            "!(CMD) 2>&1",
+            "!(CMD) >log | cat",
+            "true && !(CMD)",
+            "echo hi\n!(CMD)",
+            "!(CMD)\nls @(a|b)",
+            "if !(CMD) then :; fi\nls @(a|b)",
+            "printf '%s' '$(echo @(one|two))'; !(CMD)",
+            "cat <<'E'; !(CMD)\n$(echo @(one|two))\nE",
+            "ls @(one|two); shopt -u extglob; echo \"$(!(CMD))\"",
+            "( !(CMD) )",
+            "{ !(CMD); }",
+            "if !(CMD) then :; fi",
+            "while !(CMD); do :; done",
+            "time !(CMD)",
+            "f() { !(CMD); }; f",
+            "function f { !(CMD); }; f",
+            "function f() { !(CMD); }; f",
+            "echo \"$(!(CMD))\"",
+            "case x in x) !(CMD);; esac",
+            "cat <<E\ntext\nE\n!(CMD)",
+        ] {
+            denied_by(&template.replace("CMD", body), rule);
+        }
+    }
+}
+
+#[test]
+fn extended_glob_words_are_not_negations() {
+    for cmd in [
+        r"printf '%s\n' !(example)",
+        "echo if !(a)",
+        "echo function f !(a)",
+        "ls -d !(a|b)",
+        "x=1; ls !(x)",
+        "case x in !(a)) echo;; !(b)|c) echo;; (!(d)) echo;; esac",
+        "case x\nin\n!(example)) echo matched;;\nesac",
+        "shopt -s extglob\ncase x\nin\n!(example)) echo matched;;\nesac",
+        "[[ a == !(b) ]] && echo",
+        "for f in !(a); do echo; done",
+        "cat < !(a)",
+        "names=(!(example))",
+        "names=(a !(b) c)",
+        "names+=(\n!(b)\n)",
+        "local names=(!(a)); echo",
+        "shopt -s extglob\n>log !(example)",
+        "shopt -s extglob\ntrue | !(example)",
+        "!(a)/run",
+        "echo '!(a)' \"!(b)\" # !(c)",
+    ] {
+        let v = eval(cmd);
+        assert_eq!(v.parse, ParseStatus::Understood, "{cmd:?}: {v:?}");
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    }
+}
+
+fn unresolved_compact_command(cmd: &str) {
+    let v = eval(cmd);
+    assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+    assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+    assert_eq!((v.rule, v.would), (None, None), "{cmd:?}: {v:?}");
+    assert!(v.unresolved.contains(&"extglob-negation"), "{cmd:?}: {v:?}");
+    assert!(v.matches.is_empty(), "{cmd:?}: {v:?}");
+}
+
+/// The grammar must admit the negated subshell with extglob off for the
+/// entire complete command, including siblings and compound command bodies.
+#[test]
+fn compact_negation_requires_a_consistent_parse() {
+    for template in [
+        "!(CMD @(one|two))",
+        "ls @(a|b); !(CMD)",
+        "!(CMD); ls @(a|b)",
+        "case x in !(y)) :;; esac; !(CMD)",
+        "if true; then\nls @(a|b)\n!(CMD)\nfi",
+        "ls @(a|b) &&\n!(CMD)",
+        r#"ls @(one|two); echo "$(!(CMD))""#,
+        r#"echo "$(echo @(one|two))"; !(CMD)"#,
+        r#"echo "${x:-$(echo @(one|two))}"; !(CMD)"#,
+    ] {
+        for body in [
+            "printenv DEMO_API_TOKEN",
+            &cat(&["gh repo ", "delete acme/widgets"]),
+        ] {
+            unresolved_compact_command(&template.replace("CMD", body));
+        }
+    }
+}
+
+/// After an earlier line enables extglob, `!(…)` expands to file names.
+#[test]
+fn compact_negation_under_enabled_extglob_is_unresolved() {
+    let rm = cat(&["rm -r", "f /"]);
+    for template in [
+        "shopt -s extglob\n!(CMD)",
+        "shopt -qs nullglob extglob\ntrue; !(CMD)",
+        "builtin shopt -s 'extglob'\n!(CMD)",
+        "shopt '-s' extglob\n!(CMD)",
+        "shopt -s extglob\necho \"$(!(CMD))\"",
+        "shopt -s extglob\ncat < <(!(CMD))",
+        "shopt -s extglob; eval '!(CMD)'",
+        "bash -O extglob -c '!(CMD)'",
+        "bash -cO extglob '!(CMD)'",
+        "bash -Oc extglob '!(CMD)'",
+        "false && shopt -s extglob\n!(CMD)",
+        "if cond; then shopt -s extglob; fi\n!(CMD)",
+        "shopt -s extglob\nf() { !(CMD); }; shopt -u extglob\nf",
+        "eval \"$SCRIPT\"\n!(CMD)",
+    ] {
+        for body in [rm.as_str(), "printenv DEMO_API_TOKEN"] {
+            unresolved_compact_command(&template.replace("CMD", body));
+        }
+    }
+    // Bash reads a whole line before running it, and the spaced form is a
+    // negation either way.
+    for template in [
+        "shopt -s extglob; !(CMD)",
+        "shopt -u extglob\n!(CMD)",
+        "shopt -s extglob\nshopt -u extglob\n!(CMD)",
+        "shopt -s extglob; echo \"$(!(CMD))\"",
+        "echo \"$(shopt -s extglob\n!(CMD))\"",
+        "shopt -s extglob\nshopt -u extglob; echo \"$(!(CMD))\"",
+        "shopt -s extglob\nbash -c '!(CMD)'",
+        "bash -O extglob +O extglob -c '!(CMD)'",
+        "(shopt -s extglob)\n!(CMD)",
+        "f() { !(CMD); }; shopt -s extglob\nf",
+        "echo shopt -s extglob\n!(CMD)",
+        "shopt -s extglob\n! (CMD)",
+        "names=(a b) ; !(CMD)",
+    ] {
+        denied_by(&template.replace("CMD", &rm), "catastrophic:rm-root");
+    }
+}
+
+#[test]
+fn compact_negation_in_child_bash_uses_exported_options() {
+    let rm = cat(&["rm -r", "f /"]);
+    for template in [
+        "shopt -s extglob\nexport BASHOPTS\nbash -xc '!(CMD)'",
+        "shopt -s extglob; declare -x BASHOPTS; bash -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; export +n BASHOPTS; bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; bash -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; bash +O extglob -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; dash -c \"bash -c '!(CMD)'\"",
+        "env BASHOPTS=extglob bash -c \"bash -c '!(CMD)'\"",
+        "env -i BASHOPTS=extglob bash -c '!(CMD)'",
+    ] {
+        for body in [rm.as_str(), "printenv DEMO_API_TOKEN"] {
+            unresolved_compact_command(&template.replace("CMD", body));
+        }
+    }
+    for template in [
+        "shopt -s extglob; export BASHOPTS; export -n BASHOPTS; bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; shopt -u extglob; bash -c '!(CMD)'",
+        "shopt -s extglob; export BASHOPTS; bash -pc '!(CMD)'",
+        "shopt -s extglob; (export BASHOPTS); bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; env -u BASHOPTS bash -c '!(CMD)'",
+        "export BASHOPTS; shopt -s extglob; env -i bash -c '!(CMD)'",
+        "env BASHOPTS=extglob env -u BASHOPTS bash -c '!(CMD)'",
+    ] {
+        denied_by(&template.replace("CMD", &rm), "catastrophic:rm-root");
     }
 }

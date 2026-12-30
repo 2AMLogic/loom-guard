@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use brush_parser::ast::{
     self, Command, CommandPrefixOrSuffixItem as Item, CompoundCommand as CC,
-    IoFileRedirectKind as K, IoFileRedirectTarget as T, IoRedirect as R,
+    IoFileRedirectKind as K, IoFileRedirectTarget as T, IoRedirect as R, SourceLocation,
 };
 use brush_parser::word::{
     self, DoubleQuotedTextKind, Parameter, ParameterExpr as PE, TildeExpr, WordPiece,
@@ -25,6 +25,8 @@ use brush_parser::{ParserOptions, Token};
 pub enum Node {
     /// One simple command.
     Simple(Simple),
+    /// Complete commands, each read by Bash before any part of it runs.
+    Program(Vec<Node>),
     /// Runs in order in the current shell (lists, brace groups): a `cd` here
     /// changes the cwd of what follows.
     Seq(Vec<Node>),
@@ -73,6 +75,14 @@ pub enum Node {
     Opaque {
         words: Vec<Word>,
     },
+    /// Valid readings of one complete command containing compact subshell
+    /// syntax. At least one mode parses the entire command.
+    ExtglobRead {
+        disabled: Option<Box<Node>>,
+        enabled: Option<Box<Node>>,
+    },
+    /// The command word is a negated extglob with unknown matches.
+    GlobCommand(Simple),
 }
 
 /// What a `case` arm does after its body. Only an arm that falls through hands
@@ -149,8 +159,12 @@ pub enum Part {
         name: String,
         default: Option<String>,
     },
-    /// `$( … )` or backticks: raw program text.
-    CmdSub(String),
+    /// Raw program text. Bash reads `$(…)` in ordinary words as part of
+    /// the enclosing command, and reads backticks and heredoc text later.
+    CmdSub {
+        source: String,
+        read_with_parent: bool,
+    },
     /// An expansion whose operands may run substitutions. Only a named
     /// default-value expansion can take its result from a known variable.
     Expansion {
@@ -235,7 +249,8 @@ pub struct FdVar {
     pub subscript: Option<Word>,
 }
 
-/// The parser options the guard uses: bash, with extglob.
+/// The parser normally reads Bash with extended globbing enabled, so that
+/// globs in arguments, patterns and assignments retain their word context.
 fn options() -> ParserOptions {
     ParserOptions::default()
 }
@@ -251,22 +266,202 @@ pub(crate) fn parse_program(src: &str) -> Result<Node, String> {
 /// Parse a whole program whose here-document delimiters are already
 /// normalized. `Err` carries the parser's message.
 pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
-    let (prog, blanked) = parse_ast(src)?;
-    let mut items = Vec::new();
-    for cc in &prog.complete_commands {
-        items.push(list(cc, src, &blanked));
+    let enabled = options();
+    let primary = parse_ast(src, &enabled);
+    if !may_have_compact_negation(src) {
+        let (p, blanked) = primary?;
+        return Ok(Node::Program(
+            p.complete_commands
+                .iter()
+                .map(|cc| list(cc, src, &blanked))
+                .collect(),
+        ));
     }
-    Ok(Node::Seq(items))
+
+    let disabled = ParserOptions {
+        enable_extended_globbing: false,
+        ..options()
+    };
+    if !src.contains('\n')
+        || primary
+            .as_ref()
+            .is_ok_and(|(p, _)| p.complete_commands.len() <= 1)
+    {
+        return Ok(Node::Program(read_command(src, primary, &disabled)?.into_iter().collect()));
+    }
+
+    // Read through a logical newline only when the grammar accepts the
+    // complete command. A quoted newline or a line continuation is not a
+    // newline operator. A heredoc body is delivered with its redirect,
+    // before the operator ending the line that introduced it.
+    let shape = primary.or_else(|_| parse_ast(src, &disabled));
+    let tokens = brush_parser::uncached_tokenize_str(src, &enabled.tokenizer_options())
+        .or_else(|_| brush_parser::uncached_tokenize_str(src, &disabled.tokenizer_options()))
+        .map_err(|e| e.to_string())?;
+    let mut end = 0;
+    let newlines = tokens.iter().filter_map(|t| {
+        end = end.max(t.location().end.byte_offset);
+        matches!(t, Token::Operator(op, _) if op == "\n").then_some(end)
+    });
+    // AST spans can omit redirects and separators, but each end is a
+    // lower bound. Skip incomplete prefixes of multiline compounds.
+    let mut bounds = shape
+        .iter()
+        .flat_map(|(p, _)| &p.complete_commands)
+        .map(|cc| cc.location().map_or(0, |s| s.end.byte_offset));
+    let mut minimum = bounds.next().unwrap_or(0);
+    let mut start = 0;
+    let mut reads = Vec::new();
+    let mut retries = 0;
+    for end in newlines
+        .filter(|&n| n < src.len())
+        .chain(std::iter::once(src.len()))
+    {
+        if end <= start || (end < minimum && end != src.len()) {
+            continue;
+        }
+        let part = src.get(start..end).ok_or("invalid command span")?;
+        match read_command(part, parse_ast(part, &enabled), &disabled) {
+            Ok(Some(node)) => {
+                reads.push(node);
+                minimum = bounds.next().unwrap_or(0);
+            }
+            Ok(None) => {}
+            // When neither mode parses the whole script, use the same
+            // retry budget as parse-error recovery for an incomplete read.
+            Err(_) if end < src.len() && (shape.is_ok() || retries < crate::FALLBACK_MAX_LINES) => {
+                retries += 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        start = end;
+        retries = 0;
+    }
+    Ok(Node::Program(reads))
+}
+
+fn may_have_compact_negation(src: &str) -> bool {
+    src.contains("!(") || src.contains("!\\\n")
+}
+
+/// Keep only readings of the original, complete command. If extglob-off
+/// syntax fails anywhere in it, only the glob reading is available.
+fn read_command(
+    src: &str,
+    primary: Result<(ast::Program, Vec<NamedFd>), String>,
+    disabled: &ParserOptions,
+) -> Result<Option<Node>, String> {
+    let single = |(p, blanked): (ast::Program, Vec<NamedFd>)| match p.complete_commands.as_slice() {
+        [] => Ok(None),
+        [cc] => Ok(Some(list(cc, src, &blanked))),
+        _ => Err("expected one complete command".to_owned()),
+    };
+    let on = primary.and_then(single);
+    if !may_have_compact_negation(src) {
+        return on;
+    }
+    // Restrict an off-only fallback to an actual bang token. A name such
+    // as `probe!()` by itself is outside the compact-negation ambiguity.
+    let off = parse_disabled(src, disabled, on.is_err(), 0).and_then(|p| single(p).ok().flatten());
+    if off.is_none() && !matches!(on, Ok(Some(_))) {
+        return on;
+    }
+    Ok(Some(Node::ExtglobRead {
+        disabled: off.map(Box::new),
+        enabled: on.ok().flatten().map(Box::new),
+    }))
+}
+
+/// A negation must parse in the original complete command with extglob off.
+/// Brush keeps `$(…)` as word text. Its body must admit the same reading
+/// before it or a sibling can supply a negated subshell.
+fn parse_disabled(
+    src: &str,
+    opts: &ParserOptions,
+    require_bang: bool,
+    depth: usize,
+) -> Option<(ast::Program, Vec<NamedFd>)> {
+    let tokens = brush_parser::uncached_tokenize_str(src, &opts.tokenizer_options()).ok()?;
+    if require_bang && !tokens.windows(2).any(|pair| is_compact_bang(pair, src)) {
+        return None;
+    }
+    let parsed = match brush_parser::parse_tokens(&tokens, opts) {
+        Ok(prog) => (prog, Vec::new()),
+        Err(err) => without_named_fds(src, err, opts).ok()?,
+    };
+    if src.contains("$(") {
+        check_inline_substitutions(&tokens, opts, depth)?;
+    }
+    Some(parsed)
+}
+
+fn check_inline_substitutions(tokens: &[Token], opts: &ParserOptions, depth: usize) -> Option<()> {
+    let mut parts = Vec::new();
+    let mut iter = tokens.iter();
+    while let Some(t) = iter.next() {
+        // Brush queues the delimiter, body, and a zero-width end tag
+        // together. A here-document is expanded when executed.
+        if matches!(t, Token::Operator(op, _) if op == "<<" || op == "<<-")
+            && iter
+                .as_slice()
+                .get(2)
+                .is_some_and(|tag| tag.location().len_bytes() == 0)
+        {
+            iter.nth(2);
+        } else if let Token::Word(raw, _) = t {
+            if raw.contains("$(") {
+                parts.extend(parse_word(raw)?);
+            }
+        }
+    }
+    while let Some(part) = parts.pop() {
+        match part {
+            Part::CmdSub {
+                source,
+                read_with_parent: true,
+            } => {
+                if depth >= crate::MAX_NESTING {
+                    return None;
+                }
+                parse_disabled(&source, opts, false, depth + 1)?;
+            }
+            Part::Expansion { operands, .. } => {
+                for word in operands {
+                    parts.extend(word.parts?);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+/// A standalone bang against `(`. In `name!()`, the bang is part of a name
+/// and turning off extglob for that alone would change an unrelated parse.
+fn is_compact_bang(pair: &[Token], src: &str) -> bool {
+    let [Token::Word(bang, left), Token::Operator(paren, right)] = pair else {
+        return false;
+    };
+    bang == "!"
+        && paren == "("
+        && src
+            .get(left.end.byte_offset..right.start.byte_offset)
+            .is_some_and(joins)
+}
+
+/// Whether only `\<newline>` separates two tokens.
+fn joins(gap: &str) -> bool {
+    gap.is_empty() || gap == "\\\n".repeat(gap.len() / 2)
 }
 
 /// The AST of `src`, with the `{var}>…` words [`without_named_fds`] blanked
 /// when the first parse fails.
-fn parse_ast(src: &str) -> Result<(ast::Program, Vec<NamedFd>), String> {
-    let opts = options();
-    let mut p = brush_parser::Parser::new(std::io::Cursor::new(src.as_bytes()), &opts);
+fn parse_ast(src: &str, opts: &ParserOptions) -> Result<(ast::Program, Vec<NamedFd>), String> {
+    let mut p = brush_parser::Parser::new(std::io::Cursor::new(src.as_bytes()), opts);
     match p.parse_program() {
         Ok(prog) => Ok((prog, Vec::new())),
-        Err(err) => without_named_fds(src, err, &opts),
+        Err(err) => without_named_fds(src, err, opts),
     }
 }
 
@@ -335,10 +530,6 @@ fn named_fd_words(src: &str, toks: &[Token]) -> Option<Vec<(NamedFd, Range<usize
     fn opens_operand(op: &str) -> bool {
         matches!(op, "<" | ">" | ">>" | "<>" | ">|" | "<&" | ">&" | "<<<" | "<<" | "<<-")
     }
-    /// Whether only `\<newline>` separates the word from its operator.
-    fn joins(gap: &str) -> bool {
-        gap.is_empty() || gap == "\\\n".repeat(gap.len() / 2)
-    }
     let mut out = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
         let Token::Word(_, loc) = tok else {
@@ -390,6 +581,43 @@ fn word_parts(raw: &str, context: Option<DoubleQuotedTextKind>) -> Option<Vec<Pa
     Some(out)
 }
 
+/// The literal text `raw` starts with, if it is certain to expand to exactly
+/// one word even though its value is unknown. `None` if it might not: an
+/// unquoted expansion, glob or brace, or a quoted one that can splat.
+pub fn one_word_prefix(raw: &str) -> Option<String> {
+    let mut prefix = String::new();
+    let mut known = true;
+    for p in word::parse(raw, &options()).ok()? {
+        let inner = match &p.piece {
+            WordPiece::Text(t) if t.contains(['*', '?', '[', '{']) => return None,
+            WordPiece::Text(_)
+            | WordPiece::SingleQuotedText(_)
+            | WordPiece::AnsiCQuotedText(_)
+            | WordPiece::EscapeSequence(_)
+            | WordPiece::TildeExpansion(_) => std::slice::from_ref(&p),
+            WordPiece::DoubleQuotedSequence(v) | WordPiece::GettextDoubleQuotedSequence(v) => {
+                v.as_slice()
+            }
+            _ => return None,
+        };
+        for q in inner {
+            // `"$@"`, `"${a[@]}"` and indirect `"${!x}"` can be many words.
+            if matches!(q.piece, WordPiece::ParameterExpansion(_))
+                && raw.get(q.start_index..q.end_index)?.contains(['@', '!'])
+            {
+                return None;
+            }
+            let mut piece = Vec::new();
+            pieces_into(std::slice::from_ref(q), None, &mut piece);
+            match piece.as_slice() {
+                [Part::Lit { text, .. }] if known => prefix.push_str(text),
+                _ => known = false,
+            }
+        }
+    }
+    Some(prefix)
+}
+
 fn mk_word(raw: &str) -> Word {
     Word {
         raw: raw.to_owned(),
@@ -429,10 +657,16 @@ fn and_or(a: &ast::AndOrList, src: &str, blanked: &[NamedFd]) -> Node {
 fn pipeline(p: &ast::Pipeline, src: &str, blanked: &[NamedFd]) -> Node {
     let node = if p.seq.len() == 1 {
         // A lone command runs in the current shell (`cd x` sticks).
-        command(&p.seq[0], src, blanked)
+        command(&p.seq[0], src, blanked, true)
     } else {
         // Every stage of a multi-stage pipeline runs in a subshell (no lastpipe).
-        Node::Pipeline(p.seq.iter().map(|c| command(c, src, blanked)).collect())
+        Node::Pipeline(
+            p.seq
+                .iter()
+                .enumerate()
+                .map(|(i, c)| command(c, src, blanked, i == 0))
+                .collect(),
+        )
     };
     if p.bang {
         Node::Negated(Box::new(node))
@@ -441,25 +675,23 @@ fn pipeline(p: &ast::Pipeline, src: &str, blanked: &[NamedFd]) -> Node {
     }
 }
 
-fn command(c: &Command, src: &str, blanked: &[NamedFd]) -> Node {
+fn command(c: &Command, src: &str, blanked: &[NamedFd], can_negate: bool) -> Node {
     match c {
-        Command::Simple(s) => simple(s, src, blanked),
+        Command::Simple(s) => {
+            let parsed = simple(s, src, blanked);
+            if can_negate && s.prefix.is_none() {
+                compact_glob(parsed)
+            } else {
+                Node::Simple(parsed)
+            }
+        }
         Command::Compound(cc, redirs) => {
             let body = compound(cc, src, blanked);
-            match redirs {
-                Some(r) if !r.0.is_empty() => {
-                    let redirs = r.0.iter().map(|io| redirect(io, src, blanked)).collect();
-                    // A subshell does its redirections in its own shell: a
-                    // `{var}>out` of its own does not reach past it.
-                    match body {
-                        Node::Child(inner) => {
-                            Node::Child(Box::new(Node::Redirected(inner, redirs)))
-                        }
-                        body => Node::Redirected(Box::new(body), redirs),
-                    }
-                }
-                _ => body,
-            }
+            let redirs = redirs
+                .iter()
+                .flat_map(|r| &r.0)
+                .map(|io| redirect(io, src, blanked));
+            redirected(body, redirs.collect())
         }
         Command::Function(f) => {
             let body = compound(&f.body.0, src, blanked);
@@ -472,6 +704,18 @@ fn command(c: &Command, src: &str, blanked: &[NamedFd]) -> Node {
             };
             Node::Function(f.fname.value.clone(), Box::new(body))
         }
+    }
+}
+
+fn redirected(body: Node, redirs: Vec<Redirect>) -> Node {
+    if redirs.is_empty() {
+        return body;
+    }
+    // A subshell does its redirections in its own shell: a `{var}>out` of
+    // its own does not reach past it.
+    match body {
+        Node::Child(inner) => Node::Child(Box::new(Node::Redirected(inner, redirs))),
+        body => Node::Redirected(Box::new(body), redirs),
     }
 }
 
@@ -557,7 +801,7 @@ fn compound(cc: &CC, src: &str, blanked: &[NamedFd]) -> Node {
             body: Box::new(list(&w.1.list, src, blanked)),
             until: matches!(cc, CC::UntilClause(_)),
         },
-        CC::Coprocess(c) => Node::Child(Box::new(command(&c.body, src, blanked))),
+        CC::Coprocess(c) => Node::Child(Box::new(command(&c.body, src, blanked, false))),
     }
 }
 
@@ -610,7 +854,7 @@ fn test_words(expr: &ast::ExtendedTestExpr, out: &mut Vec<Word>) {
     }
 }
 
-fn simple(s: &ast::SimpleCommand, src: &str, blanked: &[NamedFd]) -> Node {
+fn simple(s: &ast::SimpleCommand, src: &str, blanked: &[NamedFd]) -> Simple {
     let mut out = Simple::default();
     for it in s.prefix.iter().flat_map(|p| p.0.iter()) {
         item(it, &mut out, src, blanked);
@@ -647,7 +891,22 @@ fn simple(s: &ast::SimpleCommand, src: &str, blanked: &[NamedFd]) -> Node {
         }
         i += 1;
     }
-    Node::Simple(out)
+    out
+}
+
+fn compact_glob(mut simple: Simple) -> Node {
+    let [word] = simple.words.as_mut_slice() else {
+        return Node::Simple(simple);
+    };
+    if !word.raw.starts_with("!(") || !word.raw.ends_with(')') {
+        return Node::Simple(simple);
+    }
+    // Substitutions in the glob and redirects still run. Its matches are
+    // unknown, so the pattern itself cannot name a literal command.
+    if let Some(parts) = &mut word.parts {
+        parts.push(Part::Opaque);
+    }
+    Node::GlobCommand(simple)
 }
 
 fn item(it: &Item, out: &mut Simple, src: &str, blanked: &[NamedFd]) {
@@ -920,9 +1179,14 @@ fn pieces_into(
                 // `~+`, `~-` and `~N` name the directory stack.
                 _ => Part::Opaque,
             }),
-            WordPiece::CommandSubstitution(s) | WordPiece::BackquotedCommandSubstitution(s) => {
-                out.push(Part::CmdSub(s.clone()))
-            }
+            WordPiece::CommandSubstitution(s) => out.push(Part::CmdSub {
+                source: s.clone(),
+                read_with_parent: !matches!(context, Some(DoubleQuotedTextKind::HereDoc)),
+            }),
+            WordPiece::BackquotedCommandSubstitution(s) => out.push(Part::CmdSub {
+                source: s.clone(),
+                read_with_parent: false,
+            }),
             WordPiece::ArithmeticExpression(a) => {
                 out.push(arithmetic_operands(a, None));
             }
@@ -1123,12 +1387,18 @@ mod tests {
             parse_word("$HOME/x").unwrap(),
             vec![Part::Var("HOME".into(), false), lit("/x", false)]
         );
-        assert_eq!(parse_word("$(pwd)").unwrap(), vec![Part::CmdSub("pwd".into())]);
+        assert_eq!(
+            parse_word("$(pwd)").unwrap(),
+            vec![Part::CmdSub {
+                source: "pwd".into(),
+                read_with_parent: true
+            }]
+        );
     }
 
     #[test]
     fn heredoc_body_and_quoting() {
-        let Node::Seq(v) = parse_program("cat <<'EOF'\nhi $X\nEOF\n").unwrap() else {
+        let Node::Program(v) = parse_program("cat <<'EOF'\nhi $X\nEOF\n").unwrap() else {
             panic!()
         };
         let dbg = format!("{v:?}");
@@ -1168,7 +1438,7 @@ mod tests {
     /// The words, assignment names and redirections of the one simple
     /// command in `src`.
     fn simple_of(src: &str) -> Simple {
-        let Node::Seq(v) = parse_program(src).unwrap() else {
+        let Node::Program(v) = parse_program(src).unwrap() else {
             panic!()
         };
         let [Node::Seq(v)] = v.as_slice() else {
@@ -1235,7 +1505,7 @@ mod tests {
         assert_eq!(var.subscript.as_ref().map(|s| s.raw.as_str()), Some("$(printf 0)"));
         assert!(matches!(
             var.subscript.as_ref().unwrap().parts.as_deref(),
-            Some([Part::CmdSub(cmd)]) if cmd == "printf 0"
+            Some([Part::CmdSub { source, .. }]) if source == "printf 0"
         ));
         // A `\<newline>` between `{f}` and the operator is nothing.
         for src in [
@@ -1441,7 +1711,7 @@ mod named_fd_tests {
                 }
                 out
             }
-            Node::Seq(v) => v.iter().map(render).collect::<Vec<_>>().join("; "),
+            Node::Program(v) | Node::Seq(v) => v.iter().map(render).collect::<Vec<_>>().join("; "),
             Node::Child(c) => format!("({})", render(c)),
             Node::Redirected(body, rs) => {
                 let rs: Vec<String> = rs.iter().map(redir).collect();
@@ -1484,7 +1754,7 @@ mod named_fd_tests {
 
     /// The commands of `src`, which holds one complete command.
     fn commands(src: &str) -> Vec<Node> {
-        let Node::Seq(v) = parse_program(src).unwrap_or_else(|e| panic!("{src:?}: {e}")) else {
+        let Node::Program(v) = parse_program(src).unwrap_or_else(|e| panic!("{src:?}: {e}")) else {
             panic!()
         };
         let [Node::Seq(v)] = v.as_slice() else {
@@ -1572,7 +1842,7 @@ mod named_fd_tests {
         assert_eq!(var.subscript.as_ref().map(|s| s.raw.as_str()), Some("$(printf 0)"));
         assert!(matches!(
             var.subscript.as_ref().unwrap().parts.as_deref(),
-            Some([Part::CmdSub(cmd)]) if cmd == "printf 0"
+            Some([Part::CmdSub { source, .. }]) if source == "printf 0"
         ));
     }
 

@@ -10,6 +10,17 @@ _None yet._
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #199**: Rewrite env -S in linear time in peel_env (#198)
+- **PR #196**: Judge literal env -S commands and record unresolved command lookups
+- **PR #186**: Read builtin options correctly when read, mapfile and readarray assign a variable
+- **PR #176**: fix: keep the producer of a saved pipe through a call that redirects fd 0
+- **Issue #198** (closed): Bound the env -S rewrite loop in peel_env (quadratic on repeated -S)
+- **Issue #194** (closed): Judge literal `env -S` commands and document unresolved command lookups
+- **Issue #182** (closed): Read builtin options correctly when read, mapfile and readarray assign a variable
+- **Issue #169** (closed): pipe-to-shell: a function call that redirects fd 0 drops the producer of a saved descriptor
+
 ### 2026-12-28
 
 - **PR #71**: fix: carry a here-string's fd and judge a here-document on any fd

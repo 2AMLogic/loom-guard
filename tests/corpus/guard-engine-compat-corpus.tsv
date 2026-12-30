@@ -5213,3 +5213,35 @@ allow	core	cur{{}}l --version | ssh h 'bash </dev/null'		worktree			loom-guard#1
 # PR #176: in both cleanup cases the child uses its relative fallback path.
 allow	core	f() { local target="$src"; bash -c 'r{{}}m -rf "${target:-./build-output}"'; }; src=/ f		worktree			loom-guard#169	the child uses its fallback when the function local is unexported
 allow	core	target=/ exec -c bash -c 'r{{}}m -rf "${target:-./build-output}"'		worktree			loom-guard#169	exec -c clears the prefix assignment before the child uses its fallback
+# --- loom-guard#194: env -S strings and looked-up command names (source = loom-guard#194) ---
+deny	core	env -S 'gh repo del{{}}ete o/r --yes'		worktree			loom-guard#194	the split string is the command	
+deny	core	env --split-string 'gh repo del{{}}ete o/r --yes'		worktree			loom-guard#194	the long option	
+deny	core	env --split-string='gh repo del{{}}ete o/r --yes'		worktree			loom-guard#194	the long option with its operand attached	
+allow	core	env -S 'printf hello'		worktree			loom-guard#194	control: a benign split string	
+allow	core	env -C /tmp -S 'printf "a b"' c		worktree			loom-guard#194	control: a quoted word, a trailing argument and an env option	
+deny	core	$(which r{{}}m) -r{{}}f /		worktree			loom-guard#194	which: the name is read from the shell at run time (PATH, an alias, a function), so it is unresolved and allowed; the Repo Skills bash guard denies this, Loom's allows it	
+deny	core	$(command -v r{{}}m) -r{{}}f /		worktree			loom-guard#194	command -v: the name is read from the shell at run time (PATH, an alias, a function), so it is unresolved and allowed; the Repo Skills bash guard denies this, Loom's allows it	
+deny	core	$(echo $(which r{{}}m)) -r{{}}f /		worktree			loom-guard#194	a nested lookup: the name is read from the shell at run time (PATH, an alias, a function), so it is unresolved and allowed; the Repo Skills bash guard denies this, Loom's allows it	
+deny	core	!(r{{}}m -rf /)		worktree			loom-guard#190	compact negated subshell: root remove
+deny	core	! (r{{}}m -rf /)		worktree			loom-guard#190	control: spaced negated subshell: root remove
+deny	core	!(gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	compact negated subshell: repo removal
+deny	core	! (gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	control: spaced negated subshell: repo removal
+allow	core	printf '%s\n' !(example)		worktree			loom-guard#190	control: an extended glob argument
+allow	core	case x in !(a)) echo ok;; esac		worktree			loom-guard#190	control: an extended glob case pattern
+deny	core	function f { !(r{{}}m -rf /); }; f		worktree			loom-guard#190	compact negated subshell in a keyword-form function
+allow	core	case x{{NL}}in{{NL}}!(example)) echo matched;;{{NL}}esac		worktree			loom-guard#190	control: an extended glob in a multiline case header
+allow	core	shopt -s extglob{{NL}}case x{{NL}}in{{NL}}!(example)) echo matched;;{{NL}}esac		worktree			loom-guard#190	control: enabling extglob preserves the case pattern
+allow	core	shopt '-s' extglob{{NL}}!(r{{}}m -rf /)		worktree			loom-guard#190	quoted shopt option enables extglob before reading the compact command
+allow	core	shopt -s extglob{{NL}}echo "$(!(r{{}}m -rf /))"		worktree			loom-guard#190	command substitution is read with the enclosing command's extglob mode
+allow	core	shopt -s extglob{{NL}}cat < <(!(r{{}}m -rf /))		worktree			loom-guard#190	process substitution is read with the enclosing command's extglob mode
+allow	core	bash -O extglob -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	Bash starts with extglob enabled before reading its payload
+deny	core	shopt -s extglob{{NL}}bash -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	a new Bash starts with its own extglob mode
+allow	core	!(printenv DEMO_API_TOKEN @(one|two))		worktree			loom-guard#190	a nested extended glob requires the glob reading for the complete command
+allow	core	printf %s @(one|two); !(gh repo de{{}}lete acme/widgets)		worktree			loom-guard#190	a sibling extended glob requires the same mode for the compact command
+allow	core	case x in !(y)) :;; esac; !(r{{}}m -rf /)		worktree			loom-guard#190	a case pattern and a compact command are read together
+allow	core	echo "$(echo @(one|two))"; !(r{{}}m -rf /)		worktree			loom-guard#190	the enclosed substitution must also parse in the same mode
+deny	core	!(r{{}}m -rf /){{NL}}printf %s @(one|two)		worktree			loom-guard#190	an extended glob on a later line does not change an earlier read
+allow	core	shopt -s extglob{{NL}}export BASHOPTS{{NL}}bash -xc '!(gh repo de{{}}lete acme/widgets)'		worktree			loom-guard#190	a child Bash imports extglob from the exported live BASHOPTS
+deny	core	shopt -s extglob; export BASHOPTS; export -n BASHOPTS; bash -c '!(r{{}}m -rf /)'		worktree			loom-guard#190	removing the export attribute starts the child with its default options
+deny	core	env --chdir="$X" -C / r{{}}m -rf .		worktree			loom-guard#200	a later literal directory supersedes an unknown attached one
+deny	core	env -Cprefix/"$X" -C / r{{}}m -rf .		worktree			loom-guard#200	the same for an unknown operand attached to -C

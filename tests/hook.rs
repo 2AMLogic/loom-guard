@@ -615,3 +615,38 @@ fn standalone_worktree_config_falls_back_to_primary() {
     assert_eq!(check()["matches"], json!([]));
     fs::remove_dir_all(root).unwrap();
 }
+
+/// `loom-guard#190`: the Bash running a command starts with the options an
+/// inherited `BASHOPTS` names, and so does a child Bash. With extglob on, a
+/// compact `!(…)` is a glob, so no rule may be read from its text.
+#[test]
+fn inherited_bashopts_extglob_leaves_compact_negation_unresolved() {
+    let delete = ["gh repo del", "ete o/r --yes"].concat();
+    let compact = format!("!({delete})");
+    let on = [("BASHOPTS", "checkwinsize:extglob")];
+    let off = [("BASHOPTS", "checkwinsize")];
+    for command in [
+        compact.clone(),
+        format!("bash -c '{compact}'"),
+        format!("echo \"$({compact})\""),
+    ] {
+        let v = standalone_verdict(Path::new("/"), &command, &on);
+        assert_eq!(v["decision"], "allow", "{command}: {v}");
+        assert_eq!(v["parse"], "unresolved", "{command}: {v}");
+        assert_eq!(v["matches"], serde_json::json!([]), "{command}: {v}");
+        for env in [&off[..], &[]] {
+            let v = standalone_verdict(Path::new("/"), &command, env);
+            assert_eq!(v["decision"], "deny", "{command} {env:?}: {v}");
+            assert_eq!(v["rule"], "catastrophic:gh-repo-delete", "{command}: {v}");
+        }
+    }
+    // Turning the option off, or a child that does not import it, restores
+    // the negation reading.
+    for command in [
+        format!("shopt -u extglob\n{compact}"),
+        format!("env -u BASHOPTS bash -c '{compact}'"),
+    ] {
+        let v = standalone_verdict(Path::new("/"), &command, &on);
+        assert_eq!(v["decision"], "deny", "{command}: {v}");
+    }
+}

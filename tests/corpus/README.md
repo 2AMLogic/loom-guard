@@ -50,7 +50,15 @@ every decoded command is unchanged.
   which bash fails, keeping the cwd, and 9 with source `loom-guard#25`
   ([loom-guard#25](https://github.com/2AMLogic/loom-guard/issues/25)), a
   relative write after a `cd` that fails in a chain (a missing operand) or
-  with `HOME=`/`OLDPWD=` on it. They are not in Loom's file. The
+  with `HOME=`/`OLDPWD=` on it, and 21 with source `loom-guard#190`
+  ([loom-guard#190](https://github.com/2AMLogic/loom-guard/issues/190)), a
+  negated subshell written `!(…)`, including inside a `function` body, with
+  its spaced and extended-glob controls, including multiline `case`
+  patterns, commands that require one consistent glob mode, and child shells
+  that inherit an exported `BASHOPTS`, and 2 with source `loom-guard#200`
+  ([loom-guard#200](https://github.com/2AMLogic/loom-guard/issues/200)), an
+  `env` directory with an unknown value that a later `-C` supersedes.
+  They are not in Loom's file. The
   columns, the `{{…}}` encoding and the status values are described in
   `tests/hooks/lib/guard-corpus.sh` in Loom; this file's header points there.
 
@@ -89,6 +97,16 @@ starts the user's login shell, which reads the forwarded stdin as its
 program. The bash guard takes the shell word directly after the pipe and
 allows every form, so the `deny` rows state the requirement. The controls
 carry `catastrophic:curl-pipe-shell` promoted, so a false firing blocks them.
+
+The eight `loom-guard#194` rows cover a literal GNU `env -S` string, which is
+judged as the words it splits into, and a command name looked up at run time
+(`which`, `command -v`, and one nested in an `echo`). What a lookup prints
+depends on the shell that runs it (`PATH`, aliases, functions), and it can
+fail, so the walker does not guess the name. The Repo Skills bash guard still
+reads some of these (it denies the recursive remove in these rows, and asks
+for a force push or a hard reset), while Loom's bash guard allows them. The
+rows expect the deny, and `REPORT.md` lists them under "by design:
+unresolved, allowed".
 
 After a chain whose `cd` has a missing target (`loom-guard#25`), the cwd is
 either the entry directory or the target, because something the walk cannot see
