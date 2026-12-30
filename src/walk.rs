@@ -3003,8 +3003,13 @@ impl Walker<'_> {
     ///
     /// Words are taken from the front of a queue, so a rewrite never shifts
     /// the words after it and repeating `-S` stays linear (loom-guard#198).
+    ///
+    /// Only the last `-C`/`--chdir` counts, against the cwd `env` started in,
+    /// so it is resolved once, after the options (loom-guard#200).
     fn peel_env(&mut self, inv: &mut Invocation, args: &mut Vec<Arg>) -> Option<usize> {
         let mut rest: VecDeque<Arg> = std::mem::take(args).into();
+        // The operand of the last `-C`/`--chdir`; `Some(None)` if it is missing.
+        let mut chdir: Option<Option<Arg>> = None;
         while let Some(arg) = rest.front() {
             let Some(t) = arg.as_str() else {
                 if arg.is_option() {
@@ -3041,19 +3046,16 @@ impl Walker<'_> {
                 "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" | "-" => 1,
                 "-u" | "--unset" => 2,
                 "-C" | "--chdir" => {
-                    inv.cwd = rest.get(1).and_then(|a| inv.path(a));
-                    if inv.cwd.is_none() {
-                        self.out.note("launcher-cwd");
-                    }
+                    chdir = Some(rest.get(1).cloned());
                     2
                 }
                 _ if t.starts_with("--chdir=") => {
-                    inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
+                    chdir = Some(Some(Arg::lit(&t["--chdir=".len()..])));
                     1
                 }
                 _ if t.starts_with("--unset=") => 1,
                 _ if t.starts_with("-C") && t.len() > 2 => {
-                    inv.cwd = inv.path(&Arg::lit(&t[2..]));
+                    chdir = Some(Some(Arg::lit(&t[2..])));
                     1
                 }
                 _ if t.starts_with('-') && t.len() > 1 => {
@@ -3065,7 +3067,7 @@ impl Walker<'_> {
                             .chars()
                             .all(|c| matches!(c, 'i' | '0' | 'v'))
                     {
-                        inv.cwd = rest.get(1).and_then(|a| inv.path(a));
+                        chdir = Some(rest.get(1).cloned());
                         2
                     } else {
                         return None;
@@ -3078,6 +3080,12 @@ impl Walker<'_> {
                 _ => break,
             };
             rest.drain(..used.min(rest.len()));
+        }
+        if let Some(operand) = chdir {
+            inv.cwd = operand.and_then(|a| inv.path(&a));
+            if inv.cwd.is_none() {
+                self.out.note("launcher-cwd");
+            }
         }
         *args = rest.into();
         Some(0)

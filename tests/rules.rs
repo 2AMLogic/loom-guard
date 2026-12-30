@@ -555,6 +555,78 @@ fn chained_env_split_strings() {
     }
 }
 
+/// loom-guard#200: one `env` applies only its last `-C`/`--chdir`, against the
+/// cwd it started in.
+#[test]
+fn env_applies_only_its_last_chdir() {
+    let rm = cat(&["rm -r", "f ."]);
+    let spell = |dir: &str| {
+        [
+            format!("-C {dir}"),
+            format!("--chdir {dir}"),
+            format!("--chdir={dir}"),
+            format!("-C{dir}"),
+            format!("-iC {dir}"),
+            format!("-S '-C {dir}'"),
+        ]
+    };
+    // The last operand is relative: earlier ones do not matter, resolvable or
+    // not.
+    for first in spell("/tmp")
+        .into_iter()
+        .chain(spell("sub"))
+        .chain(["-C \"$X\"".to_owned()])
+    {
+        for last in spell(".") {
+            let cmd = format!("env {first} {last} {rm}");
+            let v = eval_in(&cmd, REPO);
+            assert_eq!(v.decision, Decision::Deny, "{cmd:?}: {v:?}");
+            assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{cmd:?}: {v:?}");
+        }
+    }
+    let plain = eval_in(&rm, "/tmp");
+    for first in spell(REPO) {
+        for last in spell(".") {
+            let cmd = format!("env {first} {last} {rm}");
+            let v = eval_in(&cmd, "/tmp");
+            assert_eq!(v.decision, plain.decision, "{cmd:?}: {v:?}");
+            assert_eq!(v.rule, plain.rule, "{cmd:?}: {v:?}");
+        }
+    }
+    // The last operand is unresolved: so is the cwd. An attached unknown word
+    // is an unknown option, so only the separate spellings are here.
+    for last in ["-C \"$X\"", "--chdir \"$X\"", "-iC \"$X\""] {
+        let cmd = format!("env -C {REPO} {last} {rm}");
+        let v = eval_in(&cmd, REPO);
+        assert_eq!(v.decision, Decision::Allow, "{cmd:?}: {v:?}");
+        assert_eq!(v.parse, ParseStatus::Unresolved, "{cmd:?}: {v:?}");
+        assert!(v.unresolved.contains(&"launcher-cwd"), "{cmd:?}: {v:?}");
+    }
+    // Separate `env` processes still compose.
+    let nested = format!("env -C .. env -C .. {rm}");
+    let v = eval_in(&nested, &format!("{REPO}/a/b"));
+    assert_eq!(v.rule, Some("catastrophic:rm-repo"), "{nested:?}: {v:?}");
+}
+
+/// loom-guard#200: a long run of relative `-C` is not joined up, and the
+/// command after it is still judged. Joining each one takes several seconds per
+/// spelling at this length in a release build, and far longer in this one.
+#[test]
+fn repeated_env_chdir_is_linear() {
+    const N: usize = 20_000;
+    let rm = cat(&["rm -r", "f /"]);
+    let start = std::time::Instant::now();
+    for unit in ["-C a ", "-Ca ", "--chdir=a ", "--chdir a ", "-iC a "] {
+        let padding = unit.repeat(N);
+        denied_by(&format!("env {padding}{rm}"), "catastrophic:rm-root");
+        let v = eval(&format!("env {padding}x"));
+        assert_eq!(v.decision, Decision::Allow, "{v:?}");
+        assert_eq!(v.parse, ParseStatus::Understood, "{v:?}");
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
 /// loom-guard#194: a command name looked up at run time stays unresolved; the
 /// lookup inside the substitution is still walked.
 #[test]
