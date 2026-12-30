@@ -581,6 +581,43 @@ fn word_parts(raw: &str, context: Option<DoubleQuotedTextKind>) -> Option<Vec<Pa
     Some(out)
 }
 
+/// The literal text `raw` starts with, if it is certain to expand to exactly
+/// one word even though its value is unknown. `None` if it might not: an
+/// unquoted expansion, glob or brace, or a quoted one that can splat.
+pub fn one_word_prefix(raw: &str) -> Option<String> {
+    let mut prefix = String::new();
+    let mut known = true;
+    for p in word::parse(raw, &options()).ok()? {
+        let inner = match &p.piece {
+            WordPiece::Text(t) if t.contains(['*', '?', '[', '{']) => return None,
+            WordPiece::Text(_)
+            | WordPiece::SingleQuotedText(_)
+            | WordPiece::AnsiCQuotedText(_)
+            | WordPiece::EscapeSequence(_)
+            | WordPiece::TildeExpansion(_) => std::slice::from_ref(&p),
+            WordPiece::DoubleQuotedSequence(v) | WordPiece::GettextDoubleQuotedSequence(v) => {
+                v.as_slice()
+            }
+            _ => return None,
+        };
+        for q in inner {
+            // `"$@"`, `"${a[@]}"` and indirect `"${!x}"` can be many words.
+            if matches!(q.piece, WordPiece::ParameterExpansion(_))
+                && raw.get(q.start_index..q.end_index)?.contains(['@', '!'])
+            {
+                return None;
+            }
+            let mut piece = Vec::new();
+            pieces_into(std::slice::from_ref(q), None, &mut piece);
+            match piece.as_slice() {
+                [Part::Lit { text, .. }] if known => prefix.push_str(text),
+                _ => known = false,
+            }
+        }
+    }
+    Some(prefix)
+}
+
 fn mk_word(raw: &str) -> Word {
     Word {
         raw: raw.to_owned(),

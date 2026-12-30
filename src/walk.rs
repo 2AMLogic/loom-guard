@@ -3273,10 +3273,21 @@ impl Walker<'_> {
     ///
     /// Words are taken from the front of a queue, so a rewrite never shifts
     /// the words after it and repeating `-S` stays linear (loom-guard#198).
+    ///
+    /// Only the last `-C`/`--chdir` counts, against the cwd `env` started in,
+    /// so it is resolved once, after the options (loom-guard#200).
     fn peel_env(&mut self, inv: &mut Invocation, args: &mut Vec<Arg>) -> Option<usize> {
         let mut rest: VecDeque<Arg> = std::mem::take(args).into();
+        // The operand of the last `-C`/`--chdir`; `Some(None)` if it is missing.
+        let mut chdir: Option<Option<Arg>> = None;
         while let Some(arg) = rest.front() {
             let Some(t) = arg.as_str() else {
+                // A directory attached to its option is still one operand
+                // when its value is unknown: a later one supersedes it.
+                if is_attached_env_chdir(arg) {
+                    chdir = Some(rest.pop_front());
+                    continue;
+                }
                 if arg.is_option() {
                     self.out.note("launcher-option");
                     return None;
@@ -3320,14 +3331,11 @@ impl Walker<'_> {
                     2
                 }
                 "-C" | "--chdir" => {
-                    inv.cwd = rest.get(1).and_then(|a| inv.path(a));
-                    if inv.cwd.is_none() {
-                        self.out.note("launcher-cwd");
-                    }
+                    chdir = Some(rest.get(1).cloned());
                     2
                 }
                 _ if t.starts_with("--chdir=") => {
-                    inv.cwd = inv.path(&Arg::lit(&t["--chdir=".len()..]));
+                    chdir = Some(Some(Arg::lit(&t["--chdir=".len()..])));
                     1
                 }
                 _ if t.starts_with("--unset=") || t.starts_with("-u") => {
@@ -3335,7 +3343,7 @@ impl Walker<'_> {
                     1
                 }
                 _ if t.starts_with("-C") && t.len() > 2 => {
-                    inv.cwd = inv.path(&Arg::lit(&t[2..]));
+                    chdir = Some(Some(Arg::lit(&t[2..])));
                     1
                 }
                 _ if t.starts_with('-') && t.len() > 1 => {
@@ -3349,7 +3357,7 @@ impl Walker<'_> {
                         inv.clear_env(None);
                     }
                     if flags.ends_with('C') {
-                        inv.cwd = rest.get(1).and_then(|a| inv.path(a));
+                        chdir = Some(rest.get(1).cloned());
                         2
                     } else {
                         1
@@ -3362,6 +3370,12 @@ impl Walker<'_> {
                 _ => break,
             };
             rest.drain(..used.min(rest.len()));
+        }
+        if let Some(operand) = chdir {
+            inv.cwd = operand.and_then(|a| inv.path(&a));
+            if inv.cwd.is_none() {
+                self.out.note("launcher-cwd");
+            }
         }
         *args = rest.into();
         Some(0)
@@ -3632,6 +3646,13 @@ fn launcher_name(n: &str) -> &'static str {
         "xargs" => "xargs",
         _ => "launcher",
     }
+}
+
+/// Whether the unresolved word `a` is certainly one `--chdir=…` or `-C…`
+/// operand. `-C"$X"` is not: with `X` empty, `env` takes the next word.
+fn is_attached_env_chdir(a: &Arg) -> bool {
+    parse::one_word_prefix(&a.raw)
+        .is_some_and(|p| p.starts_with("--chdir=") || (p.starts_with("-C") && p.len() > 2))
 }
 
 /// Whether `a` is `env`'s split-string option: `-S` (alone or ending a flag
@@ -4458,6 +4479,15 @@ mod tests {
         assert!(i.assign("FOO").is_some_and(|a| a.is("1")));
         let w = run("X=\"timeout 5\"; $X git commit", "/s");
         assert_eq!(w.invocations[0].name(), Some("git"));
+    }
+
+    #[test]
+    fn clustered_env_chdir_clears_env_and_uses_the_last_directory() {
+        let w = run("FOO=before env -C first -iC last pwd", "/start");
+        let inv = &w.invocations[0];
+        assert_eq!(inv.name(), Some("pwd"));
+        assert!(inv.assign("FOO").is_none());
+        assert_eq!(inv.cwd.as_deref(), Some("/start/last"));
     }
 
     #[test]
