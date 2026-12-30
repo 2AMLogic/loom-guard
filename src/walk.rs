@@ -883,8 +883,23 @@ fn leaves_loop_early(node: &Node) -> bool {
     }
 }
 
-/// Walk a parsed program from `cwd` (absolute) with `home`, and `shell` the
-/// inherited `$SHELL` where the caller knows it. `exists` tells
+/// What the command's shell takes from the environment it starts in, where
+/// the caller knows it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Inherited<'a> {
+    /// `$SHELL`.
+    pub shell: Option<&'a str>,
+    /// `$BASHOPTS`: the options Bash turns on at startup.
+    pub bashopts: Option<&'a str>,
+}
+
+/// Whether a `BASHOPTS` value turns extglob on in a Bash that imports it.
+fn names_extglob(bashopts: &str) -> bool {
+    bashopts.split(':').any(|name| name == "extglob")
+}
+
+/// Walk a parsed program from `cwd` (absolute) with `home` and what the shell
+/// `inherited`. `exists` tells
 /// whether a path exists (a `cd` to a missing directory fails), and
 /// `enterable` whether it is a directory the process can enter (a `cd` to
 /// any other path that exists fails too). `physical` resolves the symlinks
@@ -894,12 +909,12 @@ pub fn walk(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
-    shell: Option<&str>,
+    inherited: Inherited,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> Walk {
-    walk_flow(root, cwd, home, shell, exists, enterable, physical).0
+    walk_flow(root, cwd, home, inherited, exists, enterable, physical).0
 }
 
 /// [`walk`], also returning where control leaves the program.
@@ -907,19 +922,23 @@ fn walk_flow(
     root: &Node,
     cwd: Option<&str>,
     home: Option<&str>,
-    shell: Option<&str>,
+    inherited: Inherited,
     exists: &dyn Fn(&str) -> bool,
     enterable: &dyn Fn(&str) -> bool,
     physical: &dyn Fn(&str) -> String,
 ) -> (Walk, Flow) {
     let mut scope = Scope {
         cwd: cwd.map(repo::normalize),
-        inherited_shell: shell.map(str::to_owned),
+        inherited_shell: inherited.shell.map(str::to_owned),
         ..Scope::default()
     };
     if let Some(h) = home {
         scope.vars.insert("HOME".to_owned(), h.to_owned());
     }
+    // An inherited BASHOPTS stays exported, so a child Bash imports it too.
+    scope.exported_bashopts = inherited.bashopts.map(names_extglob);
+    scope.may_extglob = scope.exported_bashopts == Some(true);
+    let read_with_extglob = scope.may_extglob;
     let mut w = Walker {
         out: Walk::default(),
         depth: 0,
@@ -932,7 +951,7 @@ fn walk_flow(
         missing_cd: false,
         last_missing: None,
         frames: 0,
-        read_with_extglob: false,
+        read_with_extglob,
     };
     let flow = w.node(root, &mut scope, None);
     (w.out, flow)
@@ -2793,11 +2812,7 @@ impl Walker<'_> {
         let args = inv.args();
         let bash = inv.name() == Some("bash");
         let bashopts = match inv.assign("BASHOPTS") {
-            Some(value) => Some(
-                value
-                    .as_str()
-                    .is_none_or(|options| options.split(':').any(|name| name == "extglob")),
-            ),
+            Some(value) => Some(value.as_str().is_none_or(names_extglob)),
             None if inv.clears_bashopts => None,
             None => sc.exported_bashopts,
         };
@@ -3953,7 +3968,7 @@ mod tests {
             &parse::parse_program(src).unwrap(),
             Some(cwd),
             Some("/home/u"),
-            None,
+            Inherited::default(),
             &exists,
             &enterable,
             &|p: &str| p.to_owned(),
@@ -4015,7 +4030,7 @@ mod tests {
             &parse::parse_program(src).unwrap(),
             Some("/s"),
             Some("/home/u"),
-            None,
+            Inherited::default(),
             &exists,
             &enterable,
             &|p: &str| p.to_owned(),

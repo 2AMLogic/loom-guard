@@ -14,8 +14,8 @@ its GitHub Release notes, so a tag cannot be released without one.
   `function name { … }` definitions. Extended glob arguments and case
   patterns keep their glob meaning. The whole command must parse with
   extglob off before the guard judges the subshell. If extglob may be on,
-  including through an exported `BASHOPTS` in a child Bash, the guard
-  records the compact command as unresolved
+  including through a `BASHOPTS` the hook inherits or one exported to a
+  child Bash, the guard records the compact command as unresolved
   ([#190](https://github.com/2AMLogic/loom-guard/issues/190)).
 - Here-strings and here-documents on numbered file descriptors keep their
   input available to commands inside a redirected group. A command reads
