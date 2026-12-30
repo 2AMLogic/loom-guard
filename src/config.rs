@@ -159,29 +159,27 @@ impl Config {
             .into_iter()
             .filter_map(|j| j.get("guards"))
             .collect();
-        let setting = |key: &str| guards.iter().find_map(|g| g.get(key));
         let get_env = |loom: &str, repo: &str| env(repo).or_else(|| env(loom));
         let mut enabled = HashMap::new();
         for f in Family::ALL {
             let (key, loom, repo, default) = f.keys();
             let from_env = get_env(loom, repo).and_then(|v| parse_toggle(f, &v));
-            let from_json = setting(key).and_then(|v| match v {
+            // Parse inside the search: an unrecognised value must not shadow
+            // a lower source.
+            let from_json = guards.iter().find_map(|g| match g.get(key)? {
                 Value::Bool(b) => Some(*b),
                 Value::String(s) => parse_toggle(f, s),
                 _ => None,
             });
             enabled.insert(f, from_env.or(from_json).unwrap_or(default));
         }
-        let force_raw = get_env("LOOM_FORCE_SCOPE", "REPO_FORCE_SCOPE").or_else(|| {
-            setting("forceScope")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-        let force_scope = match force_raw.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            Some("protected") => ForceScope::Protected,
-            Some("off" | "0" | "false" | "no") => ForceScope::Off,
-            _ => ForceScope::All,
-        };
+        let force_scope = match get_env("LOOM_FORCE_SCOPE", "REPO_FORCE_SCOPE") {
+            Some(v) => parse_force_scope(&v),
+            None => guards
+                .iter()
+                .find_map(|g| parse_force_scope(g.get("forceScope")?.as_str()?)),
+        }
+        .unwrap_or(ForceScope::All);
         let mut modes = HashMap::new();
         // Overlay individual rule ids, from lowest to highest priority.
         for m in guards
@@ -222,6 +220,15 @@ pub fn env_suffix(id: &str) -> String {
             }
         })
         .collect()
+}
+
+fn parse_force_scope(v: &str) -> Option<ForceScope> {
+    match v.to_ascii_lowercase().as_str() {
+        "all" => Some(ForceScope::All),
+        "protected" => Some(ForceScope::Protected),
+        "off" | "0" | "false" | "no" => Some(ForceScope::Off),
+        _ => None,
+    }
 }
 
 fn parse_toggle(f: Family, v: &str) -> Option<bool> {

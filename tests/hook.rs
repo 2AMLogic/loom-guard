@@ -574,7 +574,8 @@ fn standalone_config_precedence() {
         ask,
     ];
     assert_eq!(check(command, &env)["matches"], json!([]));
-    assert_eq!(check(&["rm -r", "f /"].concat(), &[])["decision"], "deny");
+    let wipe = ["rm -r", "f /"].concat();
+    assert_eq!(check(&wipe, &[])["decision"], "deny");
 
     // The default hook uses the process cwd when the payload omits it.
     let (status, stdout) = run_input(
@@ -584,6 +585,23 @@ fn standalone_config_precedence() {
     assert_eq!(status, 0);
     let hook: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(hook["hookSpecificOutput"]["permissionDecision"], "ask");
+
+    // A value that is not a recognised setting does not shadow a lower source.
+    write_guards(&repo, COPY, json!({}));
+    write_guards(&repo, LOOM, json!({"reversibleGh": true, "forceScope": "off"}));
+    for junk in [
+        json!(null),
+        json!(7),
+        json!("nonsense"),
+        json!([false]),
+        json!({}),
+    ] {
+        write_guards(&repo, LINKED, json!({"reversibleGh": junk, "forceScope": junk}));
+        let v = check("gh pr close 42", &[ask]);
+        assert_eq!(v["decision"], "ask", "{junk}: {v}");
+        let v = check("git push --force origin topic", &[]);
+        assert_eq!(v["matches"], json!([]), "{junk}: {v}");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

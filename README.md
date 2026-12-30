@@ -114,8 +114,10 @@ Paths are relative to the Git checkout containing the hook cwd. For each
 path, a linked worktree uses its own file if it parses, otherwise it tries
 that path in the primary checkout. A local file shadows the primary copy at
 the same path even if it contains no guard keys. Across paths, a missing key
-falls through and an explicit `false` wins. Missing, unreadable and invalid
-JSON files are skipped. Outside a checkout only environment and defaults apply.
+falls through and an explicit `false` wins. A family switch or `forceScope`
+value that is not recognised (such as `null` or a number) also falls through.
+`rmScope` is the exception for strings: any string other than an opt-out keeps
+it on. Missing, unreadable and invalid JSON files are skipped. Outside a checkout only environment and defaults apply.
 
 The family toggles and force scope use these environment suffixes with
 either the `REPO_` or `LOOM_` prefix.
