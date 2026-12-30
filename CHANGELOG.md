@@ -7,6 +7,21 @@ its GitHub Release notes, so a tag cannot be released without one.
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Standalone integration
+
+- Both hook modes now read the linked and copy Repo Skills configs before
+  the legacy Loom config, with per-key precedence, worktree-to-primary
+  fallback and environment overrides. The project config supplies
+  `primaryCheckoutMutation` and `gitReadTree`. See the README for supported
+  settings, per-rule enforcement and policies that still need Bash.
+- Wrappers can request `loom-guard --verdict` schema version 1. A successful
+  evaluation emits one JSON object. Accept an allow only with an understood
+  parse and compatible policy. Missing or malformed hook input and evaluation
+  failures give an unsuccessful exit in this mode.
+  [#195](https://github.com/2AMLogic/loom-guard/issues/195)
+
 ### Fixed
 
 - The guard checks the body of a compact negated subshell (`!(…)`) in

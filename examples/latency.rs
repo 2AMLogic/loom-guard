@@ -52,6 +52,8 @@ fn build_fixture(fx: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir.join("src"))?;
         std::fs::create_dir_all(&gd)?;
         std::fs::write(gd.join("HEAD"), format!("ref: refs/heads/feature/{wt}\n"))?;
+        std::fs::write(gd.join("commondir"), "../..\n")?;
+        std::fs::write(gd.join("gitdir"), format!("{}\n", dir.join(".git").display()))?;
         std::fs::write(dir.join(".git"), format!("gitdir: {}\n", gd.display()))?;
     }
     std::fs::create_dir_all(fx.join("out"))?;

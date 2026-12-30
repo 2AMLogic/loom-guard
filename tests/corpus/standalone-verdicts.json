@@ -1,0 +1,7 @@
+[
+  {"command": "pwd", "decision": "allow", "parse": "understood"},
+  {"command": "gh pr close 42", "decision": "ask", "parse": "understood"},
+  {"command": "git read-tree HEAD", "decision": "deny", "parse": "understood"},
+  {"command": "cd \"$unknown_dir\"", "decision": "allow", "parse": "unresolved"},
+  {"command": "echo 'unterminated", "decision": "allow", "parse": "failed"}
+]
