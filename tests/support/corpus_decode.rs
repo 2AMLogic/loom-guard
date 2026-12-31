@@ -1,12 +1,65 @@
-//! `gc_decode`: the `{{NAME}}` tokens of the parity corpus, shared by the
-//! parity test (`tests/corpus.rs`) and the latency example
-//! (`examples/latency.rs`). Both read the same committed rows, so a change to
-//! the grammar lands here once.
+//! The parity corpus format: its TSV rows ([`rows`]) and their `{{NAME}}`
+//! tokens ([`decode`], Loom's `gc_decode`), shared by the parity test
+//! (`tests/corpus.rs`) and the latency example (`examples/latency.rs`). Both
+//! read the same committed rows, so a change to the columns or the grammar
+//! lands here once.
 //!
-//! Each caller supplies where the fixture-path tokens (`PLAIN`, `REPO`, `WT`,
-//! `PEER`, `OUT`, `GONE`, `HOME`) resolve: the test against the fixture tree
-//! it simulates, the example against the one it builds on disk. Every other
-//! token decodes the same for both.
+//! For [`decode`], each caller supplies where the fixture-path tokens
+//! (`PLAIN`, `REPO`, `WT`, `PEER`, `OUT`, `GONE`, `HOME`) resolve: the test
+//! against the fixture tree it simulates, the example against the one it
+//! builds on disk. Every other token decodes the same for both.
+
+/// One data row of the corpus, its fields borrowed from the text and still
+/// encoded. A field the line is too short to hold is empty, except
+/// `cmd_raw`.
+// The latency example reads only some of the columns.
+#[allow(dead_code)]
+pub struct Row<'a> {
+    /// The physical line number in the file, from 1.
+    pub line: usize,
+    pub expect: &'a str,
+    pub area: &'a str,
+    /// `None` when the line has no command column, which is not the same as
+    /// an empty command.
+    pub cmd_raw: Option<&'a str>,
+    pub mounts: &'a str,
+    pub cwd: &'a str,
+    pub env: &'a str,
+    pub status: &'a str,
+    pub source: &'a str,
+    pub config: &'a str,
+}
+
+/// The data rows of the corpus `text`, in file order: every line that is
+/// neither blank nor a `#` comment.
+pub fn rows(text: &str) -> impl Iterator<Item = Row<'_>> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|(n, line)| {
+            // Columns by position. The ninth (notes) and any after the tenth
+            // are not read.
+            let mut f = line.split('\t');
+            let expect = f.next().unwrap_or("");
+            let area = f.next().unwrap_or("");
+            let cmd_raw = f.next();
+            let mut next = || f.next().unwrap_or("");
+            let [mounts, cwd, env, status, source, _notes, config] =
+                std::array::from_fn(|_| next());
+            Row {
+                line: n + 1,
+                expect,
+                area,
+                cmd_raw,
+                mounts,
+                cwd,
+                env,
+                status,
+                source,
+                config,
+            }
+        })
+}
 
 /// Decodes `s`, with `fixture` resolving a fixture-path token to its path.
 /// `None` on an unknown token, a bad `X:` byte or a token left open.

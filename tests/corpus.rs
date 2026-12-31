@@ -37,6 +37,7 @@ use loom_guard::{
 
 #[path = "support/corpus_decode.rs"]
 mod corpus_decode;
+use corpus_decode::Row;
 
 const FIX: &str = "/var/tmp/guard-corpus.fx";
 const HOME: &str = "/home/agent";
@@ -276,42 +277,32 @@ fn decode_tokens() {
     }
 }
 
-struct Row {
-    line: usize,
-    expect: String,
-    area: String,
-    cmd_raw: String,
-    mounts: String,
-    cwd: String,
-    env: String,
-    status: String,
-    source: String,
-    config: String,
+/// The row reader, pinned on a synthetic corpus: what is skipped, where each
+/// column lands and what a short line holds.
+#[test]
+fn row_fields() {
+    let text = "# comment\n\n \t \n0\t1\t2\t3\t4\t5\t6\t7\t8\t9\t10\r\ndeny\tcore\ndeny\tcore\t\n";
+    let rows: Vec<Row> = corpus_decode::rows(text).collect();
+    let r = &rows[0];
+    assert_eq!(
+        [r.expect, r.area, r.mounts, r.cwd, r.env, r.status, r.source, r.config],
+        ["0", "1", "3", "4", "5", "6", "7", "9"]
+    );
+    assert_eq!(
+        rows.iter().map(|r| (r.line, r.cmd_raw)).collect::<Vec<_>>(),
+        [(4, Some("2")), (5, None), (6, Some(""))]
+    );
+    assert_eq!((rows[1].area, rows[1].cwd, rows[1].config), ("core", "", ""));
 }
 
-fn rows() -> Vec<Row> {
-    let text = include_str!("corpus/guard-engine-compat-corpus.tsv");
-    let mut v = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let f: Vec<&str> = line.split('\t').collect();
-        let get = |i: usize| f.get(i).copied().unwrap_or("").to_owned();
-        v.push(Row {
-            line: n + 1,
-            expect: get(0),
-            area: get(1),
-            cmd_raw: get(2),
-            mounts: get(3),
-            cwd: get(4),
-            env: get(5),
-            status: get(6),
-            source: get(7),
-            config: get(9),
-        });
-    }
-    v
+fn rows() -> Vec<Row<'static>> {
+    corpus_decode::rows(include_str!("corpus/guard-engine-compat-corpus.tsv")).collect()
+}
+
+/// The command column as this harness reads it: a row without one is read as
+/// an empty command.
+fn command<'a>(row: &Row<'a>) -> &'a str {
+    row.cmd_raw.unwrap_or("")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -367,7 +358,7 @@ fn classify(row: &Row, got: Decision, would: Option<Decision>, parse: ParseStatu
     if row.expect == "any" || row.status == "pending-verdict" {
         return Class::ReportOnly;
     }
-    let expect = match row.expect.as_str() {
+    let expect = match row.expect {
         "allow" => Decision::Allow,
         "ask" => Decision::Ask,
         _ => Decision::Deny,
@@ -390,7 +381,7 @@ fn classify(row: &Row, got: Decision, would: Option<Decision>, parse: ParseStatu
         Some(w) if w == expect => Class::AgreeWould,
         Some(_) => Class::ByDesignWouldDiffers,
         None if parse != ParseStatus::Understood => Class::ByDesignUnresolved,
-        None if not_ported(&row.area) => Class::ByDesignNotPorted,
+        None if not_ported(row.area) => Class::ByDesignNotPorted,
         None => Class::GapMissed,
     }
 }
@@ -465,12 +456,12 @@ struct RowKey {
 impl RowKey {
     fn of(row: &Row) -> Self {
         RowKey {
-            source: row.source.clone(),
-            cmd_raw: row.cmd_raw.clone(),
-            mounts: row.mounts.clone(),
-            cwd: row.cwd.clone(),
-            env: row.env.clone(),
-            config: config_key(&row.config),
+            source: row.source.to_owned(),
+            cmd_raw: command(row).to_owned(),
+            mounts: row.mounts.to_owned(),
+            cwd: row.cwd.to_owned(),
+            env: row.env.to_owned(),
+            config: config_key(row.config),
         }
     }
 
@@ -585,7 +576,7 @@ fn disposition_problems<'a>(outcomes: &'a [Outcome], entries: &[Entry]) -> Vec<S
                      <disposition>\t{}\t<reason>",
                     o.row.line,
                     o.row.area,
-                    o.row.cmd_raw,
+                    command(o.row),
                     key.text()
                 ));
             }
@@ -621,7 +612,7 @@ fn disposition_problems<'a>(outcomes: &'a [Outcome], entries: &[Entry]) -> Vec<S
 }
 
 struct Outcome<'a> {
-    row: &'a Row,
+    row: &'a Row<'a>,
     class: Class,
     got: Decision,
     rule: Option<&'static str>,
@@ -640,9 +631,9 @@ fn run(row: &Row, command: String, probe: &Fixture) -> Verdict {
         }
     }
     let json: Option<serde_json::Value> =
-        (!row.config.is_empty()).then(|| serde_json::from_str(&row.config).expect("config json"));
+        (!row.config.is_empty()).then(|| serde_json::from_str(row.config).expect("config json"));
     let cfg = Config::resolve(|k| env.get(k).cloned(), json.as_ref());
-    let cwd = match row.cwd.as_str() {
+    let cwd = match row.cwd {
         "main-checkout" => repo(),
         "worktree" => wt(),
         "peer-worktree" => peer(),
@@ -668,7 +659,7 @@ fn evaluate<'a>(rows: &'a [Row], probe: &Fixture) -> (Vec<Outcome<'a>>, usize, u
         .iter()
         .map(|row| {
             let cmd =
-                decode(&row.cmd_raw).unwrap_or_else(|| panic!("line {}: bad token", row.line));
+                decode(command(row)).unwrap_or_else(|| panic!("line {}: bad token", row.line));
             let v = run(row, cmd, probe);
             let class = classify(row, v.decision, v.would, v.parse);
             Outcome {
@@ -794,7 +785,7 @@ fn render(outcomes: &[Outcome], agree: usize, judged: usize, entries: &[Entry]) 
     let mut areas: BTreeMap<&str, BTreeMap<Class, usize>> = BTreeMap::new();
     for o in outcomes {
         *areas
-            .entry(o.row.area.as_str())
+            .entry(o.row.area)
             .or_default()
             .entry(o.class)
             .or_default() += 1;
@@ -924,12 +915,12 @@ fn report_row(o: &Outcome, extra: Option<&str>) -> String {
         if o.row.source.is_empty() {
             "-"
         } else {
-            o.row.source.as_str()
+            o.row.source
         },
         if o.row.cwd.is_empty() {
             "plain"
         } else {
-            o.row.cwd.as_str()
+            o.row.cwd
         },
         if o.row.mounts.is_empty() {
             String::new()
@@ -943,7 +934,7 @@ fn report_row(o: &Outcome, extra: Option<&str>) -> String {
         o.parse,
         o.unresolved.join(" "),
         extra.map_or(String::new(), |e| format!(" {e} |")),
-        cell(&o.row.cmd_raw),
+        cell(command(o.row)),
     )
 }
 
@@ -1172,7 +1163,7 @@ fn committed_corpus_holds_no_literal_catastrophic_spelling() {
     }
     let probe = Fixture::new();
     for row in rows() {
-        let Some(cmd) = decode_with(&row.cmd_raw, true) else {
+        let Some(cmd) = decode_with(command(&row), true) else {
             continue;
         };
         let v = run(&row, cmd, &probe);
@@ -1216,21 +1207,9 @@ fn literal_catastrophic_check_catches_a_raw_row() {
     ] {
         assert!(literal_catastrophic(&raw).is_some(), "{raw}");
     }
-    let row = |cmd: &str| Row {
-        line: 0,
-        expect: "deny".into(),
-        area: "catastrophic".into(),
-        cmd_raw: cmd.into(),
-        mounts: String::new(),
-        cwd: String::new(),
-        env: String::new(),
-        status: String::new(),
-        source: String::new(),
-        config: String::new(),
-    };
     let probe = Fixture::new();
     let trips = |cmd: &str| {
-        let v = run(&row(cmd), decode_with(cmd, true).unwrap(), &probe);
+        let v = run(&test_row(0, cmd, "", "", ""), decode_with(cmd, true).unwrap(), &probe);
         v.matches.iter().any(|m| m.tier == Tier::Catastrophic)
     };
     assert!(trips(&rf));
@@ -1253,18 +1232,18 @@ fn literal_catastrophic_check_catches_a_raw_row() {
 
 /// A corpus row for a test: the fields that tell rows apart are given, the
 /// rest are empty.
-fn test_row(line: usize, cmd: &str, cwd: &str, env: &str, config: &str) -> Row {
+fn test_row<'a>(line: usize, cmd: &'a str, cwd: &'a str, env: &'a str, config: &'a str) -> Row<'a> {
     Row {
         line,
-        expect: "deny".into(),
-        area: "test".into(),
-        cmd_raw: cmd.into(),
-        mounts: String::new(),
-        cwd: cwd.into(),
-        env: env.into(),
-        status: String::new(),
-        source: String::new(),
-        config: config.into(),
+        expect: "deny",
+        area: "test",
+        cmd_raw: Some(cmd),
+        mounts: "",
+        cwd,
+        env,
+        status: "",
+        source: "",
+        config,
     }
 }
 
@@ -1273,11 +1252,11 @@ fn test_line(disposition: &str, row: &Row, reason: &str) -> String {
     format!(
         "{disposition}\t{}\t{}\t{}\t{}\t{}\t{}\t{reason}",
         row.source,
-        row.cmd_raw,
+        command(row),
         row.mounts,
         row.cwd,
         row.env,
-        config_key(&row.config)
+        config_key(row.config)
     )
 }
 
@@ -1286,7 +1265,7 @@ fn test_entries(lines: &[String]) -> Vec<Entry> {
 }
 
 /// `row` classified `class`: what [`evaluate`] returns, minus the verdict.
-fn test_outcome(row: &Row, class: Class) -> Outcome<'_> {
+fn test_outcome<'a>(row: &'a Row<'a>, class: Class) -> Outcome<'a> {
     Outcome {
         row,
         class,
@@ -1299,7 +1278,7 @@ fn test_outcome(row: &Row, class: Class) -> Outcome<'_> {
 }
 
 /// `row` as a missed gap: allowed, understood, no rule firing.
-fn test_gap(row: &Row) -> Outcome<'_> {
+fn test_gap<'a>(row: &'a Row<'a>) -> Outcome<'a> {
     test_outcome(row, Class::GapMissed)
 }
 
@@ -1438,19 +1417,19 @@ fn an_entry_covers_only_the_rows_with_its_key() {
     for field in ["cwd", "env", "config", "source", "mounts", "command"] {
         let mut other = test_row(2, "cargo clean", "", "", "");
         match field {
-            "cwd" => other.cwd = "main-checkout".into(),
-            "env" => other.env = "LOOM_GUARD_CARGO_CLEAN=1".into(),
-            "config" => other.config = r#"{"guards":{"cargoCleanScope":false}}"#.into(),
-            "source" => other.source = "loom-guard#130".into(),
-            "mounts" => other.mounts = "tmp-tmpfs".into(),
-            "command" => other.cmd_raw = "cargo test".into(),
+            "cwd" => other.cwd = "main-checkout",
+            "env" => other.env = "LOOM_GUARD_CARGO_CLEAN=1",
+            "config" => other.config = r#"{"guards":{"cargoCleanScope":false}}"#,
+            "source" => other.source = "loom-guard#130",
+            "mounts" => other.mounts = "tmp-tmpfs",
+            "command" => other.cmd_raw = Some("cargo test"),
             _ => unreachable!(),
         }
         let problems = disposition_problems(&[test_gap(&base), test_gap(&other)], &entries);
         assert_eq!(problems.len(), 1, "{field}: {}", problems.join("\n"));
         assert!(
             problems[0]
-                .contains(&format!("corpus line 2 (test): no entry for `{}`", other.cmd_raw)),
+                .contains(&format!("corpus line 2 (test): no entry for `{}`", command(&other))),
             "{field}: {}",
             problems[0]
         );
@@ -1459,8 +1438,8 @@ fn an_entry_covers_only_the_rows_with_its_key() {
     // and `status`. One entry covers both, deliberately: it serves the gap
     // row, and it is not stale while that row is a gap.
     let mut twin = test_row(3, "cargo clean", "", "", "");
-    twin.expect = "any".into();
-    twin.status = "open-bug".into();
+    twin.expect = "any";
+    twin.status = "open-bug";
     let outcomes = [test_gap(&base), test_outcome(&twin, Class::ReportOnly)];
     assert!(disposition_problems(&outcomes, &entries).is_empty());
 }

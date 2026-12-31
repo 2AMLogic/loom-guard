@@ -108,15 +108,11 @@ fn main() {
     build_fixture(&fx).expect("fixture");
     let corpus = include_str!("../tests/corpus/guard-engine-compat-corpus.tsv");
     let mut cases = Vec::new();
-    for line in corpus.lines() {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let f: Vec<&str> = line.split('\t').collect();
-        let Some(cmd) = f.get(2).and_then(|c| decode(c, &fx)) else {
+    for row in corpus_decode::rows(corpus) {
+        let Some(cmd) = row.cmd_raw.and_then(|c| decode(c, &fx)) else {
             continue;
         };
-        let cwd = match f.get(4).copied().unwrap_or("") {
+        let cwd = match row.cwd {
             "main-checkout" => "repo",
             "worktree" => "repo/.loom/worktrees/issue-1",
             "peer-worktree" => "repo/.loom/worktrees/issue-2",
