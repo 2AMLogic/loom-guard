@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-31T01:15:13Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T08:00:26Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -75,12 +75,10 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#187**: Pass RepoProbe to the walker instead of three forwarding filesystem callbacks *(hermit)*
-- **#189**: Narrow Stdin::join to its two-input contract *(hermit)*
-- **#191**: Store Invocation's pipeline producers in one list instead of piped_from plus an overflow field *(hermit)*
-- **#192**: Share one parity corpus TSV reader between the test and latency benchmark *(hermit)*
-- **#201**: Remove the redundant cwd clone in the hook entry point *(hermit)*
-- **#204**: Build normalized paths without a temporary component vector *(hermit)*
+- **#187**: Pass RepoProbe to the walker instead of three forwarding filesystem callbacks *(hermit)* *(held)*
+- **#191**: Store Invocation's pipeline producers in one list instead of piped_from plus an overflow field *(hermit)* *(held)*
+- **#201**: Remove the redundant cwd clone in the hook entry point *(hermit)* *(held)*
+- **#210**: Inline the private options() wrapper around ParserOptions::default() *(hermit)*
 
 ## Epics
 
@@ -99,6 +97,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 7 |
-| Architect / Hermit proposals | 6 |
+| Architect / Hermit proposals | 4 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
