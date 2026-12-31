@@ -169,20 +169,17 @@ fn has_managed_worktrees(primary: &Path) -> bool {
 /// Lexical normalization of an absolute path: collapse `//`, `.` and `..`,
 /// drop a trailing slash. No symlink resolution.
 pub fn normalize(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+    // Relative paths gain a leading slash.
+    let mut out = String::with_capacity(path.len() + 1);
     for seg in path.split('/') {
         match seg {
             "" | "." => {}
-            ".." => {
-                parts.pop();
+            ".." => out.truncate(out.rfind('/').unwrap_or(0)),
+            _ => {
+                out.push('/');
+                out.push_str(seg);
             }
-            s => parts.push(s),
         }
-    }
-    let mut out = String::with_capacity(path.len());
-    for p in &parts {
-        out.push('/');
-        out.push_str(p);
     }
     if out.is_empty() {
         out.push('/');
@@ -255,6 +252,8 @@ mod tests {
 
     #[test]
     fn normalizes() {
+        assert_eq!(normalize(""), "/");
+        assert_eq!(normalize("café/東京/../étage"), "/café/étage");
         assert_eq!(normalize("/a//b/./c/.."), "/a/b");
         assert_eq!(normalize("/tmp/.."), "/");
         assert_eq!(normalize("/../../etc"), "/etc");
