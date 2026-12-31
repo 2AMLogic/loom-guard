@@ -10,6 +10,24 @@ _None yet._
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #209**: Narrow Stdin::join to two inputs
+- **PR #208**: Share one parity corpus TSV reader between the test and latency benchmark
+- **PR #207**: Build normalized paths in the output buffer
+- **Issue #189** (closed): Narrow Stdin::join to its two-input contract
+- **Issue #192** (closed): Share one parity corpus TSV reader between the test and latency benchmark
+- **Issue #204** (closed): Build normalized paths without a temporary component vector
+
+### 2026-12-30
+
+- **PR #205**: Carry resolved rules through hit collection
+- **PR #202**: Apply only the last env -C against env's starting cwd
+- **PR #193**: Judge a compact `!(cmd)` as a negated subshell
+- **Issue #160** (closed): Carry resolved rules through hit collection
+- **Issue #200** (closed): Repeated env -C chains directories: wrong verdicts and quadratic time in peel_env
+- **Issue #190** (closed): `!(cmd)` with no space is allowed, so catastrophic-tier rules miss a negated subshell
+
 ### 2026-12-29
 
 - **PR #199**: Rewrite env -S in linear time in peel_env (#198)
