@@ -117,16 +117,14 @@ impl Stdin {
         matches!(self, Self::Unknown | Self::Alternatives { unknown: true, .. })
     }
 
-    fn join(inputs: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
-        let mut inputs = inputs.into_iter();
-        let first = inputs.next()?;
+    fn join(first: Option<Self>, second: Option<Self>) -> Option<Self> {
         // Most joins leave stdin alone. Avoid collecting text in that case.
-        let Some(second) = inputs.find(|input| input != &first) else {
+        if first == second {
             return first;
-        };
+        }
         let mut texts = Vec::new();
         let mut unknown = false;
-        for input in [first, second].into_iter().chain(inputs) {
+        for input in [first, second] {
             unknown |= input.as_ref().is_none_or(Self::has_unknown);
             for text in input.iter().flat_map(Self::texts) {
                 if !texts.contains(text) {
@@ -165,7 +163,7 @@ impl InputBinding {
     }
 
     fn merge(mut self, other: Self) -> Self {
-        self.value = Stdin::join([self.value, other.value]);
+        self.value = Stdin::join(self.value, other.value);
         if self.producers.is_empty() {
             self.producers = other.producers;
         } else if !other.producers.is_empty() && self.producers != other.producers {
