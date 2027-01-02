@@ -249,12 +249,6 @@ pub struct FdVar {
     pub subscript: Option<Word>,
 }
 
-/// The parser normally reads Bash with extended globbing enabled, so that
-/// globs in arguments, patterns and assignments retain their word context.
-fn options() -> ParserOptions {
-    ParserOptions::default()
-}
-
 /// Parse a whole program under the UTF-8 reading of its here-document
 /// delimiters only; evaluation judges every reading, so this is for tests.
 #[cfg(test)]
@@ -266,7 +260,9 @@ pub(crate) fn parse_program(src: &str) -> Result<Node, String> {
 /// Parse a whole program whose here-document delimiters are already
 /// normalized. `Err` carries the parser's message.
 pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
-    let enabled = options();
+    // The parser normally reads Bash with extended globbing enabled, so that
+    // globs in arguments, patterns and assignments retain their word context.
+    let enabled = ParserOptions::default();
     let primary = parse_ast(src, &enabled);
     if !may_have_compact_negation(src) {
         let (p, blanked) = primary?;
@@ -280,7 +276,7 @@ pub(crate) fn parse_program_raw(src: &str) -> Result<Node, String> {
 
     let disabled = ParserOptions {
         enable_extended_globbing: false,
-        ..options()
+        ..ParserOptions::default()
     };
     if !src.contains('\n')
         || primary
@@ -572,8 +568,8 @@ pub fn parse_word(raw: &str) -> Option<Vec<Part>> {
 
 fn word_parts(raw: &str, context: Option<DoubleQuotedTextKind>) -> Option<Vec<Part>> {
     let pieces = match context {
-        Some(kind) => word::parse_double_quoted_text(raw, kind, &options()),
-        None => word::parse(raw, &options()),
+        Some(kind) => word::parse_double_quoted_text(raw, kind, &ParserOptions::default()),
+        None => word::parse(raw, &ParserOptions::default()),
     }
     .ok()?;
     let mut out = Vec::new();
@@ -587,7 +583,7 @@ fn word_parts(raw: &str, context: Option<DoubleQuotedTextKind>) -> Option<Vec<Pa
 pub fn one_word_prefix(raw: &str) -> Option<String> {
     let mut prefix = String::new();
     let mut known = true;
-    for p in word::parse(raw, &options()).ok()? {
+    for p in word::parse(raw, &ParserOptions::default()).ok()? {
         let inner = match &p.piece {
             WordPiece::Text(t) if t.contains(['*', '?', '[', '{']) => return None,
             WordPiece::Text(_)
@@ -813,7 +809,8 @@ fn for_words(f: &ast::ForClauseCommand, src: &str) -> Option<Vec<Word>> {
     }
     let header = src.get(f.loc.start.byte_offset..f.body.loc.start.byte_offset)?;
     let tokens =
-        brush_parser::uncached_tokenize_str(header, &options().tokenizer_options()).ok()?;
+        brush_parser::uncached_tokenize_str(header, &ParserOptions::default().tokenizer_options())
+            .ok()?;
     tokens
         .iter()
         .filter_map(|token| match token {
@@ -999,7 +996,7 @@ fn fd_var(w: &ast::Word) -> Option<FdVar> {
     {
         return None;
     }
-    let pieces = word::parse(raw, &options()).ok()?;
+    let pieces = word::parse(raw, &ParserOptions::default()).ok()?;
     let brackets = |t: &str| t.contains(['[', ']', '{', '}']);
     match sub {
         None => {
